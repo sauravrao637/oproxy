@@ -377,30 +377,45 @@ mod tests {
 
     #[tokio::test]
     async fn encoded_stream_too_large_records_terminal_413() {
+        for encoding in ["gzip", "zstd"] {
+            assert_encoded_stream_limit(encoding, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn encoded_stream_at_limit_decodes_and_records_success() {
+        for encoding in ["gzip", "zstd"] {
+            assert_encoded_stream_limit(encoding, true).await;
+        }
+    }
+
+    async fn assert_encoded_stream_limit(encoding: &'static str, at_limit: bool) {
         use axum::http::header;
         use axum::routing::get;
         use bytes::Bytes;
         use flate2::{Compression, write::GzEncoder};
         use std::io::Write as _;
 
+        let payload = b"compressible response payload ".repeat(64);
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder
-            .write_all(b"this compressed response is intentionally over the tiny cap")
-            .unwrap();
-        let gzipped = Bytes::from(encoder.finish().unwrap());
-        assert!(
-            gzipped.len() > 8,
-            "test fixture must exceed the configured cap"
-        );
+        encoder.write_all(&payload).unwrap();
+        let encoded = Bytes::from(match encoding {
+            "gzip" => encoder.finish().unwrap(),
+            "zstd" => zstd::stream::encode_all(&payload[..], 0).unwrap(),
+            _ => panic!("unsupported fixture encoding"),
+        });
+        assert!(payload.len() > encoded.len());
+        let cap = encoded.len() - usize::from(!at_limit);
+        let expected_status = if at_limit { 200 } else { 413 };
 
         let upstream = Router::new().route(
-            "/gzip",
+            "/encoded",
             get(move || {
-                let gzipped = gzipped.clone();
+                let encoded = encoded.clone();
                 async move {
-                    let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(gzipped)]);
+                    let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(encoded)]);
                     (
-                        [(header::CONTENT_ENCODING, "gzip")],
+                        [(header::CONTENT_ENCODING, encoding)],
                         Body::from_stream(stream),
                     )
                 }
@@ -408,40 +423,63 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let origin = tokio::spawn(async move {
             axum::serve(listener, upstream).await.unwrap();
         });
 
         let sessions: SharedSessionManager = Arc::new(SessionManager::new(10_000));
         let engine = engine_with_inspection(sessions.clone()).await;
-        engine.set_max_body_bytes(8);
+        engine.set_max_body_bytes(cap);
 
         let response = engine
             .handle_request(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("http://127.0.0.1:{}/gzip", addr.port()))
+                    .uri(format!("http://127.0.0.1:{}/encoded", addr.port()))
                     .header("host", format!("127.0.0.1:{}", addr.port()))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await;
 
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.status().as_u16(), expected_status);
+        if at_limit {
+            assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        }
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert!(
-            String::from_utf8_lossy(&body).contains("encoded response exceeded max_body_bytes")
-        );
+        if at_limit {
+            assert_eq!(body.as_ref(), payload.as_slice());
+        } else {
+            assert!(
+                String::from_utf8_lossy(&body).contains("encoded response exceeded max_body_bytes")
+            );
+        }
 
         sessions.flush().await;
         let recorded = sessions.get_all_sessions();
         assert_eq!(recorded.len(), 1);
         let exchange = &recorded[0];
+        assert_eq!(exchange.response.as_ref().unwrap().body, body);
+        let path =
+            std::env::temp_dir().join(format!("encoded-session-{}.json", uuid::Uuid::new_v4()));
+        sessions.save_to_file(&path).await.unwrap();
+        let restored = SessionManager::new(10_000);
+        restored.load_from_file(&path).await.unwrap();
+        restored.flush().await;
+        std::fs::remove_file(&path).unwrap();
+        let restored_sessions = restored.get_all_sessions();
+        assert_eq!(restored_sessions.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&restored_sessions[0]).unwrap(),
+            serde_json::to_value(exchange).unwrap()
+        );
+        origin.abort();
+        assert!(origin.await.unwrap_err().is_cancelled());
         assert_eq!(
             exchange.response.as_ref().map(|response| response.status),
-            Some(413)
+            Some(expected_status)
         );
         assert!(
             exchange.flow.iter().any(|event| matches!(
@@ -452,7 +490,7 @@ mod tests {
         );
         assert!(matches!(
             exchange.flow.last(),
-            Some(crate::session::RequestFlowEvent::Completed { status: 413, .. })
+            Some(crate::session::RequestFlowEvent::Completed { status, .. }) if *status == expected_status
         ));
     }
 

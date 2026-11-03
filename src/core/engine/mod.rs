@@ -2187,6 +2187,27 @@ mod tests {
     }
 
     #[test]
+    fn decoded_response_body_preserves_invalid_zstd_frames() {
+        let complete = zstd::stream::encode_all(&b"complete decoded payload"[..], 0).unwrap();
+        let malformed = vec![0x28, 0xb5, 0x2f, 0xfd, 0xff];
+        for frame in [malformed, complete[..complete.len() - 1].to_vec()] {
+            let mut headers = crate::middleware::HeaderMap::new();
+            headers.insert("Content-Encoding".to_string(), "zstd".to_string());
+            headers.insert("Content-Length".to_string(), frame.len().to_string());
+            let original_headers = headers.clone();
+            let original = Bytes::from(frame);
+
+            let decoded = decoded_response_body(&mut headers, &original);
+
+            assert_eq!(
+                decoded, original,
+                "invalid frames must not return partial data"
+            );
+            assert_eq!(headers, original_headers);
+        }
+    }
+
+    #[test]
     fn decoded_response_body_strips_stale_zstd_header_for_plain_body() {
         let mut headers = crate::middleware::HeaderMap::new();
         headers.insert("Content-Encoding".to_string(), "zstd".to_string());
