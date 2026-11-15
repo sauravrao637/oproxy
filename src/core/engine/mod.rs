@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod dependency_tests;
+
 use crate::core::forward::{ProtocolContext, WireProtocol};
 use crate::middleware::chain::MiddlewareChain;
 use crate::middleware::{

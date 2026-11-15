@@ -382,6 +382,141 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "http3")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http3_trusted_exchange_records_exact_response() {
+        use bytes::{Buf, Bytes};
+        use rustls::pki_types::pem::PemObject;
+        use std::time::Duration;
+
+        crate::transport::tls::install_default_crypto_provider();
+        let directory = std::env::temp_dir().join(format!("h3-{}", uuid::Uuid::new_v4()));
+        let ca = Arc::new(
+            crate::certs::CertificateAuthority::new(&directory)
+                .await
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in
+            rustls::pki_types::CertificateDer::pem_slice_iter(ca.get_root_cert_pem().as_bytes())
+        {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let nonce = format!("quic-response-{}", uuid::Uuid::new_v4());
+        let payload = nonce.clone();
+        let upstream = Router::new().route(
+            "/nonce",
+            axum::routing::get(move || {
+                let payload = payload.clone();
+                async move { (StatusCode::CREATED, payload) }
+            }),
+        );
+        let origin_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_socket.local_addr().unwrap();
+        let origin =
+            tokio::spawn(async move { axum::serve(origin_socket, upstream).await.unwrap() });
+        let sessions = Arc::new(SessionManager::new(10_000));
+        let engine = engine_with_inspection(sessions.clone()).await;
+        let server = crate::transport::http3::bind_h3_listener("127.0.0.1", 0, ca)
+            .await
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let listener = tokio::spawn(crate::transport::http3::run_h3_listener(
+            server, engine, receiver,
+        ));
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        ));
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(config);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut untrusted_tls = rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            untrusted_tls.alpn_protocols = vec![b"h3".to_vec()];
+            let untrusted = quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(untrusted_tls).unwrap(),
+            ));
+            assert!(
+                client
+                    .connect_with(untrusted, server_addr, "localhost")
+                    .unwrap()
+                    .await
+                    .is_err()
+            );
+            let connection = client
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+            let handshake = connection
+                .handshake_data()
+                .unwrap()
+                .downcast::<quinn::crypto::rustls::HandshakeData>()
+                .unwrap();
+            assert_eq!(handshake.protocol.as_deref(), Some(b"h3".as_slice()));
+            let (mut driver, mut sender) =
+                h3::client::new(h3_quinn::Connection::new(connection.clone()))
+                    .await
+                    .unwrap();
+            let driver_task = tokio::spawn(async move {
+                futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await
+            });
+            let request = Request::builder()
+                .uri(format!("http://{origin_addr}/nonce"))
+                .body(())
+                .unwrap();
+            let mut stream = sender.send_request(request).await.unwrap();
+            stream.finish().await.unwrap();
+            let response = stream.recv_response().await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let mut body = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                let size = chunk.remaining();
+                body.extend_from_slice(&chunk.copy_to_bytes(size));
+            }
+            assert_eq!(body, nonce.as_bytes());
+            sessions.flush().await;
+            let captured = sessions.get_all_sessions();
+            assert_eq!(captured.len(), 1);
+            let response = captured[0].response.as_ref().unwrap();
+            assert_eq!(response.status, 201);
+            assert_eq!(response.body, Bytes::from(body));
+            let saved = directory.join("session.json");
+            sessions.save_to_file(&saved).await.unwrap();
+            let restored = SessionManager::new(10_000);
+            restored.load_from_file(&saved).await.unwrap();
+            restored.flush().await;
+            assert_eq!(
+                serde_json::to_value(restored.get_all_sessions()).unwrap(),
+                serde_json::to_value(captured).unwrap()
+            );
+            drop(stream);
+            drop(sender);
+            connection.close(0u32.into(), b"test complete");
+            driver_task.await.unwrap();
+        })
+        .await
+        .expect("HTTP/3 exchange timed out");
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .unwrap()
+            .unwrap();
+        client.close(0u32.into(), b"test complete");
+        tokio::time::timeout(Duration::from_secs(5), client.wait_idle())
+            .await
+            .unwrap();
+        origin.abort();
+        assert!(origin.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[tokio::test]
     async fn encoded_stream_at_limit_decodes_and_records_success() {
         for encoding in ["gzip", "zstd"] {
