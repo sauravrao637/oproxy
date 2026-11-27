@@ -55,8 +55,8 @@ the [Docker Compose file](../docker-compose.yml) for the tradeoffs.
 
 ### Local HTTPS upstreams with untrusted certificates
 
-Upstream certificate verification is enabled by default. An unset value, `0`,
-or any value other than `1`, `true`, or `yes` keeps verification enabled
+Upstream certificate verification is enabled by default. An unset or empty value,
+`0`, `false`, `no`, or any value other than `1`, `true`, or `yes` keeps verification enabled
 (accepted values ignore case and surrounding whitespace). Ordinary HTTPS
 upstreams with publicly trusted certificates do not need this option, even
 when MITM interception is enabled.
@@ -77,8 +77,10 @@ clients throughout that proxy process, not just for your local server.
 TLS still encrypts the connection, but certificate verification no longer
 authenticates the upstream server, allowing an attacker to impersonate it.
 Use this only for controlled development or QA, never for routine or production
-traffic. Stop the process when finished and restart without the override to
-restore verification; the command does not export it into subsequent commands.
+traffic. Stop the process when finished and restart with
+`OPROXY_INSECURE_UPSTREAM` unset to restore verification, clearing any inherited
+or previously exported value. The command above does not export the override
+into subsequent commands, but it does not clear an existing exported value either.
 
 Client trust is a separate step: your browser or HTTP client must still trust
 Oproxy's MITM CA. Follow the [HTTPS MITM guide](https-mitm.md) to download that
@@ -190,7 +192,8 @@ map_local_base_path: /map-local
 
 ## Environment Variables
 
-Invalid environment values are fatal by design: a malformed value (e.g.
+Invalid values for typed configuration environment variables are fatal by design:
+a malformed value (e.g.
 `OPROXY_PORT=notaport` or `OPROXY_MITM_ENABLED=maybe`) causes the process to
 panic and exit immediately at startup, rather than silently falling back to a
 default. This is intentional - a typo'd env var should be loud and immediate
@@ -199,4 +202,9 @@ that silently runs with different settings than the operator intended. In
 Docker/Compose this surfaces as the container failing to start; check the
 container logs for a line like `Environment variable OPROXY_PORT has invalid
 value 'notaport': invalid digit found in string`.
+
+The env-only `OPROXY_INSECURE_UPSTREAM` switch is an exception: values other
+than trimmed, case-insensitive `1`, `true`, or `yes` keep verification enabled
+without a startup error. See [local HTTPS upstreams](#local-https-upstreams-with-untrusted-certificates)
+for its scope and security tradeoffs.
 
