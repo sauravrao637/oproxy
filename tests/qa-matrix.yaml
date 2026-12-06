@@ -9,6 +9,10 @@
 #   python tests/qa_runner.py <profile>
 #   python tests/qa_runner.py all
 #   python tests/qa_runner.py --list
+#
+# e2e/listeners disable upstream certificate verification process-wide for
+# local untrusted TLS fixtures only; do not copy this override to production.
+# See ../docs/configuration.md (Local HTTPS upstreams with untrusted certificates).
 
 profiles:
   e2e:

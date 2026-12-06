@@ -51,7 +51,47 @@ Configuration precedence is:
 read directly from the process environment (`1`/`true`/`yes` to disable
 upstream TLS certificate verification), independent of the config-file/env
 precedence used by everything else in this table. See "TLS verification" in
-the Docker Compose file for the tradeoffs.
+the [Docker Compose file](../docker-compose.yml) for the tradeoffs.
+
+### Local HTTPS upstreams with untrusted certificates
+
+Upstream certificate verification is enabled by default. An unset or empty value,
+`0`, `false`, `no`, or any value other than `1`, `true`, or `yes` keeps verification enabled
+(accepted values ignore case and surrounding whitespace). Ordinary HTTPS
+upstreams with publicly trusted certificates do not need this option, even
+when MITM interception is enabled.
+
+For a local development upstream whose self-signed or private-CA certificate
+is not trusted by Oproxy's upstream client, start a dedicated proxy process
+from the repository root with this process-scoped override in a POSIX shell:
+
+```sh
+OPROXY_INSECURE_UPSTREAM=1 cargo run --release
+```
+
+This assumes the [getting-started prerequisites](getting-started.md) and a
+local HTTPS server are already in place. With the checked-in default config,
+the proxy listens on `127.0.0.1:8080` with MITM enabled. The override disables
+upstream TLS certificate verification for both buffered and streaming HTTP
+clients throughout that proxy process, not just for your local server.
+TLS still encrypts the connection, but certificate verification no longer
+authenticates the upstream server, allowing an attacker to impersonate it.
+Use this only for controlled development or QA, never for routine or production
+traffic. Stop the process when finished and restart with
+`OPROXY_INSECURE_UPSTREAM` unset to restore verification, clearing any inherited
+or previously exported value. The command above does not export the override
+into subsequent commands, but it does not clear an existing exported value either.
+
+Client trust is a separate step: your browser or HTTP client must still trust
+Oproxy's MITM CA. Follow the [HTTPS MITM guide](https-mitm.md) to download that
+CA and use it with `curl --cacert`; trusting Oproxy's CA on the client does not
+make Oproxy trust your upstream's certificate.
+
+The existing [`e2e` and `listeners` QA profiles](../tests/qa-matrix.yaml)
+set this override because [`proxy_tester.py`](../tests/proxy_tester.py) creates
+local HTTP/2/gRPC TLS fixtures with certificates from a temporary `trustme` CA.
+Those fixture certificates are untrusted by the upstream client. These QA
+settings are deliberate test exceptions, not production defaults.
 
 `otel_enabled`/`otel_endpoint` only take effect in binaries built with the
 `otel` Cargo feature; `http3_enabled`/`http3_port` require the `http3`
@@ -152,7 +192,8 @@ map_local_base_path: /map-local
 
 ## Environment Variables
 
-Invalid environment values are fatal by design: a malformed value (e.g.
+Invalid values for typed configuration environment variables are fatal by design:
+a malformed value (e.g.
 `OPROXY_PORT=notaport` or `OPROXY_MITM_ENABLED=maybe`) causes the process to
 panic and exit immediately at startup, rather than silently falling back to a
 default. This is intentional - a typo'd env var should be loud and immediate
@@ -161,4 +202,9 @@ that silently runs with different settings than the operator intended. In
 Docker/Compose this surfaces as the container failing to start; check the
 container logs for a line like `Environment variable OPROXY_PORT has invalid
 value 'notaport': invalid digit found in string`.
+
+The env-only `OPROXY_INSECURE_UPSTREAM` switch is an exception: values other
+than trimmed, case-insensitive `1`, `true`, or `yes` keep verification enabled
+without a startup error. See [local HTTPS upstreams](#local-https-upstreams-with-untrusted-certificates)
+for its scope and security tradeoffs.
 
