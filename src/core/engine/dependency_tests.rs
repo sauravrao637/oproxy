@@ -6,6 +6,33 @@ use rustls::pki_types::{ServerName, pem::PemObject};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[test]
+fn url_origins_bound_nested_blob_urls_and_preserve_network_origins() {
+    for input in [
+        format!("{}https://example.com/", "blob:".repeat(10_000)),
+        "blob:blob:https://example.com/".to_owned(),
+        "blob:ws://example.com/".to_owned(),
+    ] {
+        assert!(!reqwest::Url::parse(&input).unwrap().origin().is_tuple());
+    }
+    for (input, expected) in [
+        ("http://example.com/path", "http://example.com"),
+        ("https://example.com:8443/path", "https://example.com:8443"),
+        (
+            "blob:https://example.com:8443/id",
+            "https://example.com:8443",
+        ),
+    ] {
+        assert_eq!(
+            reqwest::Url::parse(input)
+                .unwrap()
+                .origin()
+                .ascii_serialization(),
+            expected
+        );
+    }
+}
+
 // These roots belong only to individual clients; neither platform trust nor
 // process-wide TLS environment variables are changed by these tests.
 async fn assert_intercepted_tls(
