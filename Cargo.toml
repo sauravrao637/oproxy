@@ -46,7 +46,7 @@ rcgen = "0.14.10"
 rustls = "0.23.46"
 tokio-rustls = "0.26.5"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 serde_yaml = "0.9.34+deprecated"
 tower = { version = "0.5.3", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["full"] }

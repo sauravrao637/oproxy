@@ -7,6 +7,46 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
+fn json_inspection_rejects_nested_raw_value_payloads() {
+    use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
+
+    let mut nested = "1".to_owned();
+    for _ in 0..8 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    let error = serde_json::from_str::<serde_json::Value>(&nested).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported nesting of RawValue")
+    );
+    let body = format!(r#"{{"query":"query Example {{ viewer {{ id }} }}","variables":{nested}}}"#);
+    assert!(GraphQLInspectorMiddleware::parse(&body).is_none());
+}
+
+#[test]
+fn json_inspection_bounds_nesting_and_preserves_unicode_keys() {
+    use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
+
+    let deep = format!("{}0{}", "[".repeat(160), "]".repeat(160));
+    let error = serde_json::from_str::<serde_json::Value>(&deep).unwrap_err();
+    assert!(error.to_string().contains("recursion limit exceeded"));
+    let body = format!(r#"{{"query":"{{ viewer {{ id }} }}","variables":{deep}}}"#);
+    assert!(GraphQLInspectorMiddleware::parse(&body).is_none());
+
+    let body = r#"{"query":"{ viewer { id } }","variables":{"éx":"世界","enabled":true,"items":[1,null,false]}}"#;
+    let info = GraphQLInspectorMiddleware::parse(body).unwrap();
+    assert_eq!(
+        info.variables.unwrap(),
+        serde_json::json!({"éx":"世界","enabled":true,"items":[1,null,false]})
+    );
+    assert!(GraphQLInspectorMiddleware::parse("{\"query\":\"é").is_none());
+}
+
+#[test]
 fn url_origins_bound_nested_blob_urls_and_preserve_network_origins() {
     for input in [
         format!("{}https://example.com/", "blob:".repeat(10_000)),
