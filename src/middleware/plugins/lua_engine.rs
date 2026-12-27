@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-use crate::middleware::{Middleware, MiddlewareAction, RequestContext, ResponseContext};
+use crate::middleware::{
+    Middleware, MiddlewareAction, RequestContext, ResponseContext, apply_message_edits,
+};
 
 const LUA_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -99,13 +101,14 @@ fn inject_request(
     lua: &Lua,
     method: &str,
     uri: &str,
-    body: &str,
+    body: &[u8],
     headers: &HashMap<String, String>,
 ) -> mlua::Result<()> {
     let request = lua.create_table()?;
     request.set("method", method)?;
     request.set("uri", uri)?;
-    request.set("body", body)?;
+    // Lua strings hold any bytes, so scripts see the body exactly as sent.
+    request.set("body", lua.create_string(body)?)?;
 
     let header_table = lua.create_table()?;
     for (k, v) in headers {
@@ -119,13 +122,13 @@ fn inject_request(
 /// Extract modified request data from Lua globals.
 fn extract_request(
     lua: &Lua,
-    body: &mut String,
+    body: &mut Vec<u8>,
     headers: &mut HashMap<String, String>,
 ) -> mlua::Result<()> {
     let request: mlua::Table = lua.globals().get("request")?;
 
-    if let Ok(new_body) = request.get::<String>("body") {
-        *body = new_body;
+    if let Ok(new_body) = request.get::<mlua::LuaString>("body") {
+        *body = new_body.as_bytes().to_vec();
     }
     let header_table: mlua::Table = request.get("headers")?;
     for (k, v) in header_table.pairs::<String, String>().flatten() {
@@ -138,12 +141,12 @@ fn extract_request(
 fn inject_response(
     lua: &Lua,
     status: u16,
-    body: &str,
+    body: &[u8],
     headers: &HashMap<String, String>,
 ) -> mlua::Result<()> {
     let response = lua.create_table()?;
     response.set("status", status)?;
-    response.set("body", body)?;
+    response.set("body", lua.create_string(body)?)?;
 
     let header_table = lua.create_table()?;
     for (k, v) in headers {
@@ -158,15 +161,15 @@ fn inject_response(
 fn extract_response(
     lua: &Lua,
     status: &mut u16,
-    body: &mut String,
+    body: &mut Vec<u8>,
     headers: &mut HashMap<String, String>,
 ) -> mlua::Result<()> {
     let response: mlua::Table = lua.globals().get("response")?;
     if let Ok(new_status) = response.get::<u16>("status") {
         *status = new_status;
     }
-    if let Ok(new_body) = response.get::<String>("body") {
-        *body = new_body;
+    if let Ok(new_body) = response.get::<mlua::LuaString>("body") {
+        *body = new_body.as_bytes().to_vec();
     }
     let header_table: mlua::Table = response.get("headers")?;
     for (k, v) in header_table.pairs::<String, String>().flatten() {
@@ -176,9 +179,9 @@ fn extract_response(
 }
 
 struct RequestScriptOutcome {
-    body: String,
+    body: Vec<u8>,
     headers: HashMap<String, String>,
-    abort: Option<(u16, String)>,
+    abort: Option<(u16, Vec<u8>)>,
 }
 
 /// Runs the enabled request scripts synchronously. Intended to be called from
@@ -187,7 +190,7 @@ fn run_request_scripts(
     scripts: Vec<LuaScript>,
     method: String,
     uri: String,
-    mut body: String,
+    mut body: Vec<u8>,
     mut headers: HashMap<String, String>,
 ) -> RequestScriptOutcome {
     for script in scripts {
@@ -221,7 +224,7 @@ fn run_request_scripts(
 
 struct ResponseScriptOutcome {
     status: u16,
-    body: String,
+    body: Vec<u8>,
     headers: HashMap<String, String>,
 }
 
@@ -229,7 +232,7 @@ struct ResponseScriptOutcome {
 fn run_response_scripts(
     scripts: Vec<LuaScript>,
     mut status: u16,
-    mut body: String,
+    mut body: Vec<u8>,
     mut headers: HashMap<String, String>,
 ) -> ResponseScriptOutcome {
     for script in scripts {
@@ -285,7 +288,7 @@ fn setup_log(lua: &Lua) -> mlua::Result<()> {
 }
 
 fn setup_abort(lua: &Lua) -> mlua::Result<()> {
-    let abort_fn = lua.create_function(|lua, (status, body): (u16, String)| {
+    let abort_fn = lua.create_function(|lua, (status, body): (u16, mlua::LuaString)| {
         // Signal abort by setting a special global
         lua.globals().set("__abort_status__", status)?;
         lua.globals().set("__abort_body__", body)?;
@@ -295,11 +298,11 @@ fn setup_abort(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-fn check_abort(lua: &Lua) -> Option<(u16, String)> {
+fn check_abort(lua: &Lua) -> Option<(u16, Vec<u8>)> {
     let status: Option<u16> = lua.globals().get("__abort_status__").ok();
-    let body: Option<String> = lua.globals().get("__abort_body__").ok();
+    let body: Option<mlua::LuaString> = lua.globals().get("__abort_body__").ok();
     match (status, body) {
-        (Some(s), Some(b)) => Some((s, b)),
+        (Some(s), Some(b)) => Some((s, b.as_bytes().to_vec())),
         _ => None,
     }
 }
@@ -325,7 +328,7 @@ impl Middleware for LuaEngineMiddleware {
 
         let method = ctx.method.clone();
         let uri = ctx.uri.clone();
-        let body = ctx.body_text().into_owned();
+        let body = ctx.body.to_vec();
         let headers: HashMap<String, String> = ctx.headers.clone().into();
 
         let outcome = match tokio::task::spawn_blocking(move || {
@@ -355,8 +358,12 @@ impl Middleware for LuaEngineMiddleware {
             return MiddlewareAction::StopAndReturn;
         }
 
-        ctx.set_body_text(outcome.body);
-        ctx.headers = outcome.headers.into();
+        apply_message_edits(
+            &mut ctx.headers,
+            &mut ctx.body,
+            outcome.headers.into(),
+            outcome.body.into(),
+        );
         MiddlewareAction::Continue
     }
 
@@ -374,7 +381,7 @@ impl Middleware for LuaEngineMiddleware {
         }
 
         let status = ctx.status;
-        let body = ctx.body_text().into_owned();
+        let body = ctx.body.to_vec();
         let headers: HashMap<String, String> = ctx.headers.clone().into();
 
         let outcome = match tokio::task::spawn_blocking(move || {
@@ -390,8 +397,12 @@ impl Middleware for LuaEngineMiddleware {
         };
 
         ctx.status = outcome.status;
-        ctx.set_body_text(outcome.body);
-        ctx.headers = outcome.headers.into();
+        apply_message_edits(
+            &mut ctx.headers,
+            &mut ctx.body,
+            outcome.headers.into(),
+            outcome.body.into(),
+        );
         MiddlewareAction::Continue
     }
 }
@@ -410,6 +421,45 @@ mod tests {
             host: "example.com".to_string(),
             ..Default::default()
         }
+    }
+
+    const BINARY: &[u8] = &[0x89, b'P', b'N', b'G', 0xff, 0x00];
+
+    #[tokio::test]
+    async fn untouched_messages_pass_through_exactly() {
+        let mw =
+            LuaEngineMiddleware::new(Arc::new(RwLock::new(vec![make_script("local seen = 1")])));
+        let mut req = make_req("POST", "/upload", "");
+        req.body = Bytes::from_static(BINARY);
+        mw.on_request(&mut req).await;
+        assert_eq!(req.body, BINARY);
+
+        let mut res = ResponseContext {
+            body: Bytes::from_static(BINARY),
+            ..Default::default()
+        };
+        res.headers.insert("content-length", "6");
+        res.headers.append("set-cookie", "a=1");
+        res.headers.append("set-cookie", "b=2");
+        mw.on_response(&mut res).await;
+        assert_eq!(res.body, BINARY);
+        assert_eq!(res.headers.get("content-length").unwrap(), "6");
+        assert_eq!(res.headers.get_all("set-cookie").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_body_corrects_the_length() {
+        let mw = LuaEngineMiddleware::new(Arc::new(RwLock::new(vec![make_script(
+            r#"response.body = "longer than before""#,
+        )])));
+        let mut res = ResponseContext {
+            body: Bytes::from_static(b"short"),
+            ..Default::default()
+        };
+        res.headers.insert("content-length", "5");
+        mw.on_response(&mut res).await;
+        assert_eq!(&res.body[..], b"longer than before");
+        assert_eq!(res.headers.get("content-length").unwrap(), "18");
     }
 
     fn make_script(code: &str) -> LuaScript {

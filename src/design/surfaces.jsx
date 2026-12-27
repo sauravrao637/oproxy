@@ -1595,23 +1595,23 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
   // SSE-driven queue — react to paused/resumed sessions immediately, no polling
   React.useEffect(() => {
     load();
-    let es, debounceTimer;
+    let es, refreshTimer, reconnectTimer;
+    const refreshSoon = () => {
+      refreshTimer ??= setTimeout(() => { refreshTimer = null; loadPending(); }, 120);
+    };
     function connect() {
-      if (es) { try { es.close(); } catch (_) { } }
       es = new EventSource('/api/sessions/stream');
+      // Requests can pause between the first load and the stream opening.
+      es.onopen = refreshSoon;
       es.onmessage = (e) => {
         try {
-          const ev = JSON.parse(e.data);
-          if (ev.kind === 'SessionPaused' || ev.kind === 'SessionUpdated' || ev.kind === 'reload') {
-            clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(loadPending, 120);
-          }
+          if (['session_paused', 'session_updated', 'reload'].includes(JSON.parse(e.data).kind)) refreshSoon();
         } catch (_) { }
       };
-      es.onerror = () => { clearTimeout(debounceTimer); debounceTimer = setTimeout(connect, 3000); };
+      es.onerror = () => { es.close(); clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 3000); };
     }
     connect();
-    return () => { clearTimeout(debounceTimer); try { es?.close(); } catch (_) { } };
+    return () => { clearTimeout(refreshTimer); clearTimeout(reconnectTimer); es.close(); };
   }, [load, loadPending]);
 
   const paused = pending;
@@ -1625,7 +1625,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
         const ctx = item.context?.Request || item.context?.Response;
         if (ctx) {
           const headersStr = Object.entries(ctx.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
-          setEditContexts(prev2 => ({ ...prev2, [id]: { body: ctx.body || '', headers: headersStr } }));
+          setEditContexts(prev2 => ({ ...prev2, [id]: { body: ctx.body || '', binary: !!ctx.body_encoding, headers: headersStr } }));
         }
       }
       return id;
@@ -1744,10 +1744,12 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                     <div>
                       <div style={{ fontSize: 11, color: 'var(--text-faint)', marginBottom: 4 }}>
-                        {isReq ? 'Request Body' : 'Response Body'}
+                        {isReq ? 'Request Body' : 'Response Body'}{ec.binary && ' (binary, read-only)'}
                       </div>
                       <textarea className="cmp-input" rows={5}
                         style={{ width: '100%', resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, boxSizing: 'border-box' }}
+                        readOnly={ec.binary}
+                        title={ec.binary ? 'Binary body, shown as base64. It is passed on unchanged.' : undefined}
                         value={ec.body}
                         onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, body: e.target.value } }))}
                         placeholder="(empty body)" />

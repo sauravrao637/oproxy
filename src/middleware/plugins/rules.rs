@@ -29,6 +29,7 @@ use uuid::Uuid;
 pub struct CompiledPattern {
     pub pattern: String,
     regex: OnceLock<Option<Arc<Regex>>>,
+    bytes_regex: OnceLock<Option<Arc<regex::bytes::Regex>>>,
 }
 
 impl CompiledPattern {
@@ -36,7 +37,19 @@ impl CompiledPattern {
         Self {
             pattern: pattern.into(),
             regex: OnceLock::new(),
+            bytes_regex: OnceLock::new(),
         }
+    }
+
+    /// Replaces matches in a body and leaves every other byte alone, text or
+    /// not. Returns `None` when nothing changed.
+    fn replace_in_body(&self, body: &Bytes, replacement: &str) -> Option<Bytes> {
+        let regex = self
+            .bytes_regex
+            .get_or_init(|| regex::bytes::Regex::new(&self.pattern).ok().map(Arc::new))
+            .as_deref()?;
+        let replaced = regex.replace_all(body, replacement.as_bytes());
+        (replaced != body.as_ref()).then(|| Bytes::from(replaced.into_owned()))
     }
 
     pub fn regex(&self) -> Option<&Regex> {
@@ -293,15 +306,11 @@ fn apply_request_actions(
                 pattern,
                 replacement,
             } => {
-                if let Some(re) = pattern.regex() {
-                    let text = ctx.body_text().into_owned();
-                    let new_body = re.replace_all(&text, replacement.as_str()).to_string();
-                    if new_body != text {
-                        ctx.set_body_text(new_body);
-                        remove_header(&mut ctx.headers, "content-length");
-                        ctx.rewritten = true;
-                        summaries.push("request body changed".to_string());
-                    }
+                if let Some(new_body) = pattern.replace_in_body(&ctx.body, replacement) {
+                    ctx.body = new_body;
+                    remove_header(&mut ctx.headers, "content-length");
+                    ctx.rewritten = true;
+                    summaries.push("request body changed".to_string());
                 }
             }
             RewriteAction::Redirect { status, location } => {
@@ -392,15 +401,11 @@ fn apply_response_actions(rule: &RewriteRuleSet, ctx: &mut ResponseContext) {
                 pattern,
                 replacement,
             } => {
-                if let Some(re) = pattern.regex() {
-                    let text = ctx.body_text().into_owned();
-                    let new_body = re.replace_all(&text, replacement.as_str()).to_string();
-                    if new_body != text {
-                        ctx.set_body_text(new_body);
-                        remove_header(&mut ctx.headers, "content-length");
-                        push_tag_once(&mut ctx.tags, "rewrite");
-                        summaries.push("response body changed".to_string());
-                    }
+                if let Some(new_body) = pattern.replace_in_body(&ctx.body, replacement) {
+                    ctx.body = new_body;
+                    remove_header(&mut ctx.headers, "content-length");
+                    push_tag_once(&mut ctx.tags, "rewrite");
+                    summaries.push("response body changed".to_string());
                 }
             }
             // Request-only actions are silently skipped on response.
@@ -1001,5 +1006,14 @@ mod tests {
         assert_eq!(remove_query_param("/p?a=1&b=2&c=3", "b"), "/p?a=1&c=3");
         assert_eq!(remove_query_param("/p?only=1", "only"), "/p");
         assert_eq!(remove_query_param("/p", "x"), "/p");
+    }
+
+    #[test]
+    fn replacing_in_a_binary_body_changes_only_the_match() {
+        let body = Bytes::from_static(&[0x89, b'P', b'N', b'G', 0xff]);
+        let pattern = CompiledPattern::new("PNG");
+        let replaced = pattern.replace_in_body(&body, "GIF").unwrap();
+        assert_eq!(&replaced[..], &[0x89, b'G', b'I', b'F', 0xff]);
+        assert!(pattern.replace_in_body(&replaced, "GIF").is_none());
     }
 }

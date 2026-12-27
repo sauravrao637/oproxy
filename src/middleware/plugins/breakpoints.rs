@@ -418,7 +418,7 @@ impl Middleware for BreakpointMiddleware {
             Ok(Ok(BreakpointResolution::Modify(bc))) => {
                 self.session_manager.clear_paused(&session_id);
                 if let BreakpointContext::Request(new_ctx) = *bc {
-                    *ctx = *new_ctx;
+                    ctx.apply_edits(*new_ctx);
                     ctx.push_flow(RequestFlowEvent::RuleApplied {
                         rule_kind: FlowRuleKind::Breakpoint,
                         rule_id: rule.id,
@@ -508,7 +508,7 @@ impl Middleware for BreakpointMiddleware {
                     self.session_manager.clear_paused(session_id);
                 }
                 if let BreakpointContext::Response(new_ctx) = *bc {
-                    *ctx = *new_ctx;
+                    ctx.apply_edits(*new_ctx);
                     MiddlewareAction::Continue
                 } else {
                     MiddlewareAction::StopAndReturn
@@ -944,6 +944,54 @@ mod tests {
         let action = mw.on_request(&mut ctx).await;
         assert_eq!(action, MiddlewareAction::Continue);
         assert_eq!(ctx.body_text(), "modified-body");
+    }
+
+    /// What the browser sends back: the JSON it was given, with edits.
+    fn edited<T: Serialize + serde::de::DeserializeOwned>(
+        original: &T,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> T {
+        let mut json = serde_json::to_value(original).unwrap();
+        edit(&mut json);
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn editing_a_request_keeps_its_route_and_session() {
+        let mut ctx = req("/modify", "");
+        ctx.body = Bytes::from_static(&[0x89, 0xff, 0x00]);
+        ctx.destination = Some("https://staging.example.com".into());
+        ctx.session_id = Some("session".into());
+
+        let edited = edited(&ctx, |json| json["headers"]["x-edit"] = "yes".into());
+        ctx.apply_edits(edited);
+
+        assert_eq!(ctx.headers.get("x-edit").unwrap(), "yes");
+        assert_eq!(&ctx.body[..], [0x89, 0xff, 0x00]);
+        assert_eq!(
+            ctx.destination.as_deref(),
+            Some("https://staging.example.com")
+        );
+        assert_eq!(ctx.session_id.as_deref(), Some("session"));
+    }
+
+    #[test]
+    fn editing_a_response_keeps_repeated_headers_and_corrects_the_length() {
+        let mut ctx = res("/modify", "short");
+        ctx.headers.insert("content-length", "5");
+        ctx.headers.insert("x-remove", "me");
+        ctx.headers.append("set-cookie", "a=1");
+        ctx.headers.append("set-cookie", "b=2");
+
+        let edited = edited(&ctx, |json| {
+            json["body"] = "much longer".into();
+            json["headers"].as_object_mut().unwrap().remove("x-remove");
+        });
+        ctx.apply_edits(edited);
+
+        assert_eq!(ctx.headers.get("content-length").unwrap(), "11");
+        assert_eq!(ctx.headers.get_all("set-cookie").count(), 2);
+        assert!(!ctx.headers.contains_key("x-remove"));
     }
 
     #[tokio::test]
