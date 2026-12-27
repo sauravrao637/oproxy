@@ -21,8 +21,22 @@ function isSensitiveKey(key) {
   return /^(set)?cookie$|(authorization|token)$|password|passwd|secret|apikey/.test(name);
 }
 
+// Multipart forms put a field's name and value on separate lines.
+function redactMultipart(text) {
+  if (!text.startsWith('--')) return text;
+  return text.split('\n--').map(field => {
+    const crlf = field.indexOf('\r\n\r\n');
+    const lf = field.indexOf('\n\n');
+    const headersEnd = crlf >= 0 ? crlf + 4 : lf >= 0 ? lf + 2 : 0;
+    const headers = field.slice(0, headersEnd);
+    const name = / name="([^"]*)"/.exec(headers)?.[1];
+    if (!isSensitiveKey(name)) return field;
+    return headers + REDACTED + (field.endsWith('\r') ? '\r' : '');
+  }).join('\n--');
+}
+
 function redactText(text) {
-  return text.replace(SENSITIVE_PAIR, (_, key, separator, value) =>
+  return redactMultipart(text).replace(SENSITIVE_PAIR, (_, key, separator, value) =>
     key + separator + /^(\\"|"|')?/.exec(value)[0] + REDACTED);
 }
 

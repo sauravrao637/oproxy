@@ -89,7 +89,7 @@ Sensitive locations:
 - saved session JSON files
 - webhook destination logs
 
-Default exports redact common credentials in URLs, headers and text bodies. Compressed and binary response bodies cannot be checked, so a redacted HAR leaves them out and says so. Redaction is best effort: review an export before sharing it. Raw exports are intentionally unredacted.
+Default exports redact common credentials in URLs, headers and text bodies. Compressed and binary bodies cannot be checked, so a redacted HAR leaves them out and says so. Redaction is best effort: review an export before sharing it. Raw exports are intentionally unredacted.
 
 `GET /api/sessions/{id}/export?format=<curl|fetch|python>&raw=true` requests the unredacted snippet, and `GET /admin/sessions/export/har?raw=true` the unredacted HAR; the intuitive `redact=false` is not accepted. `raw` defaults to `false` (redacted) when omitted.
 
@@ -98,6 +98,8 @@ Default exports redact common credentials in URLs, headers and text bodies. Comp
 Lua scripts are stored in `lua_scripts.json` and run for each request/response while enabled.
 
 The Lua environment removes selected globals such as `io`, `os`, `package`, `require`, `load`, `loadfile`, `dofile`, `debug`, and `coroutine`. Scripts still can modify traffic and abort requests, so only enable scripts you trust.
+
+Bodies reach scripts as Lua strings holding the exact bytes, so binary traffic is safe to inspect and passes through unchanged.
 
 ## Webhooks
 

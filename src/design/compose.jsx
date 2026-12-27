@@ -73,6 +73,8 @@ function normalizeComposeRequest(req = {}) {
     headers: normalizeRows(req.headers),
     params: normalizeRows(req.params),
     body: req.body ?? DEFAULT_BODY,
+    // Set when `body` is base64 from a captured binary request.
+    bodyEncoding: req.bodyEncoding || null,
     bodyMode: req.bodyMode || (req.body ? 'raw' : 'none'),
     contentType: req.contentType || (kind === 'grpc' ? 'application/grpc+proto' : 'application/json'),
     authType: req.authType || 'none',
@@ -82,6 +84,14 @@ function normalizeComposeRequest(req = {}) {
     applyProxyRules: req.applyProxyRules !== false,
     wsFrames: Array.isArray(req.wsFrames) && req.wsFrames.length ? req.wsFrames : DEFAULT_WS_FRAMES.map(f => ({ ...f, id: 'wf_' + Math.random().toString(36).slice(2, 8) })),
   };
+}
+
+/** What a collection keeps of an open tab. Credentials stay out of storage. */
+function savedRequest(tab, id, name) {
+  const { kind, method, url, headers, params, body, bodyEncoding, bodyMode, contentType, applyProxyRules, wsFrames } = tab;
+  return normalizeComposeRequest({
+    id, name, kind, method, url, headers, params, body, bodyEncoding, bodyMode, contentType, applyProxyRules, wsFrames,
+  });
 }
 
 function makeTab(overrides = {}) {
@@ -104,6 +114,10 @@ function makeTab(overrides = {}) {
     dirty: false,
     ...overrides,
   });
+}
+
+function base64Size(text) {
+  return Math.floor((text || '').replace(/=+$/, '').length * 3 / 4);
 }
 
 function enabledPairs(items) {
@@ -167,7 +181,8 @@ function buildComposeCurl(tab, resolveVars) {
   if (tab.kind === 'grpc' && !enabledPairs(tab.headers).some(h => h.key.toLowerCase() === 'content-type')) {
     parts.push('-H', shellQuote(`Content-Type: ${tab.contentType || 'application/grpc+proto'}`));
   }
-  if (tab.body) parts.push('--data-raw', shellQuote(resolveVars(tab.body)));
+  if (tab.bodyEncoding) parts.push('--data-binary', shellQuote('@body.bin'));
+  else if (tab.body) parts.push('--data-raw', shellQuote(resolveVars(tab.body)));
   parts.push(shellQuote(url));
   return parts.join(' ');
 }
@@ -305,19 +320,7 @@ function ComposeSurface({ incomingRequest }) {
         ? prev.collections
         : [{ id: 'c_' + Date.now(), name: 'Collection 1', open: true, requests: [] }];
       const targetId = saveCollId || collections[0].id;
-      const req = normalizeComposeRequest({
-        id: savedId,
-        name,
-        kind: active.kind,
-        method: active.method,
-        url: active.url,
-        headers: active.headers,
-        params: active.params,
-        body: active.body,
-        bodyMode: active.bodyMode,
-        contentType: active.contentType,
-        wsFrames: active.wsFrames,
-      });
+      const req = savedRequest(active, savedId, name);
       return {
         ...prev,
         collections: collections.map(c => c.id === targetId
@@ -401,24 +404,11 @@ function ComposeSurface({ incomingRequest }) {
         ? prev.collections
         : [{ id: 'c_' + Date.now(), name: 'Collection 1', open: true, requests: [] }];
       const target = collections[0];
-      const req = {
-        id: savedId,
-        name: active.name || `${active.method} ${active.url || '/'}`,
-        kind: active.kind,
-        method: active.method,
-        url: active.url,
-        headers: active.headers,
-        params: active.params,
-        body: active.body,
-        bodyMode: active.bodyMode,
-        contentType: active.contentType,
-        applyProxyRules: active.applyProxyRules,
-        wsFrames: active.wsFrames,
-      };
+      const req = savedRequest(active, savedId, active.name || `${active.method} ${active.url || '/'}`);
       return {
         ...prev,
         collections: collections.map(c => c.id === target.id
-          ? { ...c, open: true, requests: [...c.requests.filter(r => r.id !== req.id), normalizeComposeRequest(req)] }
+          ? { ...c, open: true, requests: [...c.requests.filter(r => r.id !== req.id), req] }
           : c),
       };
     });
@@ -450,7 +440,7 @@ function ComposeSurface({ incomingRequest }) {
     if (authHeader && !Object.keys(headers).some(k => k.toLowerCase() === 'authorization')) {
       headers.Authorization = authHeader;
     }
-    if (active.body && active.bodyMode === 'raw' && active.contentType && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+    if (active.body && !active.bodyEncoding && active.bodyMode === 'raw' && active.contentType && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
       headers['content-type'] = active.contentType;
     }
     try {
@@ -470,7 +460,8 @@ function ComposeSurface({ incomingRequest }) {
             method: active.kind === 'grpc' ? 'POST' : active.method,
             url,
             headers,
-            body: active.body ? resolveVars(active.body) : null,
+            body: active.bodyMode === 'none' || !active.body ? null : active.bodyEncoding ? active.body : resolveVars(active.body),
+            body_encoding: active.bodyEncoding,
             apply_proxy_rules: active.applyProxyRules !== false,
           };
       const res = await fetch(endpoint, {
@@ -690,6 +681,7 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
         headers: headerRowsFromObject(parsed.headers),
         params: [],
         body: parsed.body || '',
+        bodyEncoding: null,
         bodyMode: parsed.body ? 'raw' : 'none',
         contentType: contentTypeFromHeaders(parsed.headers),
         response: null,
@@ -854,7 +846,7 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
                   <button className={tab.bodyMode !== 'none' ? 'on' : ''} onClick={() => updateActive({ bodyMode: 'raw' })}>raw</button>
                 </div>
               )}
-              {tab.bodyMode !== 'none' && (
+              {tab.bodyMode !== 'none' && !tab.bodyEncoding && (
                 <select className="cmp-ct" value={tab.contentType}
                         aria-label="Request body content type"
                         onChange={e => updateActive({ contentType: e.target.value })}>
@@ -867,9 +859,17 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
                 </select>
               )}
               <div className="spacer" />
-              {tab.bodyMode !== 'none' && <button className="copy-btn" onClick={() => beautifyBody(tab, updateActive)}>Beautify</button>}
+              {tab.bodyMode !== 'none' && !tab.bodyEncoding && <button className="copy-btn" onClick={() => beautifyBody(tab, updateActive)}>Beautify</button>}
             </div>
-            {tab.bodyMode !== 'none' && (
+            {tab.bodyMode !== 'none' && tab.bodyEncoding && (
+              <div className="mute" style={{ padding: 14 }}>
+                <p>Binary body, {fmtBytes(base64Size(tab.body))}. It is sent exactly as captured and cannot be edited as text.</p>
+                <button className="btn sm" onClick={() => window.downloadBytes(tab.body, 'body.bin')}>Download body</button>
+                {' '}
+                <button className="btn sm ghost" onClick={() => updateActive({ body: '', bodyEncoding: null })}>Replace with text</button>
+              </div>
+            )}
+            {tab.bodyMode !== 'none' && !tab.bodyEncoding && (
               <textarea className="cmp-body-ta"
                         aria-label={tab.kind === 'grpc' ? 'gRPC unary message payload' : 'Request body'}
                         spellCheck={false}

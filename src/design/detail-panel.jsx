@@ -122,6 +122,18 @@ function fallbackCopy(text) {
   ta.remove();
 }
 
+/** Saves base64 content as the bytes it stands for. */
+function downloadBytes(base64, filename) {
+  const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+window.downloadBytes = downloadBytes;
+
 function downloadText(text, filename, type = 'text/plain') {
   const blob = new Blob([text], { type });
   const url = URL.createObjectURL(blob);
@@ -383,7 +395,37 @@ function NotCapturedNotice({ sizeBytes }) {
   );
 }
 
+function DownloadBody({ capture }) {
+  return (
+    <button className="copy-btn" onClick={() => downloadBytes(capture.body, 'body.bin')} title="Save the exact bytes as body.bin">
+      <Icon name="download" size={11} stroke={1.8} /> Download body
+    </button>
+  );
+}
+
+function BinaryBody({ label, size, capture, raw, streamed }) {
+  return (
+    <div className="section">
+      <h4>{label} <span className="meta">{fmtBytes(size)} &middot; binary/base64</span></h4>
+      <div className="sec-body">
+        {streamed && <p className="mute">streamed past the proxy &mdash; body shown may be truncated at the configured capture limit, not the full transfer</p>}
+        {raw ? (
+          <>
+            <p><DownloadBody capture={capture} /></p>
+            <CodeBlock title={`${label} (raw)`} lang="base64" content={capture.body} />
+          </>
+        ) : (
+          <span className="mute">Encoded capture withheld in redacted view, because it cannot be checked for secrets. Use the raw view to inspect or download it.</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function RequestTab({ s, raw }) {
+  if (s.reqBodyEncoding) {
+    return <BinaryBody label="Request Body" size={s.reqSize} capture={s.reqCapture} raw={raw} streamed={s.tags.includes('streamed')} />;
+  }
   const body = raw ? (s.reqBodyRaw || s.reqBody) : s.reqBody;
   if (!body) {
     if (s.tags.includes('streamed')) {
@@ -392,23 +434,18 @@ function RequestTab({ s, raw }) {
     return <div className="mute" style={{ padding: 14 }}>(no request body)</div>;
   }
   const lang = typeof body === 'object' ? 'application/json' : 'text/plain';
-  return <CodeBlock title={`Request Body (${raw ? 'raw' : 'redacted'})`} lang={lang} content={body} />;
+  return (
+    <>
+      {raw && s.reqCapture?.body_encoding && <p style={{ padding: '0 14px' }}><DownloadBody capture={s.reqCapture} /></p>}
+      <CodeBlock title={`Request Body (${raw ? 'raw' : 'redacted'})`} lang={lang} content={body} />
+    </>
+  );
 }
 
 function ResponseTab({ s, raw }) {
   const body = raw ? (s.resBodyRaw || s.resBody) : s.resBody;
-  if (s.resBodyEncoding === 'base64') {
-    return (
-      <div className="section">
-        <h4>Response Body <span className="meta">{fmtBytes(s.resSize)} &middot; binary/base64</span></h4>
-        <div className="sec-body">
-          {s.tags.includes('streamed') && <p className="mute">streamed past the proxy &mdash; body shown may be truncated at the configured capture limit, not the full transfer</p>}
-          {raw
-            ? <CodeBlock title="Response Body (raw)" lang="base64" content={s.resBodyRaw || ''} />
-            : <span className="mute">Encoded capture withheld in redacted view. Use the raw view to inspect base64 bytes.</span>}
-        </div>
-      </div>
-    );
+  if (s.resBodyEncoding) {
+    return <BinaryBody label="Response Body" size={s.resSize} capture={s.resCapture} raw={raw} streamed={s.tags.includes('streamed')} />;
   }
   if (s.resSize === 0 || !body) {
     const streamed = s.tags.includes('streamed');
@@ -429,20 +466,6 @@ function ResponseTab({ s, raw }) {
       streamed past the proxy — body shown may be truncated at the configured capture limit, not the full transfer
     </div>
   );
-  if (['image'].includes(s.type)) {
-    return (
-      <div className="section">
-        <h4>Response Body <span className="meta">{fmtBytes(s.resSize)} · binary/base64</span></h4>
-        <div className="sec-body">
-          <span className="mute">Binary response body is stored as base64 for export and replay-safe inspection.</span>
-          {streamedNotice}
-          <div style={{ marginTop: 10 }}>
-            <CodeBlock title={`Response Body (${raw ? 'raw' : 'redacted'})`} lang="base64" content={body} />
-          </div>
-        </div>
-      </div>
-    );
-  }
   return (
     <>
       {streamedNotice}
@@ -812,8 +835,8 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
   const tabs = [
     { key: 'overview',  label: 'Overview' },
     { key: 'headers',   label: 'Headers',   count: Object.keys(s.reqHeaders || {}).length + Object.keys(s.resHeaders || {}).length },
-    { key: 'request',   label: 'Request',   count: s.reqBody ? 1 : null },
-    { key: 'response',  label: 'Response',  count: s.resBody ? 1 : null },
+    { key: 'request',   label: 'Request',   count: s.reqBody || s.reqBodyEncoding ? 1 : null },
+    { key: 'response',  label: 'Response',  count: s.resBody || s.resBodyEncoding ? 1 : null },
     { key: 'timing',    label: 'Timing' },
     { key: 'inspector', label: 'Inspector', count: s.inspector ? 1 : null },
     { key: 'cookies',   label: 'Cookies' },

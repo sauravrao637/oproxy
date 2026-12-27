@@ -245,6 +245,14 @@ async fn read_list_sessions(state: &Arc<AppState>, args: Value) -> Result<Value,
     }))
 }
 
+fn body_preview(body: &[u8], headers: &crate::middleware::HeaderMap) -> String {
+    if !crate::middleware::body::is_text(body, headers) {
+        return format!("[{} bytes of binary data]", body.len());
+    }
+    let text = String::from_utf8_lossy(body);
+    redact_string(&text.chars().take(500).collect::<String>())
+}
+
 async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, String> {
     let id = args
         .get("id")
@@ -264,13 +272,13 @@ async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, S
             "host": exchange.request.host,
             "headers": redact_value(&json!(exchange.request.headers)),
             "body_bytes": exchange.request.body.len(),
-            "body_preview": redact_string(&exchange.request.body_text().chars().take(500).collect::<String>()),
+            "body_preview": body_preview(&exchange.request.body, &exchange.request.headers),
         },
         "response": exchange.response.map(|response| json!({
             "status": response.status,
             "headers": redact_value(&json!(response.headers)),
             "body_bytes": response.body.len(),
-            "body_preview": redact_string(&response.body_text().chars().take(500).collect::<String>()),
+            "body_preview": body_preview(&response.body, &response.headers),
         })),
         "metrics": exchange.metrics,
         "source": exchange.source,

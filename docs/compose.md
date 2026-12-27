@@ -30,6 +30,14 @@ curl -X POST http://127.0.0.1:8080/admin/forward \
   }'
 ```
 
+## Binary Bodies
+
+A captured request with a binary body, such as a file upload or a gRPC message,
+opens as a read-only attachment. Compose sends it exactly as captured. Use
+**Replace with text** to type a new body instead.
+
+In the API, send binary data as base64 and add `"body_encoding": "base64"`.
+
 ## Collections
 
 Compose collections are saved in browser local storage under `oproxy.compose.workspace.v1`. They are not written to the server `storage_path`.

@@ -1,5 +1,5 @@
 use crate::core::engine::is_binary_content_type;
-use crate::middleware::{RequestContext, ResponseContext, header_value, is_content_encoded};
+use crate::middleware::{HeaderMap, RequestContext, ResponseContext, body};
 
 fn null_as_empty_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
@@ -15,47 +15,25 @@ where
 /// oproxy-specific extension fields are prefixed with `_oproxy_` and are
 /// preserved on import so sessions roundtrip without data loss.
 use crate::session::{Exchange, InspectionMetrics, SessionSource};
-use base64::Engine as _;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-const BASE64: &str = "base64";
+const OMITTED: &str = "Body left out: it cannot be redacted. Use a raw export to include it.";
 
-/// Response bytes as HAR content: text when that loses nothing, else base64
-/// marked with the standard `encoding` field so other tools can decode it.
-fn har_content(body: &Bytes, mime_type: String) -> HarContent {
-    let text = std::str::from_utf8(body)
-        .ok()
-        .filter(|_| !is_binary_content_type(&mime_type));
-    let (text, encoding) = match text {
-        _ if body.is_empty() => (None, None),
-        Some(text) => (Some(text.to_owned()), None),
-        None => (
-            Some(base64::engine::general_purpose::STANDARD.encode(body)),
-            Some(BASE64.to_string()),
-        ),
-    };
-    HarContent {
-        size: body.len() as i64,
-        mime_type,
-        text,
-        encoding,
-        comment: None,
-    }
+/// Exports from before 0.1.12 hold binary response bodies as base64 without
+/// `encoding`, so those are recognised by content type.
+fn har_response_bytes(content: &HarContent) -> Bytes {
+    let text = content.text.clone().unwrap_or_default();
+    let legacy = is_binary_content_type(&content.mime_type).then_some(body::BASE64);
+    let encoding = content.encoding.as_deref().or(legacy);
+    body::decode(text.clone(), encoding).unwrap_or_else(|_| text.into())
 }
 
-/// Inverse of [`har_content`]. Exports from before 0.1.12 hold binary bodies as
-/// base64 without `encoding`, so those are recognised by content type.
-fn har_body_bytes(content: &HarContent) -> Bytes {
-    let text = content.text.as_deref().unwrap_or_default();
-    let base64 = content.encoding.as_deref() == Some(BASE64)
-        || (content.encoding.is_none() && is_binary_content_type(&content.mime_type));
-    base64
-        .then(|| base64::engine::general_purpose::STANDARD.decode(text).ok())
-        .flatten()
-        .map_or_else(|| Bytes::copy_from_slice(text.as_bytes()), Bytes::from)
+fn har_request_bytes(data: &HarPostData) -> Bytes {
+    body::decode(data.text.clone(), data.encoding.as_deref())
+        .unwrap_or_else(|_| data.text.clone().into())
 }
 
 // ── HAR types ─────────────────────────────────────────────────────────────────
@@ -204,6 +182,15 @@ pub struct HarPostData {
     #[serde(rename = "mimeType")]
     pub mime_type: String,
     pub text: String,
+    /// HAR has no standard way to mark binary uploads, unlike responses.
+    #[serde(
+        rename = "_oproxy_encoding",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,9 +264,12 @@ fn exchange_request_to_har(request: &RequestContext) -> HarRequest {
             .get("content-type")
             .cloned()
             .unwrap_or_else(|| "application/octet-stream".to_string());
+        let (text, encoding) = body::encode(&request.body, &request.headers);
         Some(HarPostData {
             mime_type,
-            text: request.body_text().into_owned(),
+            text,
+            encoding,
+            comment: None,
         })
     };
     HarRequest {
@@ -313,6 +303,7 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
         .get("content-type")
         .cloned()
         .unwrap_or_else(|| "text/plain".to_string());
+    let (text, encoding) = body::encode(&response.body, &response.headers);
     let har_response = HarResponse {
         status: response.status,
         status_text: http_status_text(response.status),
@@ -323,7 +314,13 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
             .unwrap_or_else(|| "HTTP/1.1".to_string()),
         cookies: extract_response_cookies(response),
         headers,
-        content: har_content(&response.body, mime_type),
+        content: HarContent {
+            size: response.body.len() as i64,
+            mime_type,
+            text: (!text.is_empty()).then_some(text),
+            encoding,
+            comment: None,
+        },
         redirect_url: response
             .headers
             .get("location")
@@ -361,7 +358,13 @@ fn empty_har_response() -> HarResponse {
         http_version: "HTTP/1.1".to_string(),
         cookies: vec![],
         headers: vec![],
-        content: har_content(&Bytes::new(), "application/octet-stream".to_string()),
+        content: HarContent {
+            size: 0,
+            mime_type: "application/octet-stream".to_string(),
+            text: None,
+            encoding: None,
+            comment: None,
+        },
         redirect_url: String::new(),
         headers_size: -1,
         body_size: -1,
@@ -382,7 +385,7 @@ pub fn har_entry_to_exchange(entry: &HarEntry) -> Exchange {
         .request
         .post_data
         .as_ref()
-        .map(|p| p.text.clone())
+        .map(har_request_bytes)
         .unwrap_or_default();
 
     let host = extract_host(&entry.request.url);
@@ -413,7 +416,7 @@ pub fn har_entry_to_exchange(entry: &HarEntry) -> Exchange {
             method: entry.request.method.clone(),
             uri: entry.request.url.clone(),
             headers,
-            body: Bytes::from(body.into_bytes()),
+            body,
             host,
             ..Default::default()
         },
@@ -451,7 +454,7 @@ fn har_response_to_context(entry: &HarEntry, session_id: &str) -> Option<Respons
     Some(ResponseContext {
         status: entry.response.status,
         headers,
-        body: har_body_bytes(&entry.response.content),
+        body: har_response_bytes(&entry.response.content),
         request_uri: entry.request.url.clone(),
         session_id: Some(session_id.to_string()),
         ttfb_ms: full_ttfb_ms(&entry.timings),
@@ -521,25 +524,34 @@ pub fn har_to_exchanges(har: &Har) -> Vec<Exchange> {
 /// left out rather than exported unchecked.
 fn redacted_har_entry(ex: &Exchange) -> HarEntry {
     let mut ex = ex.clone();
-    let unreadable_size = ex
+    let request_size = take_unreadable(&mut ex.request.body, &ex.request.headers);
+    let response_size = ex
         .response
         .as_mut()
-        .filter(|response| {
-            is_content_encoded(&response.headers)
-                || header_value(&response.headers, "content-type")
-                    .is_some_and(|mime| is_binary_content_type(&mime))
-        })
-        .map(|response| std::mem::take(&mut response.body).len() as i64)
-        .filter(|size| *size > 0);
+        .and_then(|response| take_unreadable(&mut response.body, &response.headers));
+    let mime_type = ex.request.headers.get("content-type").cloned();
 
     let mut entry = exchange_to_har_entry(&redact_exchange_for_export(ex));
-    if let Some(size) = unreadable_size {
+    if let Some(size) = request_size {
+        entry.request.body_size = size;
+        entry.request.post_data = Some(HarPostData {
+            mime_type: mime_type.unwrap_or_default(),
+            text: String::new(),
+            encoding: None,
+            comment: Some(OMITTED.to_string()),
+        });
+    }
+    if let Some(size) = response_size {
         entry.response.body_size = size;
         entry.response.content.size = size;
-        entry.response.content.comment =
-            Some("Body left out: it cannot be redacted. Use a raw export to include it.".into());
+        entry.response.content.comment = Some(OMITTED.to_string());
     }
     entry
+}
+
+/// Empties a body that is not text and returns the size it had.
+fn take_unreadable(bytes: &mut Bytes, headers: &HeaderMap) -> Option<i64> {
+    (!body::is_text(bytes, headers)).then(|| std::mem::take(bytes).len() as i64)
 }
 
 fn redact_exchange_for_export(mut ex: Exchange) -> Exchange {
@@ -679,7 +691,7 @@ fn http_status_text(status: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::middleware::{HeaderMap, RequestContext, ResponseContext};
+    use crate::middleware::is_content_encoded;
     use crate::session::InspectionMetrics;
     use chrono::Utc;
 
@@ -843,6 +855,19 @@ mod tests {
                 is_content_encoded(&ex.response.unwrap().headers)
             );
         }
+    }
+
+    #[test]
+    fn binary_uploads_survive_raw_har_and_are_left_out_of_redacted() {
+        let mut ex = make_exchange("POST", "https://example.com/", 200, "", "");
+        ex.request.body = Bytes::from_static(PNG);
+
+        let entry = exchange_to_har_entry(&ex);
+        assert_eq!(har_entry_to_exchange(&entry).request.body, PNG);
+
+        let data = redacted_har_entry(&ex).request.post_data.unwrap();
+        assert_eq!(data.text, "");
+        assert!(data.comment.is_some());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::middleware::RequestContext;
+use crate::middleware::{RequestContext, body};
 use crate::session::Exchange;
 
 // ── Export ────────────────────────────────────────────────────────────────────
@@ -8,9 +8,31 @@ fn request_to_export(ex: &Exchange, redact: bool) -> RequestContext {
     if redact {
         req.uri = crate::redaction::redact_text(&req.uri);
         req.headers = crate::redaction::redact_headers(&req.headers);
-        req.set_body_text(crate::redaction::redact_body_text(&req.body_text()));
+        let redacted =
+            body::lossless_text(&req.body, &req.headers).map(crate::redaction::redact_body_text);
+        if let Some(text) = redacted {
+            req.set_body_text(text);
+        }
     }
     req
+}
+
+/// Binary bodies do not fit in a text snippet, so snippets read them from this
+/// file. The UI saves the body under the same name.
+const BODY_FILE: &str = "body.bin";
+
+enum SnippetBody<'a> {
+    Empty,
+    Text(&'a str),
+    Binary,
+}
+
+fn snippet_body(req: &RequestContext) -> SnippetBody<'_> {
+    match body::lossless_text(&req.body, &req.headers) {
+        Some("") => SnippetBody::Empty,
+        Some(text) => SnippetBody::Text(text),
+        None => SnippetBody::Binary,
+    }
 }
 
 pub fn export_as_curl(ex: &Exchange) -> String {
@@ -32,9 +54,12 @@ fn export_as_curl_with_redaction(ex: &Exchange, redact: bool) -> String {
         parts.push(format!("-H '{}: {}'", k, escaped));
     }
 
-    if !req.body.is_empty() {
-        let escaped = req.body_text().replace('\'', "'\\''");
-        parts.push(format!("--data '{}'", escaped));
+    match snippet_body(&req) {
+        SnippetBody::Empty => {}
+        SnippetBody::Text(text) => {
+            parts.push(format!("--data '{}'", text.replace('\'', "'\\''")));
+        }
+        SnippetBody::Binary => parts.push(format!("--data-binary '@{BODY_FILE}'")),
     }
 
     parts.join(" \\\n  ")
@@ -63,8 +88,12 @@ fn export_as_fetch_with_redaction(ex: &Exchange, redact: bool) -> String {
         format!("  headers: {{\n{}\n  }}", headers_obj.join(",\n")),
     ];
 
-    if !req.body.is_empty() {
-        opts_parts.push(format!("  body: {}", js_string(&req.body_text())));
+    match snippet_body(&req) {
+        SnippetBody::Empty => {}
+        SnippetBody::Text(text) => opts_parts.push(format!("  body: {}", js_string(text))),
+        SnippetBody::Binary => opts_parts.push(format!(
+            "  body: null, // binary: pass the contents of {BODY_FILE}"
+        )),
     }
 
     format!(
@@ -93,10 +122,10 @@ fn export_as_python_with_redaction(ex: &Exchange, redact: bool) -> String {
 
     let headers_str = format!("{{\n{}\n}}", headers_entries.join(",\n"));
 
-    let body_line = if req.body.is_empty() {
-        String::new()
-    } else {
-        format!("\ndata = {}\n", python_string(&req.body_text()))
+    let body_line = match snippet_body(&req) {
+        SnippetBody::Empty => String::new(),
+        SnippetBody::Text(text) => format!("\ndata = {}\n", python_string(text)),
+        SnippetBody::Binary => format!("\ndata = open(\"{BODY_FILE}\", \"rb\").read()\n"),
     };
 
     let data_arg = if req.body.is_empty() {
@@ -432,6 +461,15 @@ mod tests {
         let ex = make_exchange("GET", "https://x.com/", vec![("x-val", "it's here")], "");
         let out = export_as_curl(&ex);
         assert!(out.contains("it'\\''s here"));
+    }
+
+    #[test]
+    fn snippets_read_binary_bodies_from_a_file() {
+        let mut ex = make_exchange("POST", "https://example.com/", vec![], "");
+        ex.request.body = bytes::Bytes::from_static(&[0x89, 0xff, 0x00]);
+        assert!(export_as_curl(&ex).contains("--data-binary '@body.bin'"));
+        assert!(export_as_fetch(&ex).contains("contents of body.bin"));
+        assert!(export_as_python(&ex).contains(r#"open("body.bin", "rb")"#));
     }
 
     #[test]
