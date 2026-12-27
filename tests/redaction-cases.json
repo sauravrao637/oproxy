@@ -1,0 +1,16 @@
+[
+  { "name": "form field", "input": "api_key=abc123&name=dev", "expected": "api_key=[redacted]&name=dev" },
+  { "name": "bare token in text", "input": "hi token=abc123", "expected": "hi token=[redacted]" },
+  { "name": "value with spaces", "input": "PASSWORD=my pass phrase\nname=dev", "expected": "PASSWORD=[redacted]\nname=dev" },
+  { "name": "header line", "input": "> Authorization: Bearer abc123\n> Accept: */*", "expected": "> Authorization: [redacted]\n> Accept: */*" },
+  { "name": "cookie line", "input": "Set-Cookie: sid=abc123; Path=/", "expected": "Set-Cookie: [redacted]" },
+  { "name": "URL query", "input": "https://x.test/a?user=dev&access_token=abc123&page=2", "expected": "https://x.test/a?user=dev&access_token=[redacted]&page=2" },
+  { "name": "nested form field", "input": "user%5Bpassword%5D=abc123&user[token]=abc123&a=b", "expected": "user%5Bpassword%5D=[redacted]&user[token]=[redacted]&a=b" },
+  { "name": "truncated JSON", "input": "{\"token\": \"abc123\", \"name\": \"dev", "expected": "{\"token\": \"[redacted]\", \"name\": \"dev" },
+  { "name": "JSON cut inside the secret", "input": "{\"client_secret\":\"abc 12", "expected": "{\"client_secret\":\"[redacted]" },
+  { "name": "escaped JSON in text", "input": "log: {\\\"token\\\":\\\"abc123\\\",\\\"name\\\":\\\"dev\\\"}", "expected": "log: {\\\"token\\\":\\\"[redacted]\\\",\\\"name\\\":\\\"dev\\\"}" },
+  { "name": "camelCase JSON key", "input": "{\"accessToken\":\"abc123\"}", "expected": "{\n  \"accessToken\": \"[redacted]\"\n}" },
+  { "name": "URL inside JSON", "input": "{\"next\":\"https://x.test/?token=abc123\"}", "expected": "{\n  \"next\": \"https://x.test/?token=[redacted]\"\n}" },
+  { "name": "lookalike keys stay", "input": "maxTokens=5&tokenizer=bpe&author=dev", "expected": "maxTokens=5&tokenizer=bpe&author=dev" },
+  { "name": "label without a value stays", "input": "<label>Password:</label>", "expected": "<label>Password:</label>" }
+]

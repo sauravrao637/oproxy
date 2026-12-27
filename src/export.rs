@@ -3,6 +3,16 @@ use crate::session::Exchange;
 
 // ── Export ────────────────────────────────────────────────────────────────────
 
+fn request_to_export(ex: &Exchange, redact: bool) -> RequestContext {
+    let mut req = ex.request.clone();
+    if redact {
+        req.uri = crate::redaction::redact_text(&req.uri);
+        req.headers = crate::redaction::redact_headers(&req.headers);
+        req.set_body_text(crate::redaction::redact_body_text(&req.body_text()));
+    }
+    req
+}
+
 pub fn export_as_curl(ex: &Exchange) -> String {
     export_as_curl_with_redaction(ex, true)
 }
@@ -12,15 +22,9 @@ pub fn export_as_curl_raw(ex: &Exchange) -> String {
 }
 
 fn export_as_curl_with_redaction(ex: &Exchange, redact: bool) -> String {
-    let req = &ex.request;
+    let req = request_to_export(ex, redact);
     let mut parts: Vec<String> = vec![format!("curl -X {} '{}'", req.method, req.uri)];
-    let headers = if redact {
-        crate::redaction::redact_headers(&req.headers)
-    } else {
-        req.headers.clone()
-    };
-
-    for (k, v) in &headers {
+    for (k, v) in &req.headers {
         if should_skip_replay_header(k) {
             continue;
         }
@@ -29,12 +33,7 @@ fn export_as_curl_with_redaction(ex: &Exchange, redact: bool) -> String {
     }
 
     if !req.body.is_empty() {
-        let body = if redact {
-            crate::redaction::redact_body_text(&req.body_text())
-        } else {
-            req.body_text().into_owned()
-        };
-        let escaped = body.replace('\'', "'\\''");
+        let escaped = req.body_text().replace('\'', "'\\''");
         parts.push(format!("--data '{}'", escaped));
     }
 
@@ -50,15 +49,10 @@ pub fn export_as_fetch_raw(ex: &Exchange) -> String {
 }
 
 fn export_as_fetch_with_redaction(ex: &Exchange, redact: bool) -> String {
-    let req = &ex.request;
+    let req = request_to_export(ex, redact);
     let method = req.method.as_str();
-    let headers = if redact {
-        crate::redaction::redact_headers(&req.headers)
-    } else {
-        req.headers.clone()
-    };
-
-    let headers_obj: Vec<String> = headers
+    let headers_obj: Vec<String> = req
+        .headers
         .iter()
         .filter(|(k, _)| !should_skip_replay_header(k))
         .map(|(k, v)| format!("    {}: {}", js_string(k), js_string(v)))
@@ -70,12 +64,7 @@ fn export_as_fetch_with_redaction(ex: &Exchange, redact: bool) -> String {
     ];
 
     if !req.body.is_empty() {
-        let body = if redact {
-            crate::redaction::redact_body_text(&req.body_text())
-        } else {
-            req.body_text().into_owned()
-        };
-        opts_parts.push(format!("  body: {}", js_string(&body)));
+        opts_parts.push(format!("  body: {}", js_string(&req.body_text())));
     }
 
     format!(
@@ -94,14 +83,9 @@ pub fn export_as_python_raw(ex: &Exchange) -> String {
 }
 
 fn export_as_python_with_redaction(ex: &Exchange, redact: bool) -> String {
-    let req = &ex.request;
-    let headers = if redact {
-        crate::redaction::redact_headers(&req.headers)
-    } else {
-        req.headers.clone()
-    };
-
-    let headers_entries: Vec<String> = headers
+    let req = request_to_export(ex, redact);
+    let headers_entries: Vec<String> = req
+        .headers
         .iter()
         .filter(|(k, _)| !should_skip_replay_header(k))
         .map(|(k, v)| format!("    {}: {}", python_string(k), python_string(v)))
@@ -112,12 +96,7 @@ fn export_as_python_with_redaction(ex: &Exchange, redact: bool) -> String {
     let body_line = if req.body.is_empty() {
         String::new()
     } else {
-        let body = if redact {
-            crate::redaction::redact_body_text(&req.body_text())
-        } else {
-            req.body_text().into_owned()
-        };
-        format!("\ndata = {}\n", python_string(&body))
+        format!("\ndata = {}\n", python_string(&req.body_text()))
     };
 
     let data_arg = if req.body.is_empty() {
@@ -453,6 +432,19 @@ mod tests {
         let ex = make_exchange("GET", "https://x.com/", vec![("x-val", "it's here")], "");
         let out = export_as_curl(&ex);
         assert!(out.contains("it'\\''s here"));
+    }
+
+    #[test]
+    fn snippets_redact_credentials_in_the_url() {
+        let ex = make_exchange("GET", "https://example.com/?token=abc123", vec![], "");
+        for redacted in [
+            export_as_curl(&ex),
+            export_as_fetch(&ex),
+            export_as_python(&ex),
+        ] {
+            assert!(!redacted.contains("abc123"), "{redacted}");
+        }
+        assert!(export_as_curl_raw(&ex).contains("abc123"));
     }
 
     #[test]
