@@ -16,32 +16,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Enable Corepack
-        run: |
-          corepack enable
-          corepack prepare yarn@4.15.0 --activate
-
       - name: Set up Node
         uses: actions/setup-node@v6
         with:
           node-version: '22'
-
-      - name: Get yarn cache directory
-        id: yarn-cache-dir
-        run: echo "dir=$(yarn --cwd src/design config get cacheFolder)" >> $GITHUB_OUTPUT
-
-      - name: Cache yarn dependencies
-        uses: actions/cache@v5
-        with:
-          path: ${{ steps.yarn-cache-dir.outputs.dir }}
-          key: ${{ runner.os }}-yarn-${{ hashFiles('src/design/yarn.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-yarn-
-
-      - name: Build UI
-        run: |
-          yarn --cwd src/design install --immutable
-          yarn --cwd src/design build
+          cache: npm
+          cache-dependency-path: src/design/package-lock.json
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.98.0
@@ -50,6 +30,9 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Build UI
+        run: cargo xtask build-ui
 
       - name: Rust format
         run: cargo fmt -- --check
@@ -70,7 +53,6 @@ jobs:
       # - name: Browser smoke tests
       #   working-directory: tests/browser
       #   run: |
-      #     corepack enable
-      #     yarn install --frozen-lockfile
-      #     yarn playwright install --with-deps chromium
-      #     yarn test specs/00-beta-smoke.spec.js specs/10-ssl.spec.js
+      #     npm ci
+      #     npx playwright install --with-deps chromium
+      #     npm test -- specs/00-beta-smoke.spec.js specs/10-ssl.spec.js

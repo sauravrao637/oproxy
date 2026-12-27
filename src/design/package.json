@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
   "scripts": {
     "build": "node build.mjs"
   },
@@ -12,8 +15,7 @@
     "react-dom": "^19.2.6",
     "vite": "^7.3.3"
   },
-  "resolutions": {
+  "overrides": {
     "esbuild": "^0.28.1"
-  },
-  "packageManager": "yarn@4.15.0"
+  }
 }

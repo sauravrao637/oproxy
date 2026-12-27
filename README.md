@@ -59,14 +59,13 @@ The checked-in Compose file enables MITM, HTTP/3 on UDP `8443`, persistent certs
 
 ### Source
 
-Requirements: Rust 1.85+, Node.js 22+, and Yarn via Corepack.
+Requirements: Rust 1.85+ and Node.js 22.12+.
 
 ```bash
-corepack enable
-yarn --cwd src/design install --frozen-lockfile
-yarn --cwd src/design build
 cargo run --release
 ```
+
+The first build also builds the UI, which is why it needs Node.js.
 
 Open `http://127.0.0.1:8080`.
 

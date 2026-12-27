@@ -9,10 +9,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cargo build
 cargo build --release
 
-# Build the React UI assets required by Rust include_str! routes
-corepack enable
-yarn --cwd src/design install --frozen-lockfile
-yarn --cwd src/design build
+# Rebuild the React UI after changing src/design (needs Node.js 22.12+)
+cargo xtask build-ui
 
 # Run all Rust tests with release warning policy
 RUSTFLAGS="-D warnings" cargo test
@@ -26,8 +24,8 @@ cargo test middleware::plugins::jwt_inspector
 # Lint
 cargo clippy -- -D warnings
 
-# Run the proxy. A clean checkout will build src/design/dist automatically
-# if Node/Yarn are available; explicit UI build is still faster in CI.
+# Run the proxy. A clean checkout builds src/design/dist automatically;
+# later builds only warn when it is out of date.
 cargo run
 ```
 

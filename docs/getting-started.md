@@ -24,11 +24,10 @@ Open `http://127.0.0.1:8080`.
 ### Source
 
 ```bash
-corepack enable
-yarn --cwd src/design install --frozen-lockfile
-yarn --cwd src/design build
 cargo run --release
 ```
+
+This needs Rust and Node.js 22.12+; the first build also builds the UI.
 
 If `configs/default.yaml` is present, the source run uses it by default. That checked-in file enables MITM and SOCKS5.
 
