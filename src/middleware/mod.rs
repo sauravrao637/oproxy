@@ -516,7 +516,10 @@ impl From<ResponseContext> for ResponseContextWire {
         let encoded = is_content_encoded(&ctx.headers);
         let text = std::str::from_utf8(&ctx.body);
         let (body, body_encoding) = match text {
-            Ok(text) if !encoded && !is_binary_content_type(&content_type_of(&ctx.headers)) => {
+            Ok(text)
+                if text.is_empty()
+                    || !encoded && !is_binary_content_type(&content_type_of(&ctx.headers)) =>
+            {
                 (text.to_owned(), None)
             }
             _ => (
