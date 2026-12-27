@@ -43,6 +43,29 @@ test.describe('Encoded response captures', () => {
     });
   }
 
+  for (const { name, mime, bytes, expected } of [
+    { name: 'Latin-1 page', mime: 'text/html; charset=iso-8859-1', bytes: Buffer.from('<h1>Café password=private-text-secret</h1>', 'latin1'), expected: '<h1>Café' },
+    { name: 'UTF-8 text cut mid-character', mime: 'text/plain', bytes: Buffer.from('visible café').subarray(0, -1), expected: 'visible caf' },
+  ]) {
+    test(`${name} stays readable`, async ({ page, request }) => {
+      const session = sampleSession({ id: 'text-bytes', responseHeaders: { 'content-type': mime }, responseBody: bytes.toString('base64') });
+      session.response.body_encoding = 'base64';
+      await importSession(request, session);
+      const { exchange } = await (await request.get('/api/sessions/text-bytes')).json();
+      expect(exchange.response.body).toBe(bytes.toString('base64'));
+      await page.goto('/');
+      await page.locator('tbody tr').first().click();
+      await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
+      const panel = page.locator('.detail-panel');
+      await expect(panel).toContainText(expected);
+      await expect(panel).not.toContainText('Encoded capture withheld');
+      await expect(panel).not.toContainText('private-text-secret');
+      await page.getByRole('button', { name: 'Raw', exact: true }).click();
+      await page.getByRole('button', { name: 'Show raw', exact: true }).click();
+      await expect(panel).toContainText(expected);
+    });
+  }
+
   test('ordinary JSON responses keep text storage and redacted/raw views', async ({ page, request }) => {
     const session = sampleSession({ id: 'text-capture', responseBody: '{"token":"private-text-secret","name":"visible-name"}' });
     await importSession(request, session);
