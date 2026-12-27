@@ -37,7 +37,8 @@ For questions, support, or general discussion, use [GitHub Discussions](https://
 
 ### Prerequisites
 
-- **Rust**: 1.85 or newer (edition 2024)
+- **Rust**: installed through [rustup](https://rustup.rs), which picks up the
+  version pinned in `rust-toolchain.toml`
 - **Node.js**: 22.12 or newer (npm is included)
 
 ### Initial Setup
@@ -185,7 +186,13 @@ Browser tests run against `http://localhost:18080` by default (set via `OPROXY_B
 
 #### Python E2E Protocol Tests
 
-Protocol-level tests are in `tests/e2e_protocol_test.py` and `tests/proxy_tester.py`. These require Python and test protocol compliance.
+Protocol-level tests are in `tests/e2e_protocol_test.py` and `tests/proxy_tester.py`. `tests/qa_runner.py` builds and starts the proxy for each profile in `tests/qa-matrix.yaml`, then runs them:
+
+```bash
+python -m pip install -r tests/requirements.txt
+make test-qa
+# equivalent to: python tests/qa_runner.py all
+```
 
 ### Full Pre-Release Check
 
@@ -311,7 +318,9 @@ Pull requests must pass:
 - `cargo fmt -- --check`
 - `make lint`
 - `make test-rust`
+- `make test-qa`
 - `cargo audit` (security audit for dependencies)
+- `cargo test` from a fresh clone on Windows and macOS
 
 Browser tests are currently optional in CI (commented out) but recommended to run locally.
 

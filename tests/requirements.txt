@@ -1,0 +1,18 @@
+# Python packages for tests/qa_runner.py and the scripts it runs.
+#   python -m pip install -r tests/requirements.txt
+aioquic==1.10.0
+brotli==1.2.1
+certifi==2026.11.20
+grpcio==1.86.1
+grpcio-tools==1.86.1
+h2==4.4.1
+httpx==0.29.0
+hypercorn==0.18.0
+PySocks==1.7.1
+PyYAML==6.0.3
+requests==2.34.2
+trustme==1.2.1
+urllib3==2.8.1
+websocket-client==1.9.2
+websockets==17.4
+zstandard==0.26.0

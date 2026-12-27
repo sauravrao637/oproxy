@@ -27,7 +27,7 @@ Open `http://127.0.0.1:8080`.
 cargo run --release
 ```
 
-This needs Rust and Node.js 22.12+; the first build also builds the UI.
+This needs [rustup](https://rustup.rs) and Node.js 22.12+; the first build also builds the UI.
 
 If `configs/default.yaml` is present, the source run uses it by default. That checked-in file enables MITM and SOCKS5.
 

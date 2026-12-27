@@ -15,7 +15,7 @@ which args) - no changes needed here.
 This file is just the CLI: matrix loading lives in qa_matrix.py, process
 build/launch/health/teardown lives in qa_process.py.
 
-Requires: requests, PyYAML (install before running)
+Requires: python -m pip install -r tests/requirements.txt
 """
 
 import argparse
@@ -25,7 +25,8 @@ try:
     import yaml
     import requests
 except ImportError as exc:
-    print(f"BLOCKED: missing QA prerequisite: {exc}", file=sys.stderr)
+    print(f"BLOCKED: missing QA prerequisite: {exc}\n"
+          "Run: python -m pip install -r tests/requirements.txt", file=sys.stderr)
     sys.exit(2)
 
 # stdout is only line-buffered by Python when it's a real terminal; redirected

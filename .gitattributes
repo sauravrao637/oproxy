@@ -1,0 +1,3 @@
+# LF everywhere, so scripts run in WSL and Docker and diffs stay clean.
+# Git detects binary files itself.
+* text=auto eol=lf

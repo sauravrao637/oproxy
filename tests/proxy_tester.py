@@ -43,7 +43,8 @@ for module in ('requests', 'httpx', 'h2', 'websockets', 'grpc', 'grpc_tools',
     try:
         importlib.import_module(module)
     except ImportError as exc:
-        raise SystemExit(f"BLOCKED: missing required prerequisite {module}: {exc}")
+        raise SystemExit(f"BLOCKED: missing required prerequisite {module}: {exc}\n"
+                         "Run: python -m pip install -r tests/requirements.txt")
 
 import argparse
 import asyncio
