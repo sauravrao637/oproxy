@@ -45,7 +45,7 @@ jobs:
         run: cargo xtask build-ui
 
       - name: Rust tests
-        run: RUSTFLAGS="-D warnings" cargo test
+        run: make test-rust
 
       # `cargo xtask check-dist` (xtask/src/main.rs) — same command as
       # `make check-dist` locally.
