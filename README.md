@@ -59,7 +59,7 @@ The checked-in Compose file enables MITM, HTTP/3 on UDP `8443`, persistent certs
 
 ### Source
 
-Requirements: Rust 1.85+ and Node.js 22.12+.
+Requirements: [rustup](https://rustup.rs) and Node.js 22.12+. Rustup installs the pinned Rust version for you.
 
 ```bash
 cargo run --release

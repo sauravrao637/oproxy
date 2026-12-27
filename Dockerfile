@@ -8,8 +8,8 @@ COPY src/design ./
 RUN npm run build
 
 # ── Build stage ────────────────────────────────────────────────────────────────
-# edition 2024 requires Rust 1.85+
-FROM rust:1.95-slim AS builder
+# Keep in step with rust-toolchain.toml.
+FROM rust:1.98-slim AS builder
 
 WORKDIR /build
 
