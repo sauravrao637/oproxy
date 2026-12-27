@@ -1,5 +1,6 @@
 """Live listener collision and foreign readiness rejection."""
 
+import os
 import socket
 import unittest
 from unittest.mock import Mock, patch
@@ -13,6 +14,8 @@ class ProxyOwnershipTests(unittest.TestCase):
         with IsolatedProxy() as proxy:
             proxy.stop()
             with socket.socket() as other:
+                if os.name != "nt":
+                    other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 other.bind(("127.0.0.1", urlsplit(proxy.url).port))
                 other.listen()
                 with patch("fixtures.isolated_proxy.subprocess.Popen") as spawn:

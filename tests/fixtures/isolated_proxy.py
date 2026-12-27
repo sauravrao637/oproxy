@@ -95,6 +95,10 @@ class IsolatedProxy:
         with socket.socket() as listener:
             if os.name == "nt":
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                # Allow rebinding while old connections sit in TIME_WAIT;
+                # a live listener on the port still fails the bind.
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("127.0.0.1", urlsplit(self.url).port))
         env = {k: v for k, v in os.environ.items() if not k.startswith("OPROXY_")}
         env.update(OPROXY_CONFIG=str(self.config_path), OPROXY_UPDATE_CHECK="false")

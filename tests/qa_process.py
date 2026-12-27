@@ -146,6 +146,10 @@ def check_listener_ports(config):
         with socket.socket(family, kind) as listener:
             if os.name == "nt":
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                # Allow rebinding while old connections sit in TIME_WAIT;
+                # a live listener on the port still fails the bind.
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind((host, port))
 
 
