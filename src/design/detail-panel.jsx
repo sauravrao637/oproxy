@@ -397,6 +397,19 @@ function RequestTab({ s, raw }) {
 
 function ResponseTab({ s, raw }) {
   const body = raw ? (s.resBodyRaw || s.resBody) : s.resBody;
+  if (s.resBodyEncoding === 'base64') {
+    return (
+      <div className="section">
+        <h4>Response Body <span className="meta">{fmtBytes(s.resSize)} &middot; binary/base64</span></h4>
+        <div className="sec-body">
+          {s.tags.includes('streamed') && <p className="mute">streamed past the proxy &mdash; body shown may be truncated at the configured capture limit, not the full transfer</p>}
+          {raw
+            ? <CodeBlock title="Response Body (raw)" lang="base64" content={s.resBodyRaw || ''} />
+            : <span className="mute">Encoded capture withheld in redacted view. Use the raw view to inspect base64 bytes.</span>}
+        </div>
+      </div>
+    );
+  }
   if (s.resSize === 0 || !body) {
     const streamed = s.tags.includes('streamed');
     return (

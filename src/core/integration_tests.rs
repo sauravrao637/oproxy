@@ -377,30 +377,180 @@ mod tests {
 
     #[tokio::test]
     async fn encoded_stream_too_large_records_terminal_413() {
+        for encoding in ["gzip", "zstd"] {
+            assert_encoded_stream_limit(encoding, false).await;
+        }
+    }
+
+    #[cfg(feature = "http3")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http3_trusted_exchange_records_exact_response() {
+        use bytes::{Buf, Bytes};
+        use rustls::pki_types::pem::PemObject;
+        use std::time::Duration;
+
+        crate::transport::tls::install_default_crypto_provider();
+        let directory = std::env::temp_dir().join(format!("h3-{}", uuid::Uuid::new_v4()));
+        let ca = Arc::new(
+            crate::certs::CertificateAuthority::new(&directory)
+                .await
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in
+            rustls::pki_types::CertificateDer::pem_slice_iter(ca.get_root_cert_pem().as_bytes())
+        {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let nonce = format!("quic-response-{}", uuid::Uuid::new_v4());
+        let payload = nonce.clone();
+        let upstream = Router::new().route(
+            "/nonce",
+            axum::routing::get(move || {
+                let payload = payload.clone();
+                async move { (StatusCode::CREATED, payload) }
+            }),
+        );
+        let origin_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_socket.local_addr().unwrap();
+        let origin =
+            tokio::spawn(async move { axum::serve(origin_socket, upstream).await.unwrap() });
+        let sessions = Arc::new(SessionManager::new(10_000));
+        let engine = engine_with_inspection(sessions.clone()).await;
+        let server = crate::transport::http3::bind_h3_listener("127.0.0.1", 0, ca)
+            .await
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let listener = tokio::spawn(crate::transport::http3::run_h3_listener(
+            server, engine, receiver,
+        ));
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        ));
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(config);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut untrusted_tls = rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            untrusted_tls.alpn_protocols = vec![b"h3".to_vec()];
+            let untrusted = quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(untrusted_tls).unwrap(),
+            ));
+            assert!(
+                client
+                    .connect_with(untrusted, server_addr, "localhost")
+                    .unwrap()
+                    .await
+                    .is_err()
+            );
+            let connection = client
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+            let handshake = connection
+                .handshake_data()
+                .unwrap()
+                .downcast::<quinn::crypto::rustls::HandshakeData>()
+                .unwrap();
+            assert_eq!(handshake.protocol.as_deref(), Some(b"h3".as_slice()));
+            let (mut driver, mut sender) =
+                h3::client::new(h3_quinn::Connection::new(connection.clone()))
+                    .await
+                    .unwrap();
+            let driver_task = tokio::spawn(async move {
+                futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await
+            });
+            let request = Request::builder()
+                .uri(format!("http://{origin_addr}/nonce"))
+                .body(())
+                .unwrap();
+            let mut stream = sender.send_request(request).await.unwrap();
+            stream.finish().await.unwrap();
+            let response = stream.recv_response().await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let mut body = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                let size = chunk.remaining();
+                body.extend_from_slice(&chunk.copy_to_bytes(size));
+            }
+            assert_eq!(body, nonce.as_bytes());
+            sessions.flush().await;
+            let captured = sessions.get_all_sessions();
+            assert_eq!(captured.len(), 1);
+            let response = captured[0].response.as_ref().unwrap();
+            assert_eq!(response.status, 201);
+            assert_eq!(response.body, Bytes::from(body));
+            let saved = directory.join("session.json");
+            sessions.save_to_file(&saved).await.unwrap();
+            let restored = SessionManager::new(10_000);
+            restored.load_from_file(&saved).await.unwrap();
+            restored.flush().await;
+            assert_eq!(
+                serde_json::to_value(restored.get_all_sessions()).unwrap(),
+                serde_json::to_value(captured).unwrap()
+            );
+            drop(stream);
+            drop(sender);
+            connection.close(0u32.into(), b"test complete");
+            driver_task.await.unwrap();
+        })
+        .await
+        .expect("HTTP/3 exchange timed out");
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .unwrap()
+            .unwrap();
+        client.close(0u32.into(), b"test complete");
+        tokio::time::timeout(Duration::from_secs(5), client.wait_idle())
+            .await
+            .unwrap();
+        origin.abort();
+        assert!(origin.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn encoded_stream_at_limit_decodes_and_records_success() {
+        for encoding in ["gzip", "zstd"] {
+            assert_encoded_stream_limit(encoding, true).await;
+        }
+    }
+
+    async fn assert_encoded_stream_limit(encoding: &'static str, at_limit: bool) {
         use axum::http::header;
         use axum::routing::get;
         use bytes::Bytes;
         use flate2::{Compression, write::GzEncoder};
         use std::io::Write as _;
 
+        let payload = b"compressible response payload ".repeat(64);
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder
-            .write_all(b"this compressed response is intentionally over the tiny cap")
-            .unwrap();
-        let gzipped = Bytes::from(encoder.finish().unwrap());
-        assert!(
-            gzipped.len() > 8,
-            "test fixture must exceed the configured cap"
-        );
+        encoder.write_all(&payload).unwrap();
+        let encoded = Bytes::from(match encoding {
+            "gzip" => encoder.finish().unwrap(),
+            "zstd" => zstd::stream::encode_all(&payload[..], 0).unwrap(),
+            _ => panic!("unsupported fixture encoding"),
+        });
+        assert!(payload.len() > encoded.len());
+        let cap = encoded.len() - usize::from(!at_limit);
+        let expected_status = if at_limit { 200 } else { 413 };
 
         let upstream = Router::new().route(
-            "/gzip",
+            "/encoded",
             get(move || {
-                let gzipped = gzipped.clone();
+                let encoded = encoded.clone();
                 async move {
-                    let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(gzipped)]);
+                    let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(encoded)]);
                     (
-                        [(header::CONTENT_ENCODING, "gzip")],
+                        [(header::CONTENT_ENCODING, encoding)],
                         Body::from_stream(stream),
                     )
                 }
@@ -408,40 +558,63 @@ mod tests {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let origin = tokio::spawn(async move {
             axum::serve(listener, upstream).await.unwrap();
         });
 
         let sessions: SharedSessionManager = Arc::new(SessionManager::new(10_000));
         let engine = engine_with_inspection(sessions.clone()).await;
-        engine.set_max_body_bytes(8);
+        engine.set_max_body_bytes(cap);
 
         let response = engine
             .handle_request(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("http://127.0.0.1:{}/gzip", addr.port()))
+                    .uri(format!("http://127.0.0.1:{}/encoded", addr.port()))
                     .header("host", format!("127.0.0.1:{}", addr.port()))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await;
 
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.status().as_u16(), expected_status);
+        if at_limit {
+            assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        }
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert!(
-            String::from_utf8_lossy(&body).contains("encoded response exceeded max_body_bytes")
-        );
+        if at_limit {
+            assert_eq!(body.as_ref(), payload.as_slice());
+        } else {
+            assert!(
+                String::from_utf8_lossy(&body).contains("encoded response exceeded max_body_bytes")
+            );
+        }
 
         sessions.flush().await;
         let recorded = sessions.get_all_sessions();
         assert_eq!(recorded.len(), 1);
         let exchange = &recorded[0];
+        assert_eq!(exchange.response.as_ref().unwrap().body, body);
+        let path =
+            std::env::temp_dir().join(format!("encoded-session-{}.json", uuid::Uuid::new_v4()));
+        sessions.save_to_file(&path).await.unwrap();
+        let restored = SessionManager::new(10_000);
+        restored.load_from_file(&path).await.unwrap();
+        restored.flush().await;
+        std::fs::remove_file(&path).unwrap();
+        let restored_sessions = restored.get_all_sessions();
+        assert_eq!(restored_sessions.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&restored_sessions[0]).unwrap(),
+            serde_json::to_value(exchange).unwrap()
+        );
+        origin.abort();
+        assert!(origin.await.unwrap_err().is_cancelled());
         assert_eq!(
             exchange.response.as_ref().map(|response| response.status),
-            Some(413)
+            Some(expected_status)
         );
         assert!(
             exchange.flow.iter().any(|event| matches!(
@@ -452,7 +625,7 @@ mod tests {
         );
         assert!(matches!(
             exchange.flow.last(),
-            Some(crate::session::RequestFlowEvent::Completed { status: 413, .. })
+            Some(crate::session::RequestFlowEvent::Completed { status, .. }) if *status == expected_status
         ));
     }
 

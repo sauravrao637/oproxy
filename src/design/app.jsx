@@ -294,6 +294,24 @@ function normalizeInspectorData(data) {
   return null;
 }
 
+// The recorder stores any body that is not valid UTF-8 as base64. That includes
+// readable text in another charset, or UTF-8 cut mid-character by the capture
+// limit, so decode those for display. Compressed or binary bodies return null.
+function decodeTextCapture(res, contentType) {
+  if (res?.body_encoding !== 'base64') return null;
+  const encoded = Object.entries(res.headers || {}).some(([name, value]) =>
+    name.toLowerCase() === 'content-encoding' && !['', 'identity'].includes(String(value).trim().toLowerCase()));
+  const mime = contentType.split(';')[0].trim().toLowerCase();
+  if (encoded || !/^text\/|[/+](json|xml|javascript|x-www-form-urlencoded)$/.test(mime)) return null;
+  const charset = /charset\s*=\s*"?([^\s;"]+)/i.exec(contentType)?.[1] || 'utf-8';
+  try {
+    const bytes = Uint8Array.from(atob(res.body || ''), c => c.charCodeAt(0));
+    let decoder;
+    try { decoder = new TextDecoder(charset); } catch { decoder = new TextDecoder(); }
+    return decoder.decode(bytes);
+  } catch { return null; }
+}
+
 function adaptExchange(exchange, idx) {
   const req = exchange.request || {};
   const res = exchange.response || null;
@@ -303,6 +321,7 @@ function adaptExchange(exchange, idx) {
   const resHeadersRaw = res?.headers || {};
   const reqContentType = reqHeadersRaw['content-type'] || reqHeadersRaw['Content-Type'] || '';
   const resContentType = resHeadersRaw['content-type'] || resHeadersRaw['Content-Type'] || '';
+  const resText = decodeTextCapture(res, resContentType) ?? (res?.body_encoding === 'base64' ? null : res?.body || '');
   const status = metrics.status_code || res?.status || 0;
   const ttfb = metrics.ttfb_ms || metrics.latency_ms || 0;
   const body = metrics.body_ms || Math.max(0, (metrics.latency_ms || 0) - ttfb);
@@ -361,11 +380,12 @@ function adaptExchange(exchange, idx) {
     reqHeadersRaw,
     resHeadersRaw,
     reqBodyRaw: req.body || '',
-    resBodyRaw: res?.body || '',
+    resBodyRaw: resText ?? (res?.body || ''),
+    resBodyEncoding: resText === null ? 'base64' : null,
     reqHeaders: redactHeaders(reqHeadersRaw),
     resHeaders: redactHeaders(resHeadersRaw),
     reqBody: redactBodyText(req.body || '', reqContentType),
-    resBody: redactBodyText(res?.body || '', resContentType),
+    resBody: resText === null ? '' : redactBodyText(resText, resContentType),
     inspector: normalizeInspectorData(exchange.inspector_data),
     flow: exchange.flow || [],
     rewriteApplied: tags.includes('rewrite') ? 'rewrite applied' : '',

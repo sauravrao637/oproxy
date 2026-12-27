@@ -314,11 +314,12 @@ impl RequestContext {
 /// A captured response. See [`RequestContext`] — `body` is the single source of
 /// truth as raw [`Bytes`].
 ///
-/// On the wire the `body` field serialises as a string: base64 for binary
-/// content-types (so the UI can render images and binary survives export/replay)
-/// and lossy UTF-8 otherwise.
+/// In JSON, valid unencoded text remains a string. Binary, content-encoded,
+/// or non-UTF-8 retained bytes use base64 with `body_encoding: "base64"`.
+/// Original HTTP headers are preserved. Unmarked historical records retain
+/// their legacy content-type-based decoding behavior.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(into = "ResponseContextWire", from = "ResponseContextWire")]
+#[serde(into = "ResponseContextWire", try_from = "ResponseContextWire")]
 pub struct ResponseContext {
     pub status: u16,
     pub headers: HeaderMap,
@@ -487,6 +488,9 @@ struct ResponseContextWire {
     status: u16,
     headers: HashMap<String, String>,
     body: String,
+    /// Encoding of retained bytes, independent of the original HTTP headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_encoding: Option<String>,
     request_uri: String,
     #[serde(default)]
     session_id: Option<String>,
@@ -498,15 +502,28 @@ struct ResponseContextWire {
 
 impl From<ResponseContext> for ResponseContextWire {
     fn from(ctx: ResponseContext) -> Self {
-        let body = if is_binary_content_type(&content_type_of(&ctx.headers)) {
-            base64::engine::general_purpose::STANDARD.encode(&ctx.body)
-        } else {
-            String::from_utf8_lossy(&ctx.body).into_owned()
+        let encoded = ctx.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-encoding")
+                && value.split(',').any(|coding| {
+                    let coding = coding.trim();
+                    !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
+                })
+        });
+        let text = std::str::from_utf8(&ctx.body);
+        let (body, body_encoding) = match text {
+            Ok(text) if !encoded && !is_binary_content_type(&content_type_of(&ctx.headers)) => {
+                (text.to_owned(), None)
+            }
+            _ => (
+                base64::engine::general_purpose::STANDARD.encode(&ctx.body),
+                Some("base64".to_owned()),
+            ),
         };
         ResponseContextWire {
             status: ctx.status,
             headers: ctx.headers.into(),
             body,
+            body_encoding,
             request_uri: ctx.request_uri,
             session_id: ctx.session_id,
             ttfb_ms: ctx.ttfb_ms,
@@ -515,10 +532,21 @@ impl From<ResponseContext> for ResponseContextWire {
     }
 }
 
-impl From<ResponseContextWire> for ResponseContext {
-    fn from(wire: ResponseContextWire) -> Self {
+impl TryFrom<ResponseContextWire> for ResponseContext {
+    type Error = String;
+
+    fn try_from(wire: ResponseContextWire) -> Result<Self, Self::Error> {
         let headers: HeaderMap = wire.headers.into();
-        let body = if is_binary_content_type(&content_type_of(&headers)) {
+        let body = if let Some(encoding) = wire.body_encoding {
+            if encoding != "base64" {
+                return Err(format!("unsupported response body_encoding: {encoding}"));
+            }
+            Bytes::from(
+                base64::engine::general_purpose::STANDARD
+                    .decode(wire.body.as_bytes())
+                    .map_err(|error| format!("invalid base64 response body: {error}"))?,
+            )
+        } else if is_binary_content_type(&content_type_of(&headers)) {
             base64::engine::general_purpose::STANDARD
                 .decode(wire.body.as_bytes())
                 .map(Bytes::from)
@@ -526,7 +554,7 @@ impl From<ResponseContextWire> for ResponseContext {
         } else {
             Bytes::from(wire.body.into_bytes())
         };
-        ResponseContext {
+        Ok(ResponseContext {
             status: wire.status,
             headers,
             body,
@@ -535,7 +563,7 @@ impl From<ResponseContextWire> for ResponseContext {
             ttfb_ms: wire.ttfb_ms,
             body_ms: wire.body_ms,
             ..Default::default()
-        }
+        })
     }
 }
 
