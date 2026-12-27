@@ -789,15 +789,28 @@ fn bool_true() -> bool {
     true
 }
 
+/// Import `sessions` and wait until they are readable. Imports are queued to
+/// the background writer, so replying earlier would let a client that reads a
+/// session straight away get "session not found".
+async fn import_and_wait(
+    session_manager: &crate::session::SharedSessionManager,
+    sessions: Vec<crate::session::Exchange>,
+    merge: bool,
+) -> usize {
+    if !merge {
+        session_manager.clear_sessions();
+    }
+    let count = sessions.len();
+    session_manager.import_sessions(sessions);
+    session_manager.flush().await;
+    count
+}
+
 pub(super) async fn import_sessions(
     State(state): State<Arc<AppState>>,
     axum::extract::Json(req): axum::extract::Json<ImportRequest>,
 ) -> impl IntoResponse {
-    if !req.merge {
-        state.session_manager.clear_sessions();
-    }
-    let count = req.sessions.len();
-    state.session_manager.import_sessions(req.sessions);
+    let count = import_and_wait(&state.session_manager, req.sessions, req.merge).await;
     axum::Json(serde_json::json!({ "imported": count }))
 }
 
@@ -862,12 +875,8 @@ pub(super) async fn import_har(
     axum::extract::Query(q): axum::extract::Query<HarImportQuery>,
     axum::extract::Json(har): axum::extract::Json<crate::har::Har>,
 ) -> impl IntoResponse {
-    if !q.merge {
-        state.session_manager.clear_sessions();
-    }
     let exchanges: Vec<_> = crate::har::har_to_exchanges(&har);
-    let count = exchanges.len();
-    state.session_manager.import_sessions(exchanges);
+    let count = import_and_wait(&state.session_manager, exchanges, q.merge).await;
     axum::Json(serde_json::json!({ "imported": count }))
 }
 
@@ -876,6 +885,24 @@ mod tests {
     use super::{aggregate_connections, peak_concurrency};
     use crate::middleware::RequestContext;
     use crate::session::Exchange;
+
+    #[tokio::test]
+    async fn imported_sessions_are_readable_when_import_returns() {
+        let sessions: crate::session::SharedSessionManager =
+            std::sync::Arc::new(crate::session::SessionManager::new(10));
+        let exchange = |id: &str| ex(id, None, None, "example.com", "/");
+
+        let count = super::import_and_wait(&sessions, vec![exchange("first")], true).await;
+        assert_eq!(count, 1);
+        assert!(sessions.get_session("first").is_some());
+
+        super::import_and_wait(&sessions, vec![exchange("merged")], true).await;
+        assert_eq!(sessions.get_all_sessions().len(), 2);
+
+        super::import_and_wait(&sessions, vec![exchange("replacement")], false).await;
+        assert_eq!(sessions.get_all_sessions().len(), 1);
+        assert!(sessions.get_session("replacement").is_some());
+    }
 
     #[test]
     fn peak_concurrency_serial_intervals_is_one() {
