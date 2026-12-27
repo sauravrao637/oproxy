@@ -416,7 +416,9 @@ function ResponseTab({ s, raw }) {
       <div className="section">
         <h4>Response Body <span className="meta">{fmtBytes(s.resSize)}</span></h4>
         <div className="sec-body">
-          {streamed ? <NotCapturedNotice sizeBytes={s.resSize} /> : <span className="mute">(empty body)</span>}
+          {streamed ? <NotCapturedNotice sizeBytes={s.resSize} /> : <span className="mute">
+            {s.resSize ? `body not saved with this session (${fmtBytes(s.resSize)} reported)` : '(empty body)'}
+          </span>}
         </div>
       </div>
     );

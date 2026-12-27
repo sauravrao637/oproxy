@@ -74,4 +74,9 @@ async function importSession(request, session, merge = false) {
   expect(res.ok()).toBeTruthy();
 }
 
-module.exports = { gotoRail, sampleSession, importSession, resetWorkspace };
+async function exportHar(page, choice) {
+  await page.getByTitle('Export as HAR').click();
+  await page.getByRole('menuitem', { name: choice }).click();
+}
+
+module.exports = { exportHar, gotoRail, sampleSession, importSession, resetWorkspace };

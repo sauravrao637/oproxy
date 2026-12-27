@@ -19,7 +19,7 @@ The Assistant is an OpenAI-compatible control-plane client: it can inspect curre
 - Capture HTTP and HTTPS traffic, with MITM support for HTTPS.
 - Inspect headers, bodies, status, timing, tags, notes, JWTs, GraphQL, gRPC metadata, and WebSocket frames.
 - Replay captured requests or edit them in Compose.
-- Export captures as HAR, cURL, Fetch, or Python snippets.
+- Export captures as HAR (redacted by default, or raw), cURL, Fetch, or Python snippets.
 - Modify traffic with rules, mocks, map-local/map-remote, access rules, throttling, breakpoints, DNS overrides, Lua scripts, and upstream proxy chaining.
 - Use the Assistant to inspect sessions, understand proxy state, and prepare confirmed changes through an OpenAI-compatible chat model.
 - Run from Docker, Docker Compose, or source.

@@ -17,13 +17,25 @@ test.describe('Dialogs and downloads', () => {
     await expect(page.getByText('Focus search')).toHaveCount(2);
   });
 
-  test('export action downloads HAR directly', async ({ page }) => {
+  test('export button opens a menu and closes it again', async ({ page }) => {
     await page.goto('/');
-    const [download] = await Promise.all([
-      page.waitForEvent('download'),
-      page.getByTitle('Export as HAR').click(),
-    ]);
-    expect(download.suggestedFilename()).toBe('oproxy-session.har');
+    const button = page.getByTitle('Export as HAR');
+    await button.click();
+    await expect(page.getByRole('menuitem')).toHaveCount(2);
+    await expect(button).toHaveAttribute('aria-expanded', 'true');
+    await button.click();
+    await expect(page.getByRole('menu')).toHaveCount(0);
+  });
+
+  test('confirm dialogs show names as text and close on Escape', async ({ page }) => {
+    await page.goto('/');
+    await page.evaluate(() => { window['confirmAction']('Delete "<img id=injected>"?', 'Delete'); });
+    const dialog = page.getByRole('alertdialog');
+    await expect(dialog).toContainText('<img id=injected>');
+    await expect(page.locator('#injected')).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
   });
 
   test('rule form dialog can open and cancel', async ({ page }) => {

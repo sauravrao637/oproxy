@@ -10,6 +10,10 @@ function normalizeItems(items = []) {
   return items.filter(item => item && !item.hidden);
 }
 
+function menuItems(node) {
+  return [...(node?.querySelectorAll('[role="menuitem"]:enabled') || [])];
+}
+
 function ContextMenu({ menu, onClose }) {
   const ref = React.useRef(null);
   const items = normalizeItems(menu?.items);
@@ -24,6 +28,16 @@ function ContextMenu({ menu, onClose }) {
       top: clamp(menu.y, 8, Math.max(8, window.innerHeight - rect.height - 8)),
     });
   }, [menu?.x, menu?.y, items.length]);
+
+  // Take focus so the menu works from the keyboard, and hand it back on close
+  // unless the chosen item moved it elsewhere, such as to a dialog.
+  React.useEffect(() => {
+    const previous = document.activeElement;
+    menuItems(ref.current)[0]?.focus({ preventScroll: true });
+    return () => {
+      if (document.activeElement === document.body) previous?.focus?.({ preventScroll: true });
+    };
+  }, []);
 
   React.useEffect(() => {
     const dismiss = (event) => {
@@ -54,6 +68,16 @@ function ContextMenu({ menu, onClose }) {
     onClose?.();
   };
 
+  const onKeyDown = (event) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const enabled = menuItems(ref.current);
+    const next = enabled.indexOf(document.activeElement) + step;
+    enabled[(next + enabled.length) % enabled.length]?.focus();
+  };
+
   return (
     <div
       ref={ref}
@@ -61,6 +85,7 @@ function ContextMenu({ menu, onClose }) {
       role="menu"
       style={{ left: pos.left, top: pos.top }}
       onClick={event => event.stopPropagation()}
+      onKeyDown={onKeyDown}
       onContextMenu={event => event.preventDefault()}
     >
       {(menu.title || menu.subtitle) && (

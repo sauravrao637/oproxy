@@ -843,19 +843,22 @@ pub(super) async fn export_har(
         }
         map
     };
-    let har = if q.raw.unwrap_or(false) {
-        crate::har::exchanges_to_har(&exchanges)
+    let (har, disposition) = if q.raw.unwrap_or(false) {
+        (
+            crate::har::exchanges_to_har(&exchanges),
+            "attachment; filename=\"capture-raw.har\"",
+        )
     } else {
-        crate::har::exchanges_to_har_redacted(&exchanges)
+        (
+            crate::har::exchanges_to_har_redacted(&exchanges),
+            "attachment; filename=\"capture.har\"",
+        )
     };
     match serde_json::to_string_pretty(&har) {
         Ok(json) => (
             [
                 (header::CONTENT_TYPE, "application/json"),
-                (
-                    header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"capture.har\"",
-                ),
+                (header::CONTENT_DISPOSITION, disposition),
             ],
             json,
         )
