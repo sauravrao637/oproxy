@@ -3,7 +3,7 @@ const { test, expect } = require('@playwright/test');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { sampleSession, importSession, resetWorkspace } = require('./helpers');
+const { exportHar, sampleSession, importSession, resetWorkspace } = require('./helpers');
 
 test.describe('Import / Export flows', () => {
   test('export HAR from UI downloads file', async ({ page }) => {
@@ -22,7 +22,7 @@ test.describe('Import / Export flows', () => {
 
     const [download] = await Promise.all([
       page.waitForEvent('download'),
-      page.getByTitle('Export as HAR').click(),
+      exportHar(page, /^Redacted/),
     ]);
     expect(download.suggestedFilename()).toBe('oproxy-session.har');
   });

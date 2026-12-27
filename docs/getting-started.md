@@ -57,3 +57,23 @@ curl --cacert oproxy-ca.crt -x http://127.0.0.1:8080 https://example.com
 
 For browsers, configure a manual HTTP and HTTPS proxy at `127.0.0.1:8080`, then import the CA from `/admin/ca` into the browser or OS trust store.
 
+## Export and Share
+
+The download button in the toolbar exports every session as a HAR file. To
+export only some, tick them in the list and use **Export HAR** there. Both offer:
+
+- **Redacted**, for sharing. Passwords, tokens and cookies are hidden. Images and
+  compressed bodies are left out, because they cannot be checked for secrets.
+- **Raw**, for your own use. It holds every body byte for byte, and every secret.
+
+Redaction is best effort, so look through a file before you share it. The upload
+button next to it opens HAR files from oproxy, browsers and other tools.
+
+From a script:
+
+```bash
+curl http://127.0.0.1:8080/admin/sessions/export/har -o session.har
+curl "http://127.0.0.1:8080/admin/sessions/export/har?raw=true" -o session-raw.har
+```
+
+Add `&ids=<id>,<id>` to pick sessions, and your admin token if you set one.

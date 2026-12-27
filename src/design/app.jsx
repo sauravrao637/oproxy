@@ -4,7 +4,7 @@ const {
   Icon, SessionsTable, DetailPanel, RulesSurface, BreakpointsSurface,
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
-  ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction,
+  ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu,
 } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
@@ -557,9 +557,10 @@ function fallbackCopy(text) {
   ta.remove();
 }
 
-async function downloadHar(ids = null, filename = 'oproxy-session.har') {
+async function downloadHar({ ids, name, raw }) {
   const params = new URLSearchParams();
   if (ids?.length) params.set('ids', ids.join(','));
+  if (raw) params.set('raw', 'true');
   const suffix = params.toString() ? `?${params}` : '';
   const res = await fetch(`/admin/sessions/export/har${suffix}`);
   if (!res.ok) throw new Error(await res.text());
@@ -567,9 +568,49 @@ async function downloadHar(ids = null, filename = 'oproxy-session.har') {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = `${name}${raw ? '-raw' : ''}.har`;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+/** Export button with a redacted (default) and a raw choice. */
+function HarExportButton({ getIds, name, children, ...button }) {
+  const [menu, setMenu] = React.useState(null);
+  const save = async (raw) => {
+    if (raw && !await confirmAction(
+      'Export unredacted data? The file will contain any passwords, tokens and cookies in these sessions.',
+      'Export raw', 'warn',
+    )) return;
+    downloadHar({ ids: getIds?.(), name, raw }).catch(showDownloadError);
+  };
+  const toggle = (event) => {
+    const { left, bottom } = event.currentTarget.getBoundingClientRect();
+    setMenu(menu ? null : {
+      x: left,
+      y: bottom + 4,
+      title: 'Export as HAR',
+      items: [
+        { id: 'redacted', icon: 'shield', label: 'Redacted: hides secrets, leaves out images', onSelect: () => save(false) },
+        { id: 'raw', icon: 'download', label: 'Raw: everything, including secrets', onSelect: () => save(true) },
+      ],
+    });
+  };
+  return (
+    <>
+      <button
+        {...button}
+        aria-haspopup="menu"
+        aria-expanded={!!menu}
+        // Keep the open menu's click-outside handler from closing it first,
+        // so this click closes it instead of reopening it.
+        onMouseDown={event => menu && event.stopPropagation()}
+        onClick={toggle}
+      >
+        {children}
+      </button>
+      {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
+    </>
+  );
 }
 
 function clientProxyAddress(cfg) {
@@ -1625,12 +1666,9 @@ function App() {
                 {bulkSel.size > 0 && (
                   <div className="bulk-bar">
                     <span><b>{bulkSel.size}</b> selected</span>
-                    <button
-                      className="btn sm"
-                      onClick={() => downloadHar(selectedSessions().map(s => s.id), 'oproxy-selected.har').catch(showDownloadError)}
-                    >
+                    <HarExportButton className="btn sm" name="oproxy-selected" getIds={() => selectedSessions().map(s => s.id)}>
                       Export HAR
-                    </button>
+                    </HarExportButton>
                     <button className="btn sm" onClick={replaySelected}>Replay all</button>
                     <button className="btn sm ghost" onClick={() => setBulkSel(new Set())}>Clear</button>
                   </div>
@@ -1829,7 +1867,6 @@ function App() {
 
 /* ===== Top bar ===== */
 function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, setRegexMode, theme, setTheme, onClear, onShortcuts, setActiveRail, activeRail, sessions, onImportFile }) {
-  const exportHar = () => downloadHar(null, 'oproxy-session.har').catch(showDownloadError);
   const importInputRef = React.useRef(null);
   return (
     <div className="topbar">
@@ -1870,7 +1907,9 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, set
             await onImportFile?.(file);
           }}
         />
-        <button className="icon-btn" onClick={exportHar} title="Export as HAR" aria-label="Export as HAR"><Icon name="download" size={14} /></button>
+        <HarExportButton className="icon-btn" name="oproxy-session" title="Export as HAR" aria-label="Export as HAR">
+          <Icon name="download" size={14} />
+        </HarExportButton>
       </div>
 
       {activeRail === 'sessions' && (

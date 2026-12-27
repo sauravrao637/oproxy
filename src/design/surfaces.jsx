@@ -140,16 +140,26 @@ function confirmAction(message, confirmLabel = 'Confirm', tone = 'primary') {
     overlay.className = 'ui-dialog-backdrop';
     const buttonClass = tone === 'danger' ? 'btn danger' : 'btn primary';
     overlay.innerHTML = `
-      <form class="ui-dialog">
-        <h3>${message}</h3>
+      <form class="ui-dialog" role="alertdialog" aria-modal="true">
+        <h3></h3>
         <div class="ui-dialog-actions">
           <button type="button" class="btn ghost" data-cancel>Cancel</button>
           <button type="submit" class="${buttonClass}">${confirmLabel}</button>
         </div>
       </form>`;
+    // Messages can hold rule and file names, so never treat them as HTML.
+    overlay.querySelector('h3').textContent = message;
+    overlay.querySelector('form').setAttribute('aria-label', message);
     document.body.appendChild(overlay);
-    const close = (result) => { overlay.remove(); resolve(result); };
-    overlay.querySelector('[data-cancel]').addEventListener('click', () => close(false));
+    const previous = document.activeElement;
+    const close = (result) => { overlay.remove(); previous?.focus?.(); resolve(result); };
+    const cancel = overlay.querySelector('[data-cancel]');
+    cancel.focus();
+    cancel.addEventListener('click', () => close(false));
+    overlay.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') close(false);
+    });
     overlay.addEventListener('click', e => { if (e.target === overlay) close(false); });
     overlay.querySelector('form').addEventListener('submit', e => { e.preventDefault(); close(true); });
   });

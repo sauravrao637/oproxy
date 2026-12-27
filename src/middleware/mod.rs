@@ -201,6 +201,17 @@ impl<'de> Deserialize<'de> for HeaderMap {
     }
 }
 
+/// Whether the body bytes are compressed or otherwise content-encoded.
+pub(crate) fn is_content_encoded(headers: &HeaderMap) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && value.split(',').any(|coding| {
+                let coding = coding.trim();
+                !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
+            })
+    })
+}
+
 fn content_type_of(headers: &HeaderMap) -> String {
     headers.get("content-type").cloned().unwrap_or_default()
 }
@@ -502,16 +513,13 @@ struct ResponseContextWire {
 
 impl From<ResponseContext> for ResponseContextWire {
     fn from(ctx: ResponseContext) -> Self {
-        let encoded = ctx.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("content-encoding")
-                && value.split(',').any(|coding| {
-                    let coding = coding.trim();
-                    !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
-                })
-        });
+        let encoded = is_content_encoded(&ctx.headers);
         let text = std::str::from_utf8(&ctx.body);
         let (body, body_encoding) = match text {
-            Ok(text) if !encoded && !is_binary_content_type(&content_type_of(&ctx.headers)) => {
+            Ok(text)
+                if text.is_empty()
+                    || !encoded && !is_binary_content_type(&content_type_of(&ctx.headers)) =>
+            {
                 (text.to_owned(), None)
             }
             _ => (

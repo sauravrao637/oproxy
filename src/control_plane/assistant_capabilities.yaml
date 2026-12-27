@@ -176,6 +176,7 @@ features:
     notes:
       - Session reads are automatic; clearing captured sessions requires confirmation.
       - Saving, loading, importing, and HAR export/import are UI-only actions the assistant cannot perform; direct the user to the Sessions toolbar buttons instead of proposing an action.
+      - The Export as HAR button offers a redacted file (default, for sharing) and a raw file with every body and secret, which asks for confirmation.
       - Bodies and sensitive headers must be redacted before model context.
       - Sessions carry protocol identity (downstream protocol, negotiated upstream protocol, connection_id, stream_id) and can be sorted by the protocol column.
       - Streamed exchanges record an event timeline (gRPC messages, WebSocket frames, breakpoint pauses, served mocks, tunnel open/close).

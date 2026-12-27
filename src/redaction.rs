@@ -1,25 +1,60 @@
+//! Hides credentials in exported sessions. The UI applies the same rules in
+//! `src/design/redaction.jsx`; `tests/redaction-cases.json` keeps them in step.
+
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
+
 use crate::middleware::HeaderMap;
 
 pub const REDACTED: &str = "[redacted]";
 
+/// `key=value` or `key: value` in free text, for the keys `is_sensitive_key`
+/// accepts. An unquoted value runs to the end of the line or form field, so it
+/// may hide too much but not too little.
+static SENSITIVE_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(",
+        r"[\w.%\[\]-]*(?:password|passwd|secret|api[_-]?key)[\w.%\[\]-]*",
+        r"|[\w.%\[\]-]*token(?:%5D|\])?",
+        r"|[\w-]*authorization|(?:set-)?cookie",
+        r")",
+        r#"(\\?["']?[ \t]*[:=][ \t]*)"#,
+        r#"(\\"[^"\\]+|"(?:[^"\\]|\\.)+|'(?:[^'\\]|\\.)+|[^&\r\n"'<>\\]+)"#,
+    ))
+    .expect("valid regex")
+});
+
 pub fn is_sensitive_key(key: &str) -> bool {
-    let key = key.trim().to_ascii_lowercase().replace('-', "_");
-    matches!(
-        key.as_str(),
-        "authorization"
-            | "cookie"
-            | "set_cookie"
-            | "x_api_key"
-            | "api_key"
-            | "access_token"
-            | "refresh_token"
-            | "password"
-            | "secret"
-            | "token"
-    ) || key.contains("password")
-        || key.contains("secret")
-        || key.ends_with("_token")
-        || key.contains("api_key")
+    let key: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(key.as_str(), "cookie" | "setcookie")
+        || key.ends_with("authorization")
+        || key.ends_with("token")
+        || ["password", "passwd", "secret", "apikey"]
+            .iter()
+            .any(|word| key.contains(word))
+}
+
+/// Hides credentials in text that has no structure to rely on: plain text,
+/// URLs, form bodies and JSON cut short by the capture limit.
+pub fn redact_text(text: &str) -> String {
+    SENSITIVE_PAIR
+        .replace_all(text, |pair: &Captures| {
+            let quote = opening_quote(&pair[3]);
+            format!("{}{}{quote}{REDACTED}", &pair[1], &pair[2])
+        })
+        .into_owned()
+}
+
+fn opening_quote(value: &str) -> &str {
+    ["\\\"", "\"", "'"]
+        .into_iter()
+        .find(|quote| value.starts_with(quote))
+        .unwrap_or_default()
 }
 
 pub fn redact_headers(headers: &HeaderMap) -> HeaderMap {
@@ -29,7 +64,7 @@ pub fn redact_headers(headers: &HeaderMap) -> HeaderMap {
             let value = if is_sensitive_key(k) {
                 REDACTED.to_string()
             } else {
-                v.clone()
+                redact_text(v)
             };
             (k.clone(), value)
         })
@@ -69,7 +104,7 @@ pub fn redact_body_text(body: &str) -> String {
         return serde_json::to_string_pretty(&value).unwrap_or_else(|_| REDACTED.to_string());
     }
 
-    redact_urlencoded_like(body)
+    redact_text(body)
 }
 
 fn collect_sensitive_body_values(body: &str, out: &mut Vec<String>) {
@@ -82,7 +117,9 @@ fn collect_sensitive_body_values(body: &str, out: &mut Vec<String>) {
         return;
     }
 
-    collect_sensitive_urlencoded_like_values(body, out);
+    for pair in SENSITIVE_PAIR.captures_iter(body) {
+        push_sensitive_value(out, pair[3].trim_start_matches(opening_quote(&pair[3])));
+    }
 }
 
 fn collect_sensitive_json_values(value: &serde_json::Value, key: &str, out: &mut Vec<String>) {
@@ -105,18 +142,6 @@ fn collect_sensitive_json_values(value: &serde_json::Value, key: &str, out: &mut
             push_sensitive_value(out, &b.to_string())
         }
         _ => {}
-    }
-}
-
-fn collect_sensitive_urlencoded_like_values(body: &str, out: &mut Vec<String>) {
-    let separator = if body.contains('&') { '&' } else { '\n' };
-    for part in body.split(separator) {
-        let Some((key, value)) = part.split_once('=') else {
-            continue;
-        };
-        if is_sensitive_key(key) {
-            push_sensitive_value(out, value);
-        }
     }
 }
 
@@ -147,25 +172,9 @@ fn redact_json_value(value: &mut serde_json::Value) {
                 redact_json_value(item);
             }
         }
+        serde_json::Value::String(text) => *text = redact_text(text),
         _ => {}
     }
-}
-
-fn redact_urlencoded_like(body: &str) -> String {
-    let separator = if body.contains('&') { '&' } else { '\n' };
-    body.split(separator)
-        .map(|part| {
-            let Some((key, value)) = part.split_once('=') else {
-                return part.to_string();
-            };
-            if is_sensitive_key(key) {
-                format!("{key}={REDACTED}")
-            } else {
-                format!("{key}={value}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(&separator.to_string())
 }
 
 #[cfg(test)]
@@ -187,6 +196,34 @@ mod tests {
         assert_eq!(
             redacted.get("content-type").map(String::as_str),
             Some("application/json")
+        );
+    }
+
+    #[test]
+    fn matches_the_cases_shared_with_the_ui() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/redaction-cases.json")).unwrap();
+        for case in cases {
+            assert_eq!(
+                redact_body_text(case["input"].as_str().unwrap()),
+                case["expected"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_credentials_inside_ordinary_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "location".to_string(),
+            "https://x.test/cb?access_token=abc123&state=1".to_string(),
+        );
+
+        assert_eq!(
+            redact_headers(&headers).get("location").unwrap(),
+            "https://x.test/cb?access_token=[redacted]&state=1"
         );
     }
 

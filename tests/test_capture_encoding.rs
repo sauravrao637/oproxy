@@ -58,14 +58,14 @@ fn encoded_and_truncated_captures_roundtrip_without_header_changes() {
     for (coding, bytes) in [("gzip", gzip), ("zstd", zstd)] {
         for mime in [None, Some("text/plain"), Some("application/json")] {
             for length in [0, bytes.len() - 1, bytes.len()] {
-                roundtrip(response(&bytes[..length], mime, Some(coding)), true);
+                roundtrip(response(&bytes[..length], mime, Some(coding)), length > 0);
             }
         }
     }
     for bytes in [b"\xff\x00".as_slice(), &"€".as_bytes()[..2]] {
         roundtrip(response(bytes, None, None), true);
     }
-    roundtrip(response(b"", Some("application/octet-stream"), None), true);
+    roundtrip(response(b"", Some("application/octet-stream"), None), false);
     roundtrip(response(b"abc", Some("image/png"), None), true);
     for coding in ["GZip", " identity , ZSTD ", "custom"] {
         roundtrip(
