@@ -561,7 +561,7 @@ impl ProxyEngine {
         let Some(session_manager) = self.short_circuit_session_manager.read().await.clone() else {
             return;
         };
-        let Some(session) = session_manager.get_session(&session_id) else {
+        let Some(session) = session_manager.get_recorded_session(&session_id).await else {
             session_manager.record_response(session_id, res_ctx.clone());
             return;
         };
@@ -2197,5 +2197,35 @@ mod tests {
         assert_eq!(&bytes[..], b"already decoded");
         assert!(!headers.contains_key("Content-Encoding"));
         assert!(!headers.contains_key("Content-Length"));
+    }
+
+    #[tokio::test]
+    async fn streamed_response_waits_for_queued_request() {
+        let sessions: crate::session::SharedSessionManager =
+            std::sync::Arc::new(crate::session::SessionManager::new(10));
+        let engine = super::ProxyEngine::new(super::ProxyEngineConfig::default());
+        engine
+            .set_short_circuit_session_manager(sessions.clone())
+            .await;
+
+        // No flush: the request is still queued when the response is recorded.
+        sessions.record_request(
+            "fast".to_string(),
+            crate::middleware::RequestContext::default(),
+        );
+        assert!(sessions.get_session("fast").is_none());
+        let response = crate::middleware::ResponseContext {
+            status: 200,
+            session_id: Some("fast".to_string()),
+            tags: vec!["streamed".to_string()],
+            ..Default::default()
+        };
+        engine.record_streamed_response(response, 42).await;
+        sessions.flush().await;
+
+        let session = sessions.get_session("fast").unwrap();
+        let metrics = session.metrics.expect("metrics must be recorded");
+        assert_eq!(metrics.response_size_bytes, 42);
+        assert_eq!(session.tags, ["streamed"]);
     }
 }

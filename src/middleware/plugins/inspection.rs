@@ -118,7 +118,7 @@ impl Middleware for InspectionMiddleware {
         // Use the session ID injected during on_request for exact lookup.
         // This fixes correlation when multiple concurrent requests target the same URI.
         let session = match ctx.session_id {
-            Some(ref id) => self.session_manager.get_session(id),
+            Some(ref id) => self.session_manager.get_recorded_session(id).await,
             None => {
                 // No correlated request session. The previous URI-match fallback was
                 // removed because it mis-attributed responses under concurrent
@@ -362,6 +362,31 @@ mod tests {
         let mw = InspectionMiddleware::new(sm.clone());
         let mut ctx = req("/test");
         assert_eq!(mw.on_request(&mut ctx).await, MiddlewareAction::Continue);
+    }
+
+    // No flush between request and response: on the single-threaded test
+    // runtime the writer has not run yet, which is the race a fast upstream
+    // hits in production.
+    #[tokio::test]
+    async fn on_response_waits_for_queued_request() {
+        let sm = Arc::new(SessionManager::new(10_000));
+        let mw = InspectionMiddleware::new(sm.clone());
+        let mut rq = req("/fast");
+        mw.on_request(&mut rq).await;
+        let id = rq.session_id.clone().unwrap();
+        assert!(
+            sm.get_session(&id).is_none(),
+            "request must still be queued"
+        );
+
+        let mut rs = res("/fast", 200, "resp-body");
+        rs.session_id = Some(id.clone());
+        mw.on_response(&mut rs).await;
+        sm.flush().await;
+
+        let session = sm.get_session(&id).unwrap();
+        assert!(session.response.is_some(), "response must not be dropped");
+        assert!(session.metrics.is_some(), "metrics must be recorded");
     }
 
     #[tokio::test]

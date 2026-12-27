@@ -682,6 +682,19 @@ pub trait ExchangeRecorder: Send + Sync {
     async fn load_from_file(&self, path: &Path) -> Result<(), std::io::Error>;
     fn get_all_sessions(&self) -> Vec<Exchange>;
     fn get_session(&self, id: &str) -> Option<Exchange>;
+
+    /// Look up a session whose request was already handed to the recorder.
+    ///
+    /// Recording is queued to a background writer, so a fast response can get
+    /// here before its request is visible to `get_session`. Only that case
+    /// waits for the queue to drain; the common case is a plain read.
+    async fn get_recorded_session(&self, id: &str) -> Option<Exchange> {
+        if let Some(session) = self.get_session(id) {
+            return Some(session);
+        }
+        self.flush().await;
+        self.get_session(id)
+    }
 }
 
 #[async_trait]
