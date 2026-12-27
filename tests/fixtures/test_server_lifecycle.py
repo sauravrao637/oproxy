@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import os
 from pathlib import Path
 import socket
 import sys
@@ -69,6 +70,8 @@ class ServerLifecycleTests(unittest.TestCase):
                     manager.stop_all()
                     for port in (h2, ws):
                         with socket.socket() as listener:
+                            if os.name != 'nt':
+                                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                             listener.bind(('127.0.0.1', port))
                             listener.listen()
                     self.assertEqual(list(Path(scratch).iterdir()), [])
