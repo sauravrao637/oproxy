@@ -38,8 +38,7 @@ For questions, support, or general discussion, use [GitHub Discussions](https://
 ### Prerequisites
 
 - **Rust**: 1.85 or newer (edition 2024)
-- **Node.js**: 22 or newer
-- **Yarn**: 4.15.0 (managed via Corepack)
+- **Node.js**: 22.12 or newer (npm is included)
 
 ### Initial Setup
 
@@ -54,18 +53,12 @@ For questions, support, or general discussion, use [GitHub Discussions](https://
    make setup
    # equivalent to: cargo xtask setup
    ```
-   This checks for required tooling (Node, Python, bash, yarn) and installs
+   This checks for required tooling (Node, npm, Python, bash) and installs
    a pre-commit hook that runs `cargo fmt --all -- --check`. On Windows,
    `cargo xtask setup` works from a plain cmd.exe/PowerShell — no Git
    Bash/WSL required.
 
-3. **Build the UI:**
-   ```bash
-   make ui
-   # equivalent to: cargo xtask build-ui
-   ```
-
-4. **Build and run:**
+3. **Build and run** (the first build also builds the UI):
    ```bash
    cargo run --release
    ```
@@ -75,7 +68,7 @@ For questions, support, or general discussion, use [GitHub Discussions](https://
    cargo run
    ```
 
-5. **Test the proxy:**
+4. **Test the proxy:**
    ```bash
    curl -x http://127.0.0.1:8080 http://example.com
    ```
@@ -184,8 +177,8 @@ This:
 To run browser tests manually:
 ```bash
 cd tests/browser
-yarn install --frozen-lockfile
-yarn test
+npm ci
+npm test
 ```
 
 Browser tests run against `http://localhost:18080` by default (set via `OPROXY_BASE_URL`).
@@ -233,12 +226,10 @@ oproxy/
 
 ### UI Development
 
-The React UI lives in `src/design/` and is built separately:
+The React UI lives in `src/design/`. Rebuild it after changing it:
 
 ```bash
-cd src/design
-yarn install --frozen-lockfile
-yarn build
+cargo xtask build-ui
 ```
 
 The build produces `dist/index.html`, `dist/assets/app.js`, and `dist/assets/app.css`, which are embedded into the Rust binary via `build.rs`.
@@ -275,7 +266,7 @@ The UI in `src/design/` uses:
 - React 19
 - Vite for building
 - ES modules (`"type": "module"`)
-- Yarn 4.15.0 (Berry) with `--immutable` flag
+- npm, with versions pinned in `package-lock.json`
 
 ### Commit Messages
 

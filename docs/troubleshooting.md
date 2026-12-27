@@ -2,16 +2,15 @@
 
 ## UI Is Blank
 
-Build the UI assets:
+Rebuild the UI, then run from source again:
 
 ```bash
-corepack enable
-yarn --cwd src/design install --frozen-lockfile
-yarn --cwd src/design build
+cargo xtask build-ui
 cargo run --release
 ```
 
-Build the UI assets explicitly before running from source.
+The first build creates the UI for you. After that, rebuild it when you change
+or pull UI sources; `cargo build` warns when the built UI is out of date.
 
 ## Browser Traffic Does Not Appear
 
@@ -129,5 +128,5 @@ Run tests:
 
 ```bash
 RUSTFLAGS="-D warnings" cargo test
-yarn --cwd src/design build
+cargo xtask build-ui
 ```

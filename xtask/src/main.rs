@@ -9,7 +9,7 @@
 //!
 //! Commands:
 //!   setup                          Check required tooling, install the pre-commit hook
-//!   build-ui                       Build src/design (corepack + yarn install + yarn build)
+//!   build-ui                       Build src/design (npm ci + npm run build)
 //!   verify-release-version <tag>   Confirm Cargo.toml's version matches a release tag
 //!   check-dist                     Confirm src/design/dist exists and has no dev-only/CDN leakage
 //!
@@ -64,7 +64,7 @@ fn print_usage() {
         "cargo xtask <command>\n\n\
          Commands:\n\
          \x20 setup                         Check required tooling, install the pre-commit hook\n\
-         \x20 build-ui                      Build the React UI (corepack + yarn install + yarn build)\n\
+         \x20 build-ui                      Build the React UI (npm ci + npm run build)\n\
          \x20 verify-release-version <tag>  Check Cargo.toml version matches a release tag (e.g. v0.1.9 or 0.1.9)\n\
          \x20 check-dist                    Verify src/design/dist exists and has no dev-only/CDN leakage\n"
     );
@@ -80,7 +80,7 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// npm/yarn/corepack ship as `.cmd` shims on Windows; everywhere else the
+/// npm ships as a `.cmd` shim on Windows; everywhere else the
 /// bare name resolves via PATH. Mirrors the same check in build.rs.
 fn platform_cmd(name: &str) -> String {
     if cfg!(windows) {
@@ -134,14 +134,11 @@ fn setup() -> Result<(), String> {
          `cargo xtask`/`cargo build`/`cargo test` do not",
     );
 
-    let yarn = platform_cmd("yarn");
-    if !yarn_available(&root, &yarn) {
-        eprintln!(
-            "warning: `{yarn}` isn't runnable yet - `cargo xtask build-ui` will attempt \
-             `corepack enable yarn` on first use (may need one elevated run on Windows if \
-             Node is under Program Files, see ensure_yarn_shim in xtask/src/main.rs)"
-        );
-    }
+    warn_if_missing(
+        &platform_cmd("npm"),
+        &["--version"],
+        "npm not found - it ships with Node.js; reinstall Node.js if it is missing",
+    );
 
     install_pre_commit_hook(&root)?;
     Ok(())
@@ -193,99 +190,24 @@ fn install_pre_commit_hook(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Mirrors the Makefile `ui` target and the "Build UI" CI step: corepack
-/// enable, immutable yarn install, yarn build.
+/// Installs exactly what `package-lock.json` pins, then builds. CI and
+/// `make ui` call this too, so there is one way to build the UI.
 fn build_ui() -> Result<(), String> {
-    let root = repo_root();
-    let yarn = platform_cmd("yarn");
+    let ui = repo_root().join("src/design");
+    let npm = platform_cmd("npm");
 
-    ensure_yarn_shim(&root, &yarn)?;
-    run(
-        &yarn,
-        &["--cwd", "src/design", "install", "--immutable"],
-        &root,
-    )?;
-    run(&yarn, &["--cwd", "src/design", "build"], &root)?;
+    run(&npm, &["ci", "--no-audit", "--no-fund"], &ui)?;
+    run(&npm, &["run", "build"], &ui)?;
 
-    let index = root.join("src/design/dist/index.html");
+    let index = ui.join("dist/index.html");
     if !index.exists() {
         return Err(format!(
-            "yarn build finished but {} is missing",
+            "npm run build finished but {} is missing",
             index.display()
         ));
     }
     println!("UI build OK: src/design/dist");
     Ok(())
-}
-
-/// Bare `corepack enable` shims every package manager it knows (npm, pnpm,
-/// pnpx, yarn) into the Node install dir. On Windows, if Node lives under
-/// `C:\Program Files\nodejs`, that's admin-protected, so a non-elevated
-/// `corepack enable` fails with EPERM on `pnpx` before it ever reaches
-/// `yarn`. `corepack enable yarn` scopes the shim to yarn only, avoiding it.
-///
-/// Checks the resolved yarn's *version*, not just that it runs: a stray
-/// classic Yarn 1.x from an old global install resolves via PATH just as
-/// easily as the corepack shim and can silently corrupt yarn.lock back to
-/// the old v1 format.
-fn ensure_yarn_shim(root: &Path, yarn: &str) -> Result<(), String> {
-    if yarn_matches_pinned_version(root, yarn) {
-        return Ok(());
-    }
-
-    let corepack = platform_cmd("corepack");
-    if run(&corepack, &["enable", "yarn"], root).is_ok() {
-        return Ok(());
-    }
-
-    Err(format!(
-        "`{corepack} enable yarn` failed and `{yarn}` still isn't the pinned version. On \
-         Windows this is usually because Node is installed under 'C:\\Program \
-         Files\\nodejs', which needs admin rights to write shims into. Fix: open \
-         one terminal as Administrator, run `corepack enable yarn` there once, \
-         then re-run `cargo xtask build-ui` normally — or install Node somewhere \
-         user-writable (e.g. via nvm-windows) to avoid the elevation requirement \
-         altogether. If a `yarn` already resolves on PATH but is the wrong version \
-         (e.g. an old global Yarn Classic install), remove it or put the corepack \
-         shim earlier on PATH."
-    ))
-}
-
-/// Reads `src/design/package.json`'s `"packageManager": "yarn@X.Y.Z"` field.
-/// Deliberately simple string scanning, consistent with this crate's
-/// std-only scope — same approach as `parse_package_version`.
-fn pinned_yarn_version(root: &Path) -> Option<String> {
-    let contents = fs::read_to_string(root.join("src/design/package.json")).ok()?;
-    let after_key = contents.split("\"packageManager\"").nth(1)?;
-    let after_at = after_key.split("yarn@").nth(1)?;
-    let end = after_at.find('"')?;
-    Some(after_at[..end].to_string())
-}
-
-fn yarn_matches_pinned_version(root: &Path, yarn: &str) -> bool {
-    let Some(expected) = pinned_yarn_version(root) else {
-        // Can't find the pin — fall back to "any yarn that runs" rather than
-        // blocking build-ui over a parsing gap.
-        return yarn_available(root, yarn);
-    };
-
-    Command::new(yarn)
-        .arg("--version")
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == expected)
-        .unwrap_or(false)
-}
-
-fn yarn_available(root: &Path, yarn: &str) -> bool {
-    Command::new(yarn)
-        .arg("--version")
-        .current_dir(root)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 /// The running binary reports CARGO_PKG_VERSION; the in-app update check

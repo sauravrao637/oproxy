@@ -39,11 +39,6 @@ jobs:
         with:
           node-version: '22.x'
 
-      - name: Enable Corepack
-        run: |
-          corepack enable
-          corepack prepare yarn@4.15.0 --activate
-
       # `cargo xtask build-ui` (xtask/src/main.rs) — same command as `make ui`
       # locally, so this step can't drift from what contributors run.
       - name: Build UI

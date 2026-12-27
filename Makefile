@@ -24,7 +24,7 @@ build: ## Debug build
 build-release: ## Release build (includes UI assets)
 	cargo build --release
 
-ui: ## Build the React UI assets (requires Node + Yarn)
+ui: ## Build the React UI assets (requires Node.js)
 	cargo xtask build-ui
 
 check-dist: ## Verify src/design/dist exists and has no dev-only/CDN leakage
@@ -48,8 +48,8 @@ test-ui: ## Run Playwright browser tests (builds debug binary first)
 	@echo "Building debug binary for browser tests..."
 	cargo build
 	@echo "Running Playwright tests..."
-	yarn --cwd tests/browser install --immutable
-	yarn --cwd tests/browser test
+	npm --prefix tests/browser ci
+	npm --prefix tests/browser test
 
 lint: ## Run Clippy (warnings as errors)
 	cargo clippy --all-targets --all-features -- -D warnings
