@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, fmtBytes, fmtMs, statusBucket } = window;
+const { Icon, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue } = window;
 /* Detail panel — tabs: Overview, Headers, Request, Response, Timing, Inspector, Cookies */
 
 const STATUS_TEXT = {
@@ -287,7 +287,7 @@ function formatFlowEvent(event) {
   }
 }
 
-function RequestFlow({ flow }) {
+function RequestFlow({ flow, raw }) {
   const events = Array.isArray(flow) ? flow : [];
   return (
     <div className="section">
@@ -303,7 +303,7 @@ function RequestFlow({ flow }) {
                 <div className={'flow-row ' + (item.tone || '')} key={`${event.type || 'event'}_${i}`}>
                   <span className="flow-icon"><Icon name={item.icon} size={12} stroke={1.9} /></span>
                   <span className="flow-main">{item.text}</span>
-                  {item.meta && <span className="flow-meta">{item.meta}</span>}
+                  {item.meta && <span className="flow-meta">{raw ? item.meta : redactText(String(item.meta))}</span>}
                 </div>
               );
             })}
@@ -314,7 +314,7 @@ function RequestFlow({ flow }) {
   );
 }
 
-function OverviewTab({ s }) {
+function OverviewTab({ s, raw }) {
   const m = (label, value, tone, unit) => (
     <div className={'metric' + (tone ? ' ' + tone : '')}>
       <div className="label">{label}</div>
@@ -339,7 +339,7 @@ function OverviewTab({ s }) {
         <h4>General</h4>
         <div className="sec-body">
           <div className="kv" style={{ gridTemplateColumns: '140px 1fr' }}>
-            <div className="k">Request URL</div><div className="v">{s.url}</div>
+            <div className="k">Request URL</div><div className="v">{raw ? s.url : s.shownUrl}</div>
             <div className="k">Request Method</div><div className="v"><span className="cell-method" data-m={s.displayMethod || s.method}>{s.displayMethod || s.method}</span></div>
             <div className="k">Application</div><div className="v">{s.appProtocol || s.proto}</div>
             <div className="k">Wire Protocol</div><div className="v">{s.wireProtocol || '—'}</div>
@@ -354,7 +354,7 @@ function OverviewTab({ s }) {
         </div>
       </div>
 
-      <RequestFlow flow={s.flow} />
+      <RequestFlow flow={s.flow} raw={raw} />
 
       <div className="section">
         <h4>Tags</h4>
@@ -553,7 +553,7 @@ function JwtInspectorPanel({ i }) {
   return (
     <>
       <div className="section">
-        <h4>Decoded JWT <span className="meta">{i.valid ? 'signature ok' : 'signature mismatch'} · expires in {liveCountdown}</span></h4>
+        <h4>Decoded JWT <span className="meta">{i.unsigned ? 'not signed' : 'signature not checked'} · {/^(expired|no expiry)$/.test(liveCountdown) ? liveCountdown : `expires in ${liveCountdown}`}</span></h4>
         <div className="sec-body">
           <div className="jwt-segments">
             <div className="jwt-seg" data-part="h">
@@ -566,7 +566,11 @@ function JwtInspectorPanel({ i }) {
             </div>
             <div className="jwt-seg" data-part="s">
               <h5>Signature</h5>
-              <pre>{i.valid ? 'verified against JWKS\n076f3fb11' : 'invalid signature'}</pre>
+              <p className="jwt-note">
+                {i.unsigned
+                  ? 'This token has no signature (alg “none”), so anyone could have made it.'
+                  : 'Not checked: oproxy does not have the key. Do not take these claims as proven.'}
+              </p>
             </div>
           </div>
         </div>
@@ -588,8 +592,8 @@ function JwtInspectorPanel({ i }) {
   );
 }
 
-function InspectorTab({ s }) {
-  const i = s.inspector;
+function InspectorTab({ s, raw }) {
+  const i = raw ? s.inspector : redactJsonValue(s.inspector);
   if (!i) {
     return (
       <div className="empty" style={{ flexDirection: 'column', gap: 6, padding: 32 }}>
@@ -612,7 +616,7 @@ function InspectorTab({ s }) {
             <div className="k">Type</div><div className="v">{i.type}</div>
             <div className="k">Variables</div><div className="v">{JSON.stringify(i.variables)}</div>
           </div>
-          <CodeBlock title="Query" lang="graphql" content={s.reqBody} />
+          <CodeBlock title="Query" lang="graphql" content={raw ? s.reqBodyRaw : s.reqBody} />
         </div>
       </div>
     );
@@ -680,8 +684,15 @@ function GrpcMessageTimeline({ messages }) {
 
 const WS_OPCODES = { 0: 'cont', 1: 'text', 2: 'binary', 8: 'close', 9: 'ping', 10: 'pong' };
 
+function framePayload(frame, raw) {
+  if (frame.payload_text == null) {
+    return raw ? frame.payload_hex : 'Binary frame withheld in redacted view, because it cannot be checked for secrets.';
+  }
+  return raw ? frame.payload_text : redactBodyText(frame.payload_text);
+}
+
 /* WebSocket frame timeline — ordered, direction-aware, with opcode + payload. */
-function FramesTab({ s }) {
+function FramesTab({ s, raw }) {
   const frames = s.wsFrames || [];
   const [open, setOpen] = React.useState(() => new Set());
   const toggle = (idx) => setOpen(p => { const n = new Set(p); n.has(idx) ? n.delete(idx) : n.add(idx); return n; });
@@ -712,7 +723,7 @@ function FramesTab({ s }) {
                 </div>
                 {isOpen && hasPayload && (
                   <pre className="grpc-fields">
-                    {f.payload_text != null ? f.payload_text : f.payload_hex}
+                    {framePayload(f, raw)}
                   </pre>
                 )}
               </div>
@@ -853,9 +864,9 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
     );
   }
 
-  // Parse URL for highlighted breakdown
-  let u;
-  try { u = new URL(s.url); } catch { u = new URL(`http://${s.host || 'unknown'}${s.path || '/'}`); }
+  const address = rawView
+    ? { url: s.url, path: s.path, query: s.query }
+    : { url: s.shownUrl, path: s.shownPath, query: s.shownQuery };
 
   const setBodyView = async (nextRaw) => {
     if (nextRaw && !rawView) {
@@ -890,11 +901,11 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
           <span className="cell-status" data-c={statusBucket(s.status)} style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
             {s.paused ? 'PAUSED' : s.pending ? '···' : (s.status || '—')} {STATUS_TEXT[s.status] && <span className="dim">{STATUS_TEXT[s.status]}</span>}
           </span>
-          <span className="url" title={s.url}>
-            <span className="scheme">{u.protocol}//</span>
-            <span className="host">{u.host}</span>
-            <span className="path">{u.pathname}</span>
-            {u.search && <span className="query">{u.search}</span>}
+          <span className="url" title={address.url}>
+            <span className="scheme">{s.scheme}://</span>
+            <span className="host">{s.host}</span>
+            <span className="path">{address.path}</span>
+            {address.query && <span className="query">{address.query}</span>}
           </span>
           <div className="actions">
             {s.commandLabel && (
@@ -961,13 +972,13 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
       )}
 
       <div className="detail-body">
-        {tab === 'overview'  && <OverviewTab s={s} />}
+        {tab === 'overview'  && <OverviewTab s={s} raw={rawView} />}
         {tab === 'headers'   && <HeadersTab s={s} raw={rawView} />}
         {tab === 'request'   && <RequestTab s={s} raw={rawView} />}
         {tab === 'response'  && <ResponseTab s={s} raw={rawView} />}
         {tab === 'timing'    && <TimingTab s={s} />}
-        {tab === 'inspector' && <InspectorTab s={s} />}
-        {tab === 'frames'    && <FramesTab s={s} />}
+        {tab === 'inspector' && <InspectorTab s={s} raw={rawView} />}
+        {tab === 'frames'    && <FramesTab s={s} raw={rawView} />}
         {tab === 'cookies'   && <CookiesTab s={s} raw={rawView} />}
       </div>
     </div>

@@ -13,5 +13,15 @@
   { "name": "URL inside JSON", "input": "{\"next\":\"https://x.test/?token=abc123\"}", "expected": "{\n  \"next\": \"https://x.test/?token=[redacted]\"\n}" },
   { "name": "lookalike keys stay", "input": "maxTokens=5&tokenizer=bpe&author=dev", "expected": "maxTokens=5&tokenizer=bpe&author=dev" },
   { "name": "label without a value stays", "input": "<label>Password:</label>", "expected": "<label>Password:</label>" },
-  { "name": "multipart form field", "input": "--b\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\ndev\r\n--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nmy pass\r\n--b--", "expected": "--b\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\ndev\r\n--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n[redacted]\r\n--b--" }
+  { "name": "multipart form field", "input": "--b\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\ndev\r\n--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nmy pass\r\n--b--", "expected": "--b\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\ndev\r\n--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n[redacted]\r\n--b--" },
+  {
+    "name": "password in an address",
+    "input": "db=postgres://app:p@ss:1@db.test:5432/x http://u:pw@h/",
+    "expected": "db=postgres://app:[redacted]@db.test:5432/x http://u:[redacted]@h/"
+  },
+  {
+    "name": "port is not a password",
+    "input": "http://a.test:8080/x@y https://a.test/b:c@d",
+    "expected": "http://a.test:8080/x@y https://a.test/b:c@d"
+  }
 ]

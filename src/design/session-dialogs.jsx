@@ -166,7 +166,7 @@ function CompareDialog({ sessions, onClose }) {
             <b className={i ? 'added' : 'removed'}>{i ? '+' : '−'}</b>
             <span className="cell-method" data-m={s.method}>{s.method}</span>
             <span className="cell-status" data-c={statusBucket(s.status)}>{s.status || '—'}</span>
-            <span className="name" title={`${s.host}${s.path}`}>{s.host}{s.path}</span>
+            <span className="name" title={`${s.host}${s.shownPath}`}>{s.host}{s.shownPath}</span>
             <span className="meta">{fmtTime(s.ts)}</span>
           </li>
         ))}

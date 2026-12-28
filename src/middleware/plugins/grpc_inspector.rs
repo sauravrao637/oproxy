@@ -237,6 +237,15 @@ impl GrpcInspectorMiddleware {
             fields: Self::decode_wire_format(proto_bytes),
         }
     }
+
+    /// Every complete message in a buffered body.
+    fn messages_in(direction: &str, body: &[u8]) -> Vec<GrpcMessage> {
+        GrpcFrameSplitter::new()
+            .push(body)
+            .iter()
+            .map(|(compressed, proto)| Self::message_from_frame(direction, *compressed, proto))
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -281,16 +290,34 @@ impl Middleware for GrpcInspectorMiddleware {
         if !Self::is_grpc(ctx) {
             return MiddlewareAction::Continue;
         }
-        // On the streaming path the body is not buffered; set service/method from URI
-        // only. The GrpcStreamObserver will decode the actual frames.
+        // On the streaming path the body is empty here, and the
+        // GrpcStreamObserver decodes the messages as they pass.
         let (service, method) = Self::parse_uri(&ctx.uri);
         ctx.inspector.grpc = Some(GrpcInfo {
             service,
             method,
-            messages: vec![],
+            messages: Self::messages_in("request", &ctx.body),
             grpc_status: None,
             grpc_status_message: None,
         });
+        MiddlewareAction::Continue
+    }
+
+    async fn on_response(&self, ctx: &mut ResponseContext) -> MiddlewareAction {
+        let received = Self::messages_in("response", &ctx.body);
+        if received.is_empty() {
+            return MiddlewareAction::Continue;
+        }
+        if let Some(id) = &ctx.session_id
+            && let Some(session) = self.session_manager.get_recorded_session(id).await
+            && let Some(mut data) = session.inspector_data
+            && let Some(grpc) = &mut data.grpc
+        {
+            grpc.messages.extend(received);
+            grpc.grpc_status = ctx.headers.get("grpc-status").cloned();
+            grpc.grpc_status_message = ctx.headers.get("grpc-message").cloned();
+            self.session_manager.update_inspector_data(id, data);
+        }
         MiddlewareAction::Continue
     }
 }
@@ -495,6 +522,41 @@ mod tests {
             host: "api.example.com".to_string(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_messages_are_decoded_in_both_directions() {
+        let sm = make_sm();
+        let mw = make_mw(sm.clone());
+        let mut req = make_ctx("application/grpc", "/echo.Echo/Unary");
+        req.body = encode_grpc_frame(false, b"\x0a\x02hi").into();
+        mw.on_request(&mut req).await;
+        let inspector = req.inspector.clone();
+        sm.record_request("call".into(), req);
+        sm.update_inspector_data("call", inspector);
+
+        let mut res = ResponseContext {
+            session_id: Some("call".into()),
+            body: [
+                encode_grpc_frame(false, b"\x0a\x03one"),
+                encode_grpc_frame(false, b"\x0a\x03two"),
+            ]
+            .concat()
+            .into(),
+            ..Default::default()
+        };
+        mw.on_response(&mut res).await;
+        sm.flush().await;
+
+        let data = sm.get_session("call").unwrap().inspector_data.unwrap();
+        let shown: Vec<_> = (data.grpc.unwrap().messages.iter())
+            .map(|m| (m.direction.clone(), m.fields[0].value.clone()))
+            .collect();
+        assert_eq!(
+            shown,
+            [("request", "hi"), ("response", "one"), ("response", "two")]
+                .map(|(direction, text)| (direction.to_string(), text.into()))
+        );
     }
 
     #[test]

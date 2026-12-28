@@ -46,7 +46,7 @@ pub(crate) fn redact_string(input: &str) -> String {
         out = "[REDACTED]".to_string();
     }
     if out.len() > 4_000 {
-        out.truncate(4_000);
+        out.truncate(out.floor_char_boundary(4_000));
         out.push_str("...[truncated]");
     }
     out
@@ -127,6 +127,12 @@ fn looks_like_jwt(input: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn long_text_is_cut_between_characters() {
+        let cut = redact_string(&format!("a{}", "\u{e9}".repeat(3_000)));
+        assert!(cut.ends_with("\u{e9}...[truncated]"));
+    }
 
     #[test]
     fn redacts_sensitive_keys_recursively() {

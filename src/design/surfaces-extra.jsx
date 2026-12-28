@@ -1004,7 +1004,7 @@ function ConnectionsSurface() {
                       <div key={s.id} className="conn-stream">
                         <span className="conn-stream-id">#{s.stream_id ?? '–'}</span>
                         <span className="cell-method" data-m={s.method}>{s.method}</span>
-                        <span className="conn-stream-path" title={s.host + s.path}>{s.path}</span>
+                        <span className="conn-stream-path" title={s.host + window.redactText(s.path)}>{window.redactText(s.path)}</span>
                         <span className="conn-track" title={`+${s.start_offset_ms} ms · ${s.duration_ms} ms`}>
                           <span className={'conn-bar' + (s.status >= 400 ? ' err' : '')} style={{ left: left + '%', width: width + '%' }} />
                         </span>

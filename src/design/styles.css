@@ -232,8 +232,8 @@ input, select, textarea { font: inherit; color: inherit; }
   display: grid;
   grid-template-rows: 44px 1fr 24px;
   height: 100vh;
-  width: max(100vw, 1120px);
-  min-width: 1120px;
+  width: 100vw;
+  min-width: 980px;
   background: var(--bg);
 }
 
@@ -3293,6 +3293,7 @@ kbd {
 /* ============================================================
    Saved sessions + comparison dialogs
    ============================================================ */
+.jwt-note { margin: 0; padding: 8px 10px; font-size: 12px; color: var(--c-4xx); }
 .dialog-note { margin: 10px 0; font-size: 12px; color: var(--text-mid); }
 .saved-new { display: flex; gap: 8px; }
 .saved-new .cmp-input { flex: 1; min-width: 0; }
