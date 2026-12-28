@@ -722,6 +722,7 @@ function App() {
   const [activeRail, setActiveRail] = React.useState('sessions');
   // The tab of the Rules page to open. A new object asks for it again.
   const [rulesTab, setRulesTab] = React.useState(null);
+  React.useEffect(() => { if (activeRail !== 'rules') setRulesTab(null); }, [activeRail]);
   const [assistantOpen, setAssistantOpen] = React.useState(false);
   const [assistantAttachment, setAssistantAttachment] = React.useState(null);
   const [regexMode, setRegexMode] = React.useState(false);
@@ -766,7 +767,7 @@ function App() {
     };
     setActiveRail(snapshot.active_surface);
     const rulesTabHint = workspace?.feature_views?.rules?.tab;
-    if (rulesTabHint) setRulesTab(rulesTabHint);
+    if (rulesTabHint) setRulesTab({ tab: rulesTabHint });
     setSearch(snapshot.sessions_view.query);
     setRegexMode(snapshot.sessions_view.regex);
     setMethodFilter(new Set(snapshot.sessions_view.methods));
@@ -1195,10 +1196,10 @@ function App() {
       setActiveRail('breakpoints');
     } else {
       setActiveRail('rules');
-      if (action === 'mapremote') setRulesTab('mapremote');
-      else if (action === 'maplocal') setRulesTab('maplocal');
-      else if (action === 'access') setRulesTab('access');
-      else setRulesTab('rules');
+      if (action === 'mapremote') setRulesTab({ tab: 'mapremote' });
+      else if (action === 'maplocal') setRulesTab({ tab: 'maplocal' });
+      else if (action === 'access') setRulesTab({ tab: 'access' });
+      else setRulesTab({ tab: 'rules' });
     }
     // Clear after a tick so surfaces see the update then reset.
     setTimeout(() => setCreateFromTarget(null), 500);
@@ -1624,7 +1625,7 @@ function App() {
           )}
           {activeRail === 'dashboard' && <ProtocolDashboard />}
           {activeRail === 'connections' && <ConnectionsSurface />}
-          {activeRail === 'rules' && <RulesSurface createFrom={['rule', 'mapremote', 'maplocal', 'access'].includes(createFromTarget?.action) ? createFromTarget.prefill : null} initialTab={rulesTab} />}
+          {activeRail === 'rules' && <RulesSurface createFrom={['rule', 'mapremote', 'maplocal', 'access'].includes(createFromTarget?.action) ? createFromTarget.prefill : null} target={rulesTab} onThrottled={loadRuntime} />}
           {activeRail === 'breakpoints' && (
             <BreakpointsSurface
               sessions={sessions}
@@ -1645,7 +1646,7 @@ function App() {
         </div>
       </div>
 
-      <StatusBar overview={sessionMeta.overview} liveRefresh={liveRefresh} sseConnected={sseConnected} t={t} runtime={runtime} setActiveRail={setActiveRail} />
+      <StatusBar overview={sessionMeta.overview} liveRefresh={liveRefresh} sseConnected={sseConnected} t={t} runtime={runtime} setActiveRail={setActiveRail} openThrottling={() => { setActiveRail('rules'); setRulesTab({ tab: 'throttle' }); }} />
 
       {assistantOpen && (
         <div className="assistant-drawer-backdrop" onMouseDown={() => setAssistantOpen(false)}>
@@ -2032,7 +2033,7 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
 }
 
 /* ===== Status bar ===== */
-function StatusBar({ overview, liveRefresh, sseConnected, t, runtime, setActiveRail }) {
+function StatusBar({ overview, liveRefresh, sseConnected, t, runtime, setActiveRail, openThrottling }) {
   const cfg = runtime?.config;
   const throttle = runtime?.throttle;
   const runtimeErrors = Object.entries(runtime?.errors || {});
@@ -2063,7 +2064,7 @@ function StatusBar({ overview, liveRefresh, sseConnected, t, runtime, setActiveR
       <button className="group status-action" onClick={() => setActiveRail?.('ca')} title="Open Root CA">
         <span className="k">CA</span><span className="v">{ca}</span>
       </button>
-      <button className="group status-action" onClick={() => setActiveRail?.('rules')} title="Open traffic rules">
+      <button className="group status-action" onClick={openThrottling} title="Open throttling">
         <span className="k">THROTTLE</span><span className="v">{throttleText}</span>
       </button>
       {runtimeErrors.length > 0 && (

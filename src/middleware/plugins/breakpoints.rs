@@ -1,3 +1,4 @@
+use crate::core::forward::BodyMode;
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
     Middleware, MiddlewareAction, RequestContext, ResponseContext, full_body_if,
@@ -40,19 +41,15 @@ pub enum BreakpointTier {
 
 impl BreakpointTier {
     pub(crate) fn is_compatible_with_target(self, target: &MatchTarget) -> bool {
+        use BodyMode::{Frames, StreamBytes, StreamMessages, Tunnel};
+        let mode = target.request_body_mode();
         match self {
             BreakpointTier::Head => true,
-            BreakpointTier::Body => !matches!(
-                target.body_mode.as_deref(),
-                Some("tunnel" | "frames" | "stream_bytes" | "stream_messages")
-            ),
-            BreakpointTier::Frame => {
-                matches!(
-                    target.body_mode.as_deref(),
-                    Some("frames" | "stream_messages")
-                )
+            BreakpointTier::Body => {
+                !matches!(mode, Some(Tunnel | Frames | StreamBytes | StreamMessages))
             }
-            BreakpointTier::Tunnel => matches!(target.body_mode.as_deref(), Some("tunnel")),
+            BreakpointTier::Frame => matches!(mode, Some(Frames | StreamMessages)),
+            BreakpointTier::Tunnel => mode == Some(Tunnel),
         }
     }
 }
@@ -168,8 +165,13 @@ impl BreakpointManager {
             host: target.host.clone(),
             path: target.path.clone(),
             wire_protocol: target.wire_protocol.clone(),
-            application_protocol: target.application_protocol.clone(),
-            body_mode: target.body_mode.clone(),
+            application_protocol: target
+                .application_protocols
+                .first()
+                .map(|protocol| protocol.match_value().to_string()),
+            body_mode: target
+                .request_body_mode()
+                .map(|mode| mode.match_value().to_string()),
         });
         const MAX_DIAGNOSTICS: usize = 50;
         if diagnostics.len() > MAX_DIAGNOSTICS {
@@ -231,7 +233,8 @@ impl BreakpointManager {
                 target,
                 format!(
                     "{:?} breakpoint is incompatible with body mode {:?}",
-                    rule.tier, target.body_mode
+                    rule.tier,
+                    target.request_body_mode().map(BodyMode::match_value)
                 ),
             )
             .await;

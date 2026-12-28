@@ -50,6 +50,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Variables may have dashes in their names or be empty, and unknown ones are pointed out.
   - Replies show images and text in any charset, and their size in bytes. `POST /admin/forward`
     returns `body_encoding` and `size` in place of `is_binary`.
+- Rules
+  - Conditions on the protocol and the body look at replies as well, so `SSE`, `Binary` and `Stream`
+    match. GraphQL calls sent as JSON count as GraphQL and as JSON, and `HTTP` covers all but gRPC.
+  - `Set query param` encodes `&`, `=`, `#`, `+` and spaces. `Replace body` works in texts with
+    other charsets than UTF-8.
+  - `Show disabled` works on every tab. Throttling is marked on only when it is applied, and
+    choices that are not applied yet are kept.
 - Session details
   - Sizes are those of the body that is shown. Compression is listed with the size on the wire,
     and replies to `HEAD` count as empty.

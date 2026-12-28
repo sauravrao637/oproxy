@@ -39,27 +39,6 @@ pub fn protocol_label(v: axum::http::Version) -> &'static str {
     }
 }
 
-pub(super) fn infer_application_protocol(
-    headers: &crate::middleware::HeaderMap,
-) -> ApplicationProtocol {
-    let content_type = header_value(headers, "content-type")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if content_type.starts_with("application/grpc") {
-        ApplicationProtocol::Grpc
-    } else if content_type.starts_with("text/event-stream") {
-        ApplicationProtocol::Sse
-    } else if content_type.contains("graphql") {
-        ApplicationProtocol::Graphql
-    } else if content_type.contains("json") {
-        ApplicationProtocol::Json
-    } else if is_binary_content_type(&content_type) {
-        ApplicationProtocol::Binary
-    } else {
-        ApplicationProtocol::Http
-    }
-}
-
 pub(super) fn infer_body_mode(
     method: &axum::http::Method,
     headers: &crate::middleware::HeaderMap,
@@ -71,7 +50,7 @@ pub(super) fn infer_body_mode(
     {
         return BodyMode::Frames;
     }
-    if infer_application_protocol(headers) == ApplicationProtocol::Grpc {
+    if ApplicationProtocol::of(headers) == ApplicationProtocol::Grpc {
         return BodyMode::StreamMessages;
     }
     if (method == axum::http::Method::GET

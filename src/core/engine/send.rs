@@ -5,6 +5,7 @@ use super::{
     clients::ClientSet, upstream_body::UpstreamBody, wire::protocol_label,
     wire::strip_hop_by_hop_response_headers,
 };
+use crate::core::forward::BodyMode;
 use crate::middleware::{HeaderMap, ResponseContext, header_value};
 use crate::redaction::{loggable_error, loggable_url};
 use crate::session::{BodySizes, FlowStage, RequestFlowEvent};
@@ -37,6 +38,16 @@ pub(crate) struct UpstreamReply {
     pub(super) length: Option<u64>,
     pub(super) chunked: bool,
     pub(super) body: UpstreamBody,
+}
+
+impl UpstreamReply {
+    pub(super) fn body_mode(&self) -> BodyMode {
+        match self.length {
+            Some(0) => BodyMode::Empty,
+            Some(_) if !self.chunked => BodyMode::Full,
+            _ => BodyMode::StreamBytes,
+        }
+    }
 }
 
 impl ProxyEngine {

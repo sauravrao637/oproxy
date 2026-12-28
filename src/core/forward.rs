@@ -2,6 +2,8 @@
 //!
 //! Defines protocol context, body-access requirements, and forwarding plans.
 
+use crate::core::engine::is_binary_content_type;
+use crate::middleware::header_value;
 use serde::{Deserialize, Serialize};
 
 /// Protocol family on one side of a proxied exchange. This is deliberately
@@ -63,6 +65,27 @@ pub enum ApplicationProtocol {
 }
 
 impl ApplicationProtocol {
+    /// What the headers of a request or a reply announce.
+    pub fn of(headers: &crate::middleware::HeaderMap) -> Self {
+        let value = |name| header_value(headers, name).map(|value| value.to_ascii_lowercase());
+        let content_type = value("content-type").unwrap_or_default();
+        if content_type.starts_with("application/grpc") {
+            Self::Grpc
+        } else if content_type.starts_with("text/event-stream")
+            || value("accept").is_some_and(|accept| accept.contains("text/event-stream"))
+        {
+            Self::Sse
+        } else if content_type.contains("graphql") {
+            Self::Graphql
+        } else if content_type.contains("json") {
+            Self::Json
+        } else if is_binary_content_type(&content_type) {
+            Self::Binary
+        } else {
+            Self::Http
+        }
+    }
+
     pub fn match_value(self) -> &'static str {
         match self {
             ApplicationProtocol::Http => "http",

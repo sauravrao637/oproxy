@@ -101,6 +101,7 @@ impl InFlight {
             headers: upstream.headers.clone(),
             ttfb_ms: upstream.ttfb_ms,
             protocol: Some(upstream.protocol.to_string()),
+            body_mode: Some(upstream.body_mode()),
             ..self.reply(upstream.status)
         }
     }

@@ -102,6 +102,7 @@ test.describe('Session details', () => {
     expect(total).toBe(42);
     expect(phases.reduce((sum, ms) => sum + ms, 0)).toBe(total);
     await tab(page, 'Headers');
+    await page.getByRole('button', { name: 'Raw', exact: true }).click();
     await page.getByRole('button', { name: 'Show raw' }).click();
     await expect(panel(page)).toContainText('top-secret');
     await row(page, '/two').click();

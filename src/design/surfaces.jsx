@@ -15,6 +15,23 @@ function redirectToLogin() {
   window.location.href = `/login?next=${next}`;
 }
 
+/** Why oproxy did not answer the last requests for these addresses. */
+const unanswered = new Map();
+const unansweredListeners = new Set();
+let unansweredReason = null;
+
+function noteAnswer(url, error) {
+  if (error) unanswered.set(url, error);
+  else unanswered.delete(url);
+  unansweredReason = [...unanswered.values()][0] || null;
+  unansweredListeners.forEach(notify => notify());
+}
+
+const useUnanswered = () => React.useSyncExternalStore(
+  notify => { unansweredListeners.add(notify); return () => unansweredListeners.delete(notify); },
+  () => unansweredReason,
+);
+
 async function fetchJson(url, fallback) {
   try {
     // no-store: admin JSON has no Cache-Control, so without this the browser may
@@ -22,8 +39,11 @@ async function fetchJson(url, fallback) {
     const res = await fetch(url, { cache: 'no-store' });
     if (res.status === 401) { redirectToLogin(); return fallback; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch {
+    const data = await res.json();
+    noteAnswer(url);
+    return data;
+  } catch (error) {
+    noteAnswer(url, error.message || String(error));
     return fallback;
   }
 }
@@ -176,8 +196,11 @@ function nonEmpty(v) {
 }
 
 function SurfaceShell({ title, sub, tabs, activeTab, onTab, actions, children }) {
+  const problem = useUnanswered();
+  // Another page may have left a failure behind.
+  React.useEffect(() => { [...unanswered.keys()].forEach(url => noteAnswer(url)); }, []);
   return (
-    <div className="surface">
+    <div className={'surface' + (problem ? ' unanswered' : '')}>
       <div className="surface-head">
         <div>
           <h2>{title}</h2>
@@ -195,6 +218,7 @@ function SurfaceShell({ title, sub, tabs, activeTab, onTab, actions, children })
           ))}
         </div>
       )}
+      {problem && <div className="warn-strip" role="alert">oproxy did not answer ({problem}), so this page is incomplete.</div>}
       <div className="surface-body">{children}</div>
     </div>
   );
@@ -409,7 +433,8 @@ function patternExample(path, mode) {
   if (!path) return null;
   try {
     if (mode === 'regex') {
-      const re = new RegExp(path);
+      // Flags such as `(?i)` are valid for oproxy but not for browsers.
+      const re = new RegExp(path.replace(/^\(\?[imsUx]+\)/, ''));
       const samples = ['/api/123', '/api/users/456', '/api/v2/items'];
       const matches = samples.filter(s => re.test(s));
       return matches.length ? `e.g. matches: ${matches.join(', ')}` : 'no sample matches — check pattern';
@@ -421,7 +446,7 @@ function patternExample(path, mode) {
       const matches = [...new Set(samples)].filter(s => re.test(s));
       return matches.length ? `e.g. matches: ${matches.join(', ')}` : null;
     }
-  } catch { return null; }
+  } catch (error) { return error.message; }
 }
 
 function LocationEditor({ loc, onChange }) {
@@ -886,7 +911,8 @@ function SimpleRuleModal({ title, rule, extraFields, onClose, onSave }) {
 
 // ── Generic rule list ───────────────────────────────────────────────────
 
-function GenericRuleList({ rules, renderExtra, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) {
+function GenericRuleList({ rules, showDisabled, renderExtra, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) {
+  const visible = showDisabled ? rules : rules.filter(r => r.enabled);
   return (
     <div className="rule-list">
       {rules.length === 0 && (
@@ -896,7 +922,8 @@ function GenericRuleList({ rules, renderExtra, onToggle, onEdit, onDelete, empty
           <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text-faint)' }}>Press <span className="key">+</span> to add one.</div>
         </div>
       )}
-      {rules.map((r, i) => {
+      {rules.length > 0 && visible.length === 0 && <div className="empty">All rules are disabled. Tick “Show disabled” to see them.</div>}
+      {visible.map((r, i) => {
         const locStr = summarizeLocation(r.location);
         return (
           <div key={r.id || i} className={'rule-row rule-row-rich' + (r.enabled ? '' : ' off')}>
@@ -1019,7 +1046,7 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
 
 // ── Map Remote tab ──────────────────────────────────────────────────────
 
-function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
+function MapRemoteTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
   const [testResults, setTestResults] = React.useState({}); // id -> {loading, ok, status, error}
 
   const toggle = async (r, v) => {
@@ -1057,7 +1084,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
   return (
     <>
       <GenericRuleList
-        rules={rules}
+        rules={rules} showDisabled={showDisabled}
         renderExtra={r => {
           const tr = testResults[r.id];
           return (
@@ -1092,7 +1119,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
 
 // ── Map Local tab ───────────────────────────────────────────────────────
 
-function MapLocalTab({ rules, onReload, editTarget, setEditTarget }) {
+function MapLocalTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
   const [preview, setPreview] = React.useState(null); // {name, content}
 
   const toggle = async (r, v) => {
@@ -1129,7 +1156,7 @@ function MapLocalTab({ rules, onReload, editTarget, setEditTarget }) {
   return (
     <>
       <GenericRuleList
-        rules={rules}
+        rules={rules} showDisabled={showDisabled}
         renderExtra={r => (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <code className="rule-pattern" style={{ fontSize: 11, wordBreak: 'break-all' }}>{r.file_path}</code>
@@ -1261,7 +1288,7 @@ function FixturesTab({ onReload }) {
 
 // ── Access tab ──────────────────────────────────────────────────────────
 
-function AccessTab({ rules, onReload, editTarget, setEditTarget }) {
+function AccessTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
   const toggle = async (r, v) => {
     try { await sendJson(`/admin/access-rules/${r.id}`, 'PUT', { ...r, enabled: v }); await onReload(); }
     catch (e) { notifyError(e.message || e); }
@@ -1299,7 +1326,7 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget }) {
         <strong>Block</strong> rules 403 matching requests. <strong>Allow</strong> rules create an allowlist — if any exist, only matching requests pass. Block takes priority over Allow.
       </div>
       <GenericRuleList
-        rules={rules}
+        rules={rules} showDisabled={showDisabled}
         renderExtra={accessBadge}
         onToggle={toggle} onEdit={setEditTarget} onDelete={del}
         emptyTitle="No access rules"
@@ -1319,18 +1346,23 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget }) {
 
 // ── Main RulesSurface ───────────────────────────────────────────────────
 
-function RulesSurface({ createFrom, initialTab }) {
-  const [tab, setTab] = React.useState(initialTab || 'rules');
+/** Throttling that was chosen but not applied. It outlives a visit to another page. */
+let keptThrottle = null;
+
+function RulesSurface({ createFrom, target, onThrottled }) {
+  const [tab, setTab] = React.useState(target?.tab || 'rules');
 
   // Apply assistant-driven tab navigation (workspace rules.open_tab action)
   React.useEffect(() => {
-    if (initialTab) setTab(initialTab);
-  }, [initialTab]);
+    if (target) setTab(target.tab);
+  }, [target]);
   const [ruleSets, setRuleSets] = React.useState([]);
   const [mapRemote, setMapRemote] = React.useState([]);
   const [mapLocal, setMapLocal] = React.useState([]);
   const [access, setAccess] = React.useState([]);
   const [throttle, setThrottle] = React.useState({ enabled: false, preset: 'off', latency: 0, downKbps: 0 });
+  const [throttleDraft, setThrottleDraft] = React.useState(keptThrottle);
+  const draftThrottle = (cfg) => { keptThrottle = cfg; setThrottleDraft(cfg); };
   const [showDisabled, setShowDisabled] = React.useState(true);
   // editTarget: undefined = modal closed, null = new rule, object = editing that rule
   const [rsEdit, setRsEdit] = React.useState(undefined);
@@ -1385,7 +1417,9 @@ function RulesSurface({ createFrom, initialTab }) {
         latency_ms: Number(cfg.latency) || 0,
         bandwidth_limit_kbps: Number(cfg.downKbps) || 0,
       });
+      draftThrottle(null);
       await load();
+      onThrottled();
     } catch (e) { notifyError(`Failed to save throttling: ${e.message || e}`); }
   };
 
@@ -1456,18 +1490,19 @@ function RulesSurface({ createFrom, initialTab }) {
       tabs={tabs} activeTab={tab} onTab={setTab}
       actions={actions}>
       {tab === 'rules' && <RuleSetTab rules={ruleSets} onReload={load} editTarget={rsEdit} setEditTarget={setRsEdit} showDisabled={showDisabled} />}
-      {tab === 'mapremote' && <MapRemoteTab rules={mapRemote} onReload={load} editTarget={mrEdit} setEditTarget={setMrEdit} />}
-      {tab === 'maplocal' && <MapLocalTab rules={mapLocal} onReload={load} editTarget={mlEdit} setEditTarget={setMlEdit} />}
+      {tab === 'mapremote' && <MapRemoteTab rules={mapRemote} onReload={load} editTarget={mrEdit} setEditTarget={setMrEdit} showDisabled={showDisabled} />}
+      {tab === 'maplocal' && <MapLocalTab rules={mapLocal} onReload={load} editTarget={mlEdit} setEditTarget={setMlEdit} showDisabled={showDisabled} />}
       {tab === 'fixtures' && <FixturesTab onReload={load} />}
-      {tab === 'access' && <AccessTab rules={access} onReload={load} editTarget={acEdit} setEditTarget={setAcEdit} />}
-      {tab === 'throttle' && <ThrottleControls cfg={throttle} onChange={setThrottle} onSave={saveThrottle} />}
+      {tab === 'access' && <AccessTab rules={access} onReload={load} editTarget={acEdit} setEditTarget={setAcEdit} showDisabled={showDisabled} />}
+      {tab === 'throttle' && <ThrottleControls cfg={throttleDraft || throttle} saved={throttle} onChange={draftThrottle} onSave={saveThrottle} />}
     </SurfaceShell>
   );
 }
 
 // ─── Throttle ───────────────────────────────────────────────────────────
 
-function ThrottleControls({ cfg, onChange, onSave }) {
+function ThrottleControls({ cfg, saved, onChange, onSave }) {
+  const changed = ['enabled', 'latency', 'downKbps'].some(key => cfg[key] !== saved[key]);
   const PRESETS = [
     { id: 'wifi', name: 'Wifi', latency: 2, down: 30000 },
     { id: '3g-fast', name: '3G fast', latency: 80, down: 1600 },
@@ -1507,8 +1542,9 @@ function ThrottleControls({ cfg, onChange, onSave }) {
           <div className="val">{cfg.downKbps ? cfg.downKbps + ' kbps' : '∞'}</div>
         </div>
       </div>
-      <div style={{ padding: '0 16px 12px', display: 'flex', justifyContent: 'flex-end' }}>
-        <button className="btn primary" onClick={() => onSave(cfg)}>Apply throttling</button>
+      <div style={{ padding: '0 16px 12px', display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 10 }}>
+        {changed && <span className="mute" style={{ fontSize: 11 }}>Not applied yet</span>}
+        <button className="btn primary" disabled={!changed} onClick={() => onSave(cfg)}>Apply throttling</button>
       </div>
     </div>
   );
