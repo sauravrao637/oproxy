@@ -92,11 +92,69 @@ test.describe('Working with whole sessions', () => {
     await expect(dialog).toContainText('Nothing saved yet');
   });
 
-  test('saving cannot overwrite settings', async ({ request }) => {
-    const before = await (await request.get('/admin/breakpoints')).text();
-    const res = await request.post('/admin/sessions/save', { data: { path: 'breakpoints.json' } });
-    expect(res.status()).toBe(400);
-    expect(await (await request.get('/admin/breakpoints')).text()).toBe(before);
+  test('asks before replacing a saved file', async ({ page, request }) => {
+    const save = (path) => request.post('/admin/sessions/save', { data: { path } });
+    const size = async () => (await (await request.get('/admin/sessions/saved')).json())[0].size_bytes;
+    expect((await save('sessions/Kept.json')).ok()).toBe(true);
+    const before = await size();
+    await request.post('/admin/sessions/import', { data: { sessions: [checkout('third')], merge: true } });
+
+    await page.getByRole('button', { name: 'Saved sessions' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Saved sessions' });
+    await dialog.getByLabel('Name for the saved file').fill('kept');
+    await dialog.getByRole('button', { name: /^Save/ }).click();
+    await expect(page.getByRole('alertdialog')).toContainText('Replace the saved file');
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' }).click();
+    expect(await size()).toBe(before);
+  });
+
+  test('files outside the saved folder are safe', async ({ request }) => {
+    const save = await request.post('/admin/sessions/save', { data: { path: 'breakpoints.json' } });
+    expect(save.status()).toBe(400);
+    for (const name of ['../breakpoints', '../../Cargo', '/etc/hosts']) {
+      const res = await request.delete(`/admin/sessions/saved/${encodeURIComponent(name)}`);
+      expect(res.status()).toBe(404);
+    }
+  });
+
+  test('a file that cannot be loaded leaves the sessions alone', async ({ request }) => {
+    // Settings files exist but do not hold sessions.
+    await request.post('/admin/breakpoints', { data: { id: 'load-test', location: { path: '/x' }, bp_type: 'Request', enabled: false } });
+    for (const path of ['breakpoints.json', 'sessions/missing.json', '../Cargo.toml']) {
+      const res = await request.post('/admin/sessions/load', { data: { path } });
+      expect(res.ok()).toBe(false);
+      expect((await res.json()).error).toBeTruthy();
+    }
+    const { sessions } = await (await request.get('/api/sessions')).json();
+    expect(sessions).toHaveLength(2);
+    for (const rule of await (await request.get('/admin/breakpoints')).json()) {
+      if (rule.location?.path === '/x') await request.delete(`/admin/breakpoints/${rule.id}`);
+    }
+  });
+
+  test('compares sessions that match, lack a response or hold binary data', async ({ page, request }) => {
+    const binary = (id, base64) => {
+      const session = checkout(id, { requestBody: base64 });
+      return { ...session, request: { ...session.request, uri: `http://${HOST}/same`, headers: {}, body_encoding: 'base64' } };
+    };
+    const sessions = [binary('one', 'iVBOR/8A'), binary('two', 'iVBOR/8A'), { ...binary('three', 'iVBOR/8AAA=='), response: null, metrics: null }];
+    await request.post('/admin/sessions/import', { data: { sessions, merge: false } });
+    await page.reload();
+    await expect(page.locator('tbody tr')).toHaveCount(3);
+
+    const dialog = page.getByRole('dialog', { name: 'Compare sessions' });
+    const pending = page.locator('tbody tr', { hasNotText: '200' });
+    await pending.getByRole('checkbox').check();
+    await page.locator('tbody tr', { hasText: '200' }).first().getByRole('checkbox').check();
+    await page.getByRole('button', { name: 'Compare' }).click();
+    await expect(dialog).toContainText('Binary bodies differ');
+    await expect(dialog).toContainText('no response to compare');
+    await page.keyboard.press('Escape');
+
+    await pending.getByRole('checkbox').uncheck();
+    await page.locator('tbody tr', { hasText: '200' }).last().getByRole('checkbox').check();
+    await page.getByRole('button', { name: 'Compare' }).click();
+    await expect(dialog.getByText('No differences.')).toHaveCount(2);
   });
 
   test('copies a request as Fetch or Python, redacted unless asked', async ({ page, context }) => {
