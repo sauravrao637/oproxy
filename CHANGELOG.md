@@ -6,6 +6,25 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Replays are sent like requests from Compose: they do not follow redirects, a failed one shows
+  up as a failed session, and their method is no longer prefixed with `[REPLAY]`. The `replay`
+  tag marks them.
+
+### Fixed
+- With no rule in the way, traffic passes through unchanged:
+  - Compressed replies reach the client as the server sent them. Sessions still show them decoded.
+  - Bodies of GET and HEAD requests are no longer lost, and uploads keep their `Content-Length`.
+  - Replies no longer gain an `Allow` header.
+  - Headers that `Connection` names stay between the two sides they are meant for.
+- Compressed replies that unpack to more than `max_body_bytes` are passed on instead of
+  answered with `413`.
+- Sessions of uploads that are too large to hold show their size.
+- Replays keep the headers of the reply.
+- What you click or type while the UI is still loading is no longer undone.
+- Extreme timings in an imported HAR file no longer break its export.
+- Exchanges of proxied traffic are exported to OpenTelemetry (`otel` feature).
+
 ## [0.1.12] - 2026-12-28
 
 ### Upgrading

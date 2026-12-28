@@ -136,6 +136,17 @@ test.describe('Everyday use', () => {
     await expect(page.locator('.detail-panel')).toContainText('(no request body)');
   });
 
+  test('a click on a page that is still loading is not undone', async ({ page }) => {
+    await page.route('**/admin/workspace', async route => {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      await route.continue();
+    });
+    await page.reload();
+    await page.getByRole('button', { name: 'Root CA', exact: true }).click();
+    await page.waitForTimeout(1500);
+    await expect(page.getByRole('heading', { name: 'Root CA', exact: true })).toBeVisible();
+  });
+
   test('the Root CA page says where the QR code leads', async ({ page, request }) => {
     const info = await (await request.get('/admin/setup/network-info')).json();
     for (const lan_listening of [true, false]) {

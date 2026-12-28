@@ -1648,8 +1648,9 @@ function App() {
     };
   }, []);
 
+  // The saved workspace replaces what is on screen, and with it anything done before.
   return (
-    <div className="app">
+    <div className="app" inert={!workspaceHydrated}>
       <TopBar
         assistantOpen={assistantOpen}
         onAssistant={() => { setAssistantAttachment(null); setAssistantOpen(true); }}
