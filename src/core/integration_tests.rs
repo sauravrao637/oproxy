@@ -540,6 +540,7 @@ mod tests {
             _ => panic!("unsupported fixture encoding"),
         });
         assert!(payload.len() > encoded.len());
+        let sent = encoded.clone();
         let cap = if at_limit {
             payload.len()
         } else {
@@ -583,13 +584,13 @@ mod tests {
 
         assert_eq!(response.status().as_u16(), expected_status);
         if at_limit {
-            assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], encoding);
         }
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         if at_limit {
-            assert_eq!(body.as_ref(), payload.as_slice());
+            assert_eq!(body, sent);
         } else {
             assert!(
                 String::from_utf8_lossy(&body).contains("encoded response exceeded max_body_bytes")
@@ -600,7 +601,8 @@ mod tests {
         let recorded = sessions.get_all_sessions();
         assert_eq!(recorded.len(), 1);
         let exchange = &recorded[0];
-        assert_eq!(exchange.response.as_ref().unwrap().body, body);
+        let shown = if at_limit { payload.into() } else { body };
+        assert_eq!(exchange.response.as_ref().unwrap().body, shown);
         let path =
             std::env::temp_dir().join(format!("encoded-session-{}.json", uuid::Uuid::new_v4()));
         sessions.save_to_file(&path).await.unwrap();

@@ -262,10 +262,14 @@ async fn bind_listeners(
 }
 
 fn build_control_plane_app(state: Arc<super::state::AppState>) -> axum::Router {
-    control_plane::control_plane_router(state.clone()).layer(axum::middleware::from_fn_with_state(
-        state,
-        control_plane::proxy_dispatch_layer,
-    ))
+    // A router applies its layers after matching a route, and adds `Allow` to the
+    // reply. The outer one has no routes, so that proxied traffic meets none.
+    axum::Router::new()
+        .fallback_service(control_plane::control_plane_router(state.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            control_plane::proxy_dispatch_layer,
+        ))
 }
 
 fn build_http_service(

@@ -1,8 +1,9 @@
 //! Runs the real `oproxy` program for tests.
 
 use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -14,6 +15,28 @@ pub struct Application {
 }
 
 impl Application {
+    /// Starts oproxy with these settings on a free port, in a new directory that
+    /// the caller removes. It accepts test servers with self-signed certificates.
+    #[allow(dead_code, reason = "not every test that shares this file needs it")]
+    pub async fn with_settings(settings: Value) -> (Self, PathBuf) {
+        let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut config = json!({
+            "port": port, "bind_host": "127.0.0.1", "advertised_host": "127.0.0.1",
+            "storage_path": directory.join("storage"), "update_check": false,
+            "mitm": {"enabled": true, "root_ca_path": directory.join("certs")},
+            "log": {"dir": directory.join("logs")},
+        });
+        let settings = settings.as_object().unwrap().clone();
+        config.as_object_mut().unwrap().extend(settings);
+        std::fs::write(directory.join("config.json"), config.to_string()).unwrap();
+        let env = [("OPROXY_INSECURE_UPSTREAM", "true")];
+        (Self::start(&directory, port, &env).await, directory)
+    }
+
     /// Starts oproxy with the `config.json` in `directory`.
     pub async fn start(directory: &Path, port: u16, env: &[(&str, &str)]) -> Self {
         let log_path = directory.join(format!("process-{}.log", uuid::Uuid::new_v4()));

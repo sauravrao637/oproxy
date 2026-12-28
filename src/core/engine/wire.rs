@@ -103,35 +103,37 @@ pub(super) fn infer_body_mode(
 /// Shared by the buffered and streaming forward paths.
 pub(super) fn sanitize_forwarded_request_headers(headers: &mut crate::middleware::HeaderMap) {
     headers.retain(|name, _| !name.trim().to_ascii_lowercase().starts_with("x-oproxy-"));
-    for hdr in &[
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "transfer-encoding",
-        "trailer",
-        "trailers",
-        "upgrade",
-    ] {
-        headers.remove(hdr);
-    }
+    remove_connection_headers(headers);
     headers.retain(|name, value| name != "te" || value.trim().eq_ignore_ascii_case("trailers"));
 }
 
 /// Strips hop-by-hop headers from an upstream response before it is replayed
 /// to the downstream client. Shared by the buffered and streaming paths.
 pub(super) fn strip_hop_by_hop_response_headers(headers: &mut crate::middleware::HeaderMap) {
-    for hdr in &[
+    remove_connection_headers(headers);
+    remove_header(headers, "te");
+}
+
+/// Removes what concerns a single connection: the standard headers, and those
+/// that `Connection` names.
+fn remove_connection_headers(headers: &mut crate::middleware::HeaderMap) {
+    const STANDARD: [&str; 7] = [
         "connection",
         "keep-alive",
         "proxy-connection",
         "transfer-encoding",
-        "te",
         "trailer",
         "trailers",
         "upgrade",
-    ] {
-        remove_header(headers, hdr);
-    }
+    ];
+    let named: Vec<String> = headers
+        .get_all("connection")
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        // `TE` has a rule of its own.
+        .filter(|name| name != "te")
+        .collect();
+    headers.retain(|name, _| !STANDARD.contains(&name) && !named.iter().any(|named| named == name));
 }
 
 pub(super) fn request_scheme(uri: &axum::http::Uri, mitm_destination: Option<&str>) -> String {

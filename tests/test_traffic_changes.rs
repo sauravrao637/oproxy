@@ -6,13 +6,15 @@
 
 #[path = "common/application.rs"]
 mod application;
+#[path = "common/tls.rs"]
+mod tls;
 
 use application::Application;
 use axum::{Router, body::Body, extract::Request, response::IntoResponse, serve::Listener};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Method, Url};
 use serde_json::{Value, json};
-use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
@@ -109,18 +111,9 @@ struct TlsListener {
 
 impl TlsListener {
     fn new(tcp: TcpListener) -> Self {
-        let identity = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![identity.cert.der().clone()], key.into())
-            .unwrap();
         Self {
             tcp,
-            tls: TlsAcceptor::from(Arc::new(config)),
+            tls: tls::self_signed(),
         }
     }
 }
@@ -320,22 +313,8 @@ struct Proxy {
 
 impl Proxy {
     async fn start() -> Self {
-        let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
-        let config = json!({
-            "port": port, "bind_host": "127.0.0.1", "advertised_host": "127.0.0.1",
-            "storage_path": directory.join("storage"), "update_check": false,
-            "mitm": {"enabled": true, "root_ca_path": directory.join("certs")},
-            "log": {"dir": directory.join("logs")},
-            "max_body_bytes": 100_000, "stream_threshold_bytes": 1_000,
-        });
-        std::fs::write(directory.join("config.json"), config.to_string()).unwrap();
-        // The test server's certificate is self-signed.
-        let app =
-            Application::start(&directory, port, &[("OPROXY_INSECURE_UPSTREAM", "true")]).await;
+        let settings = json!({"max_body_bytes": 100_000, "stream_threshold_bytes": 1_000});
+        let (app, directory) = Application::with_settings(settings).await;
         let client = Client::builder()
             .proxy(reqwest::Proxy::all(&app.base).unwrap())
             .danger_accept_invalid_certs(true)

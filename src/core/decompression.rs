@@ -4,7 +4,7 @@ use bytes::Bytes;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use zstd::stream::read::Decoder as ZstdDecoder;
 
-use crate::middleware::{HeaderMap, header_value, remove_header};
+use crate::middleware::{HeaderMap, ResponseContext, header_value, remove_header};
 
 /// `None` when the data is damaged or decodes to more than `limit` bytes.
 fn read_decoder_to_bytes<R: Read>(reader: R, limit: usize) -> Option<Vec<u8>> {
@@ -75,6 +75,38 @@ pub fn decoded_response_body(
     }
 
     res_bytes.clone()
+}
+
+/// A reply body as the server encoded it.
+///
+/// Rules and people work with the decoded body. The client gets this one,
+/// unless something changed the reply.
+pub(crate) struct SentBody {
+    encoding: String,
+    encoded: Bytes,
+    decoded: Bytes,
+}
+
+impl SentBody {
+    /// Decodes the body of `response`, and returns the original if it was encoded.
+    pub(crate) fn decode(response: &mut ResponseContext, limit: usize) -> Option<Self> {
+        let encoding = header_value(&response.headers, "content-encoding")?;
+        let encoded = response.body.clone();
+        response.body = decoded_response_body(&mut response.headers, &encoded, limit);
+        (!response.headers.contains_key("content-encoding")).then(|| Self {
+            encoding,
+            encoded,
+            decoded: response.body.clone(),
+        })
+    }
+
+    /// Puts the original body back if the reply still has the same content.
+    pub(crate) fn restore(self, response: &mut ResponseContext) {
+        if response.body == self.decoded && !response.headers.contains_key("content-encoding") {
+            response.headers.insert("content-encoding", self.encoding);
+            response.body = self.encoded;
+        }
+    }
 }
 
 #[cfg(test)]

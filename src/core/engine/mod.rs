@@ -58,7 +58,7 @@ use axum::{
 use std::time::Instant;
 use tracing::{debug, info, instrument};
 
-use crate::core::decompression::decoded_response_body;
+use crate::core::decompression::SentBody;
 use crate::redaction::{loggable_error, loggable_url};
 use http_body::Frame;
 use http_body_util::StreamBody;
@@ -1286,14 +1286,19 @@ impl ProxyEngine {
             .request(upstream.method, &upstream.url)
             .headers(upstream.headers);
 
+        // Bodies keep their length: without one, hyper sends them in chunks, which
+        // some servers refuse, or not at all if the method is GET or HEAD.
+        if req_ctx.headers.contains_key("content-length") {
+            let length = match &streamed_request_body {
+                Some(_) => declared_content_length.unwrap_or_default(),
+                None => req_ctx.body.len() as u64,
+            };
+            request_builder = request_builder.header("content-length", length);
+        }
         if let Some(stream) = streamed_request_body {
-            // Relay the oversized request body unbuffered instead of
-            // the (empty, since it was never read) req_ctx.body.
             request_builder = request_builder.body(reqwest::Body::wrap_stream(stream));
-        } else if !req_ctx.body.is_empty() || req_ctx.headers.contains_key("content-length") {
-            // Avoid attaching an empty body to methods like GET if the original request didn't specify one.
-            // reqwest automatically adds `Content-Length: 0` if we call `.body()`, which strict servers reject.
-            request_builder = request_builder.body(reqwest::Body::from(req_ctx.body.clone()));
+        } else if !req_ctx.body.is_empty() {
+            request_builder = request_builder.body(req_ctx.body.clone());
         }
 
         let net_start = Instant::now();
@@ -1389,7 +1394,7 @@ impl ProxyEngine {
                         res_ctx
                             .tags
                             .retain(|tag| tag != "streamed" && tag != BODY_RULES_SKIPPED);
-                        return self.complete(res_ctx, start, terminal_guard).await;
+                        return self.complete(res_ctx, None, start, terminal_guard).await;
                     }
                     let builder = self.response_builder(&res_ctx);
 
@@ -1487,17 +1492,10 @@ impl ProxyEngine {
                 };
                 let body_ms = body_start.elapsed().as_millis() as u64;
 
-                // Decompress gzip/deflate if the upstream ignored our stripped Accept-Encoding.
-                // On success strip Content-Encoding and Content-Length so they match the decoded body.
-                // The canonical decoded bytes are the single source of truth; binary vs. text
-                // presentation (base64 for the UI) is handled at serialisation time.
-                let res_body =
-                    decoded_response_body(&mut res_headers, &res_bytes, self.max_body_bytes());
-
                 let mut res_ctx = ResponseContext {
                     status,
                     headers: res_headers,
-                    body: res_body,
+                    body: res_bytes,
                     trailers,
                     request_uri: display_uri.clone(),
                     session_id: upstream.session_id,
@@ -1510,6 +1508,7 @@ impl ProxyEngine {
                     terminal_recording_pending: self.owns_terminal_response_recording().await,
                     ..Default::default()
                 };
+                let sent_body = SentBody::decode(&mut res_ctx, self.max_body_bytes());
                 res_ctx.extend_flow(req_ctx.take_flow());
                 res_ctx.push_flow(RequestFlowEvent::ResponseReceived { status, ttfb_ms });
                 if let Some(guard) = terminal_guard.as_mut() {
@@ -1537,7 +1536,8 @@ impl ProxyEngine {
                     }
                     return *response;
                 }
-                self.complete(res_ctx, start, terminal_guard).await
+                self.complete(res_ctx, sent_body, start, terminal_guard)
+                    .await
             }
             Err(error) => {
                 let response = self
@@ -1566,6 +1566,7 @@ impl ProxyEngine {
     async fn complete(
         &self,
         mut response: ResponseContext,
+        sent_body: Option<SentBody>,
         started_at: Instant,
         terminal_guard: Option<TerminalSessionGuard>,
     ) -> Response {
@@ -1585,6 +1586,9 @@ impl ProxyEngine {
             .await;
         if let Some(mut guard) = terminal_guard {
             guard.disarm();
+        }
+        if let Some(sent_body) = sent_body {
+            sent_body.restore(&mut response);
         }
         self.response_builder(&response)
             .body(body_with_trailers(response.body, &response.trailers))
@@ -1789,10 +1793,9 @@ impl ProxyEngine {
                         raw.extend_from_slice(&chunk);
                     }
                     if !too_large {
-                        let raw = Bytes::from(raw);
+                        res_ctx.body = raw.into();
                         res_ctx.trailers = upstream.into_trailers();
-                        let decoded = decoded_response_body(&mut res_ctx.headers, &raw, max);
-                        res_ctx.body = decoded.clone();
+                        let sent_body = SentBody::decode(&mut res_ctx, max);
                         res_ctx.body_ms = body_start.elapsed().as_millis() as u64;
                         res_ctx.response_body_observer_pending = false;
                         res_ctx.push_flow(RequestFlowEvent::Completed {
@@ -1803,7 +1806,7 @@ impl ProxyEngine {
                         let mut observers = std::mem::take(&mut *observers_arc.lock().await);
                         for obs in &mut observers {
                             obs.on_response_head(&res_ctx, start).await;
-                            let _ = obs.on_chunk(decoded.clone()).await;
+                            let _ = obs.on_chunk(res_ctx.body.clone()).await;
                         }
                         let end = StreamEnd {
                             trailers: &res_ctx.trailers,
@@ -1816,9 +1819,12 @@ impl ProxyEngine {
                             guard.disarm();
                         }
 
+                        if let Some(sent_body) = sent_body {
+                            sent_body.restore(&mut res_ctx);
+                        }
                         let builder = self.response_builder(&res_ctx);
                         return builder
-                            .body(body_with_trailers(decoded, &res_ctx.trailers))
+                            .body(body_with_trailers(res_ctx.body, &res_ctx.trailers))
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
                     let message = format!(
@@ -2043,9 +2049,8 @@ fn classify_forward_error(error: &reqwest::Error, source_chain: &str) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        TerminalSessionGuard, classify_forward_error, decoded_response_body, display_request_uri,
-    };
+    use super::{TerminalSessionGuard, classify_forward_error, display_request_uri};
+    use crate::core::decompression::decoded_response_body;
     use crate::core::forward::{ApplicationProtocol, BodyMode, ProtocolContext};
     use crate::middleware::RequestContext;
     use crate::session::{FlowStage, RequestFlowEvent, SessionManager};

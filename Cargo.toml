@@ -104,4 +104,5 @@ split-debuginfo = "unpacked"
 debug = false
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1.53.5", features = ["test-util"] }
