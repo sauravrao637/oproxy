@@ -235,7 +235,9 @@ pub fn is_websocket_upgrade<B>(req: &Request<B>) -> bool {
         .unwrap_or(false)
 }
 
-fn map_tungstenite_message_to_record(
+/// What a session keeps of a message: opcode, length, and the start of its text or
+/// of its bytes in hex.
+pub fn map_tungstenite_message_to_record(
     msg: &Message,
 ) -> Option<(u8, usize, Option<String>, Option<String>)> {
     match msg {

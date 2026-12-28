@@ -1,3 +1,13 @@
+// This module reads bytes that others choose.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
 use std::io::Read;
 
 use bytes::Bytes;

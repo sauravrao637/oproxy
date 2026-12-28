@@ -1,3 +1,13 @@
+// This module reads bytes that others choose.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
 use async_trait::async_trait;
 use graphql_parser::query::{Definition, OperationDefinition, parse_query};
 
@@ -166,5 +176,16 @@ mod tests {
     fn application_json_with_query_field_detected() {
         let ctx = make_ctx("application/json", r#"{"query":"{ user { id } }"}"#);
         assert!(GraphQLInspectorMiddleware::is_graphql(&ctx));
+    }
+
+    /// The client picks the depth, and an overflowing stack ends the process.
+    #[test]
+    fn deeply_nested_queries_are_survived() {
+        for (open, close) in [("{a", "}"), ("{a(b:[", "])}"), ("query($a:[", "]){a}")] {
+            let query = open.repeat(100_000) + &close.repeat(100_000);
+            let body = serde_json::json!({ "query": query }).to_string();
+            let info = GraphQLInspectorMiddleware::parse(&body).unwrap();
+            assert_eq!(info.operation_type, "query");
+        }
     }
 }

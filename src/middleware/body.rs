@@ -3,6 +3,16 @@
 //! Text stays readable. Anything that text would damage is base64, marked as
 //! such, so every byte survives.
 
+// This module reads bytes that others choose.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;

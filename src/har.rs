@@ -1,3 +1,13 @@
+// This module reads bytes that others choose.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
 use crate::core::engine::is_binary_content_type;
 use crate::middleware::{HeaderMap, RequestContext, ResponseContext, body};
 
@@ -332,9 +342,10 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
     let (time, timings) = ex.metrics.as_ref().map_or_else(
         || (0.0, HarTimings::default()),
         |metrics| {
-            let setup = metrics.dns_ms.unwrap_or(0)
-                + metrics.tcp_connect_ms.unwrap_or(0)
-                + metrics.tls_ms.unwrap_or(0);
+            let setup = [metrics.dns_ms, metrics.tcp_connect_ms, metrics.tls_ms]
+                .into_iter()
+                .flatten()
+                .fold(0, u64::saturating_add);
             (
                 metrics.latency_ms as f64,
                 HarTimings {
@@ -586,7 +597,7 @@ fn should_skip_har_header(header: &str) -> bool {
 }
 
 fn parse_query_string(uri: &str) -> Vec<HarNameValue> {
-    let query = uri.find('?').map(|i| &uri[i + 1..]).unwrap_or("");
+    let query = uri.split_once('?').map_or("", |(_, query)| query);
     if query.is_empty() {
         return vec![];
     }
@@ -609,11 +620,7 @@ fn url_decode(s: &str) -> String {
 }
 
 fn extract_host(url: &str) -> String {
-    let rest = if let Some(i) = url.find("://") {
-        &url[i + 3..]
-    } else {
-        url
-    };
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split('/')
         .next()
         .unwrap_or("")
@@ -1186,5 +1193,18 @@ mod tests {
         let har = exchanges_to_har(&map);
         let imported = har_to_exchanges(&har);
         assert_eq!(imported.len(), 3);
+    }
+
+    /// A file can hold any timing, and what oproxy imports it must export again.
+    #[test]
+    fn extreme_timings_survive_a_round_trip() {
+        let mut exchange = make_exchange("GET", "https://api.test/x", 200, "", "");
+        exchange.metrics = Some(InspectionMetrics {
+            dns_ms: Some(u64::MAX),
+            tls_ms: Some(u64::MAX),
+            ..Default::default()
+        });
+        let imported = har_entry_to_exchange(&exchange_to_har_entry(&exchange));
+        assert_eq!(imported.metrics.unwrap().dns_ms, Some(u64::MAX));
     }
 }

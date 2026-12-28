@@ -1,3 +1,13 @@
+// This module reads bytes that others choose.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
 /// SOCKS5 proxy listener (RFC 1928).
 ///
 /// Supports:
@@ -204,7 +214,7 @@ impl ProxySocks5Service {
             // been edited/reordered concurrently).
             let mut rules = self.mock_rules.write().await;
             if let Some(live) = rules.iter_mut().find(|r| r.id == rule.id) {
-                live.call_count += 1;
+                live.call_count = live.call_count.saturating_add(1);
             }
             return Some((rule.id, decision));
         }
