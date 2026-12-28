@@ -11,8 +11,8 @@ mod inner {
     use axum::body::Body;
     use axum::http::Request;
     use bytes::Bytes;
-    use futures_util::StreamExt;
     use h3::server::RequestStream;
+    use http_body_util::BodyExt as _;
     use tokio::sync::watch;
 
     use crate::{core::engine::ProxyEngine, transport::lifecycle::wait_for_shutdown};
@@ -269,16 +269,23 @@ mod inner {
             return;
         }
 
-        // Pipe the axum response body to h3 DATA frames.
-        let mut body_stream = resp_body.into_data_stream();
-        while let Some(chunk) = body_stream.next().await {
-            match chunk {
-                Ok(data) if !data.is_empty() => {
-                    if stream.send_data(data).await.is_err() {
-                        return;
-                    }
-                }
-                _ => break,
+        let mut resp_body = resp_body;
+        while let Some(frame) = resp_body.frame().await {
+            let Ok(frame) = frame else {
+                // The upstream broke off. Ending normally would hide that.
+                stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                return;
+            };
+            let sent = match frame.into_data() {
+                Ok(data) if data.is_empty() => Ok(()),
+                Ok(data) => stream.send_data(data).await,
+                Err(frame) => match frame.into_trailers() {
+                    Ok(trailers) => stream.send_trailers(trailers).await,
+                    Err(_) => Ok(()),
+                },
+            };
+            if sent.is_err() {
+                return;
             }
         }
         let _ = stream.finish().await;

@@ -3293,6 +3293,7 @@ kbd {
 /* ============================================================
    Saved sessions + comparison dialogs
    ============================================================ */
+.kv .grpc-failed { color: var(--c-5xx); }
 .jwt-note { margin: 0; padding: 8px 10px; font-size: 12px; color: var(--c-4xx); }
 .dialog-note { margin: 10px 0; font-size: 12px; color: var(--text-mid); }
 .saved-new { display: flex; gap: 8px; }

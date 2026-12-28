@@ -1,5 +1,6 @@
 // @ts-check
 const http = require('http');
+const net = require('net');
 const { test, expect } = require('@playwright/test');
 
 // Features that can change traffic must leave everything else in it alone.
@@ -143,5 +144,40 @@ test.describe('Messages keep what a feature did not change', () => {
         expect(response.headers['set-cookie']).toEqual(COOKIES);
       });
     }
+  }
+});
+
+test.describe('An upstream that breaks off', () => {
+  const replies = {
+    'with a known length': 'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"partial":',
+    'in chunks': 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{"partial":\r\n',
+  };
+  for (const [name, reply] of Object.entries(replies)) {
+    test(`${name} is not passed on as a complete response`, async ({ request, baseURL }) => {
+      const upstream = net.createServer(socket => {
+        socket.on('error', () => {});
+        socket.once('data', () => socket.write(reply, () => setTimeout(() => socket.destroy(), 50)));
+      });
+      await new Promise(resolve => upstream.listen(0, '127.0.0.1', () => resolve(undefined)));
+      const host = `127.0.0.1:${/** @type {any} */ (upstream.address()).port}`;
+      try {
+        await request.delete('/admin/sessions');
+        const complete = await new Promise(resolve => {
+          http.get({ host: '127.0.0.1', port: new URL(baseURL || '').port, path: `http://${host}/`, headers: { host } }, res => {
+            res.on('error', () => resolve(false));
+            res.resume().on('close', () => resolve(res.complete && res.statusCode === 200));
+          }).on('error', () => resolve(false));
+        });
+        expect(complete).toBe(false);
+
+        await expect.poll(async () => {
+          const { sessions } = await (await request.get('/api/sessions')).json();
+          return JSON.stringify(sessions.map(s => s.flow));
+        }).toContain('"failed"');
+      } finally {
+        upstream.close();
+        await request.delete('/admin/sessions');
+      }
+    });
   }
 });

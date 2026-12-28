@@ -6,11 +6,10 @@ use crate::middleware::plugins::breakpoints::{
     BreakpointContext, BreakpointManager, BreakpointResolution,
 };
 use crate::middleware::{
-    BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext,
+    BodyObserver, HeaderMap, Middleware, MiddlewareAction, RequestContext, ResponseContext,
+    StreamEnd, is_grpc,
 };
-use crate::session::{
-    GrpcField, GrpcInfo, GrpcMessage, InspectorData, SessionEvent, SharedSessionManager,
-};
+use crate::session::{GrpcField, GrpcInfo, GrpcMessage, SharedSessionManager};
 use std::sync::Arc;
 
 pub struct GrpcInspectorMiddleware {
@@ -20,10 +19,7 @@ pub struct GrpcInspectorMiddleware {
 
 impl GrpcInspectorMiddleware {
     pub fn is_grpc(ctx: &RequestContext) -> bool {
-        ctx.headers
-            .get("content-type")
-            .map(|ct| ct.starts_with("application/grpc"))
-            .unwrap_or(false)
+        is_grpc(&ctx.headers)
     }
 
     /// Parse service and method from URI pattern `/package.ServiceName/MethodName`.
@@ -186,34 +182,60 @@ fn read_varint(data: &[u8], mut pos: usize) -> Option<(u64, usize)> {
 #[derive(Debug, Default)]
 pub struct GrpcFrameSplitter {
     buf: Vec<u8>,
+    /// Rest of a message that is too large to keep.
+    skip: usize,
+    /// Larger messages are reported without their content.
+    limit: Option<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct GrpcFrame {
+    pub compressed: bool,
+    pub length: u32,
+    pub message: Vec<u8>,
 }
 
 impl GrpcFrameSplitter {
+    const HEADER: usize = 5;
+
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Feeds a chunk and returns every complete `(compressed, message_bytes)`
-    /// frame now available. A partial trailing frame stays buffered.
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<(bool, Vec<u8>)> {
-        self.buf.extend_from_slice(chunk);
-        let mut out = Vec::new();
-        loop {
-            if self.buf.len() < 5 {
+    /// Feeds a chunk and returns every complete message now available. A partial
+    /// trailing one stays buffered.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<GrpcFrame> {
+        let skipped = self.skip.min(chunk.len());
+        self.skip -= skipped;
+        self.buf.extend_from_slice(&chunk[skipped..]);
+
+        let mut frames = Vec::new();
+        let mut start = 0;
+        while let Some(&[flag, a, b, c, d]) = self.buf[start..].first_chunk() {
+            let length = u32::from_be_bytes([a, b, c, d]);
+            let end = start + Self::HEADER + length as usize;
+            let kept = if self.limit.is_some_and(|limit| length as usize > limit) {
+                self.skip = end.saturating_sub(self.buf.len());
+                0
+            } else if end > self.buf.len() {
                 break;
-            }
-            let msg_len =
-                u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
-            let frame_len = 5 + msg_len;
-            if self.buf.len() < frame_len {
-                break;
-            }
-            let compressed = self.buf[0] != 0;
-            let payload = self.buf[5..frame_len].to_vec();
-            out.push((compressed, payload));
-            self.buf.drain(0..frame_len);
+            } else {
+                length as usize
+            };
+            let message = start + Self::HEADER..start + Self::HEADER + kept;
+            frames.push(GrpcFrame {
+                compressed: flag != 0,
+                length,
+                message: self.buf[message].to_vec(),
+            });
+            start = end.min(self.buf.len());
         }
-        out
+        self.buf.drain(..start);
+        frames
+    }
+
+    pub fn is_between_messages(&self) -> bool {
+        self.buf.is_empty() && self.skip == 0
     }
 
     /// Number of buffered bytes belonging to an as-yet-incomplete frame.
@@ -224,26 +246,33 @@ impl GrpcFrameSplitter {
 }
 
 impl GrpcInspectorMiddleware {
-    /// Builds a recorded [`GrpcMessage`] from a single decoded frame.
-    pub fn message_from_frame(
-        direction: &str,
-        compressed: bool,
-        proto_bytes: &[u8],
-    ) -> GrpcMessage {
+    fn message_from_frame(direction: &str, frame: &GrpcFrame) -> GrpcMessage {
         GrpcMessage {
             direction: direction.to_string(),
-            compressed,
-            length: proto_bytes.len() as u32,
-            fields: Self::decode_wire_format(proto_bytes),
+            compressed: frame.compressed,
+            length: frame.length,
+            fields: Self::decode_wire_format(&frame.message),
+        }
+    }
+
+    /// What is known of a call before it is answered.
+    pub(crate) fn describe_call(uri: &str, body: &[u8]) -> GrpcInfo {
+        let (service, method) = Self::parse_uri(uri);
+        GrpcInfo {
+            service,
+            method,
+            messages: Self::messages_in("request", body),
+            grpc_status: None,
+            grpc_status_message: None,
         }
     }
 
     /// Every complete message in a buffered body.
-    fn messages_in(direction: &str, body: &[u8]) -> Vec<GrpcMessage> {
+    pub(crate) fn messages_in(direction: &str, body: &[u8]) -> Vec<GrpcMessage> {
         GrpcFrameSplitter::new()
             .push(body)
             .iter()
-            .map(|(compressed, proto)| Self::message_from_frame(direction, *compressed, proto))
+            .map(|frame| Self::message_from_frame(direction, frame))
             .collect()
     }
 }
@@ -269,20 +298,14 @@ impl Middleware for GrpcInspectorMiddleware {
             return None;
         }
         let session_id = req.session_id.clone()?;
-        let (service, method) = Self::parse_uri(&req.uri);
         Some(Box::new(GrpcStreamObserver {
             session_manager: self.session_manager.clone(),
             breakpoint_manager: self.breakpoint_manager.clone(),
             session_id,
             request: req.clone(),
             response_head: None,
-            service,
-            method,
-            req_splitter: GrpcFrameSplitter::new(),
-            res_splitter: GrpcFrameSplitter::new(),
-            messages: Vec::new(),
-            grpc_status: None,
-            grpc_status_message: None,
+            sent: MessageStream::default(),
+            received: MessageStream::default(),
         }))
     }
 
@@ -292,56 +315,62 @@ impl Middleware for GrpcInspectorMiddleware {
         }
         // On the streaming path the body is empty here, and the
         // GrpcStreamObserver decodes the messages as they pass.
-        let (service, method) = Self::parse_uri(&ctx.uri);
-        ctx.inspector.grpc = Some(GrpcInfo {
-            service,
-            method,
-            messages: Self::messages_in("request", &ctx.body),
-            grpc_status: None,
-            grpc_status_message: None,
-        });
+        ctx.inspector.grpc = Some(Self::describe_call(&ctx.uri, &ctx.body));
         MiddlewareAction::Continue
     }
 
     async fn on_response(&self, ctx: &mut ResponseContext) -> MiddlewareAction {
-        let received = Self::messages_in("response", &ctx.body);
-        if received.is_empty() {
+        // A streamed response has not arrived yet; its observer records it.
+        if ctx.response_body_observer_pending || !is_grpc(&ctx.headers) {
             return MiddlewareAction::Continue;
         }
-        if let Some(id) = &ctx.session_id
-            && let Some(session) = self.session_manager.get_recorded_session(id).await
-            && let Some(mut data) = session.inspector_data
-            && let Some(grpc) = &mut data.grpc
-        {
-            grpc.messages.extend(received);
-            grpc.grpc_status = ctx.headers.get("grpc-status").cloned();
-            grpc.grpc_status_message = ctx.headers.get("grpc-message").cloned();
-            self.session_manager.update_inspector_data(id, data);
+        if let Some(id) = &ctx.session_id {
+            for message in Self::messages_in("response", &ctx.body) {
+                self.session_manager.append_grpc_message(id, message);
+            }
+            let result = grpc_result(&ctx.headers, &ctx.trailers);
+            self.session_manager.record_grpc_status(id, result);
         }
         MiddlewareAction::Continue
     }
 }
 
+/// Where a call reports its result: after the body, or in the headers if it
+/// failed before sending one.
+pub(crate) fn grpc_result<'a>(headers: &'a HeaderMap, trailers: &'a HeaderMap) -> &'a HeaderMap {
+    if trailers.contains_key("grpc-status") {
+        trailers
+    } else {
+        headers
+    }
+}
+
 // ── GrpcStreamObserver ───────────────────────────────────────────────────────
 
+/// Passing messages larger than this are listed without their content, so that
+/// watching a call does not hold them in memory. gRPC has the same default limit.
+const MAX_SHOWN_MESSAGE: usize = 4 * 1024 * 1024;
+
+/// One direction of a call.
+#[derive(Default)]
+struct MessageStream {
+    splitter: GrpcFrameSplitter,
+    /// Whether messages wait to be complete, so that a breakpoint can stop them.
+    holding: bool,
+}
+
 /// Per-stream observer for gRPC exchanges. Splits the bidirectional byte stream
-/// into length-prefixed messages and records them as [`GrpcMessage`] entries.
-/// Created by [`GrpcInspectorMiddleware::stream_observer`].
+/// into length-prefixed messages and records each one as it passes, so a call
+/// that stays open can be followed. Created by
+/// [`GrpcInspectorMiddleware::stream_observer`].
 struct GrpcStreamObserver {
     session_manager: SharedSessionManager,
     breakpoint_manager: Arc<BreakpointManager>,
     session_id: String,
     request: RequestContext,
     response_head: Option<ResponseContext>,
-    service: Option<String>,
-    method: Option<String>,
-    req_splitter: GrpcFrameSplitter,
-    res_splitter: GrpcFrameSplitter,
-    messages: Vec<GrpcMessage>,
-    /// `grpc-status` value from response headers (best-effort; trailers not accessible
-    /// via the reqwest streaming API in v1).
-    grpc_status: Option<String>,
-    grpc_status_message: Option<String>,
+    sent: MessageStream,
+    received: MessageStream,
 }
 
 #[async_trait]
@@ -352,71 +381,61 @@ impl BodyObserver for GrpcStreamObserver {
 
     async fn on_response_head(&mut self, res: &ResponseContext, _start: std::time::Instant) {
         self.response_head = Some(res.clone());
-        self.grpc_status = res.headers.get("grpc-status").cloned();
-        self.grpc_status_message = res.headers.get("grpc-message").cloned();
     }
 
     async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
         self.handle_frames("response", chunk).await
     }
 
-    async fn finish(self: Box<Self>) {
-        let messages = self.messages;
-        for message in &messages {
-            self.session_manager.append_event(
-                &self.session_id,
-                SessionEvent::GrpcMessage {
-                    direction: message.direction.clone(),
-                    message: message.clone(),
-                },
-            );
+    async fn finish(self: Box<Self>, end: &StreamEnd<'_>) {
+        if let Some(head) = &self.response_head {
+            let result = grpc_result(&head.headers, end.trailers);
+            self.session_manager
+                .record_grpc_status(&self.session_id, result);
         }
-
-        self.session_manager.update_inspector_data(
-            &self.session_id,
-            InspectorData {
-                grpc: Some(GrpcInfo {
-                    service: self.service,
-                    method: self.method,
-                    messages,
-                    grpc_status: self.grpc_status,
-                    grpc_status_message: self.grpc_status_message,
-                }),
-                ..Default::default()
-            },
-        );
     }
 }
 
 impl GrpcStreamObserver {
     async fn handle_frames(&mut self, direction: &str, chunk: Bytes) -> Option<Bytes> {
-        let frames = if direction == "request" {
-            self.req_splitter.push(&chunk)
+        let hold = self.breakpoint_manager.has_frame_rules().await;
+        let stream = if direction == "request" {
+            &mut self.sent
         } else {
-            self.res_splitter.push(&chunk)
+            &mut self.received
         };
-        if frames.is_empty() {
-            return Some(Bytes::new());
+        // Switch only between messages: half of one may be on its way already.
+        if stream.splitter.is_between_messages() {
+            stream.holding = hold;
+            stream.splitter.limit = (!hold).then_some(MAX_SHOWN_MESSAGE);
+        }
+        let holding = stream.holding;
+        let messages = stream.splitter.push(&chunk);
+        if !holding {
+            for frame in &messages {
+                self.record_message(direction, frame);
+            }
+            return Some(chunk);
         }
 
         let mut out = Vec::new();
-        for (compressed, proto) in frames {
-            let resolution = self.pause_message(direction, compressed, &proto).await;
-            match resolution {
-                BreakpointResolution::Continue => {
-                    self.record_message(direction, compressed, &proto);
-                    out.extend_from_slice(&encode_grpc_frame(compressed, &proto));
-                }
-                BreakpointResolution::Drop => {}
+        for mut frame in messages {
+            match self
+                .pause_message(direction, frame.compressed, &frame.message)
+                .await
+            {
+                BreakpointResolution::Continue => {}
+                BreakpointResolution::Drop => continue,
                 BreakpointResolution::Modify(ctx) => {
-                    let modified = match *ctx {
+                    frame.message = match *ctx {
                         BreakpointContext::Request(req) => req.body.to_vec(),
                         BreakpointContext::Response(res) => res.body.to_vec(),
                     };
-                    self.record_message(direction, compressed, &modified);
-                    out.extend_from_slice(&encode_grpc_frame(compressed, &modified));
+                    frame.length = frame.message.len() as u32;
                 }
             }
+            self.record_message(direction, &frame);
+            out.extend_from_slice(&encode_grpc_frame(frame.compressed, &frame.message));
         }
         Some(Bytes::from(out))
     }
@@ -427,11 +446,6 @@ impl GrpcStreamObserver {
         compressed: bool,
         proto: &[u8],
     ) -> BreakpointResolution {
-        // Fast path: no Frame-tier rules configured → skip the per-message
-        // context construction (request/response contexts clone headers etc.).
-        if !self.breakpoint_manager.has_frame_rules().await {
-            return BreakpointResolution::Continue;
-        }
         let context = if direction == "request" {
             BreakpointContext::Request(Box::new(self.message_request_context(compressed, proto)))
         } else {
@@ -442,11 +456,11 @@ impl GrpcStreamObserver {
             .await
     }
 
-    fn record_message(&mut self, direction: &str, compressed: bool, proto: &[u8]) {
-        self.messages
-            .push(GrpcInspectorMiddleware::message_from_frame(
-                direction, compressed, proto,
-            ));
+    fn record_message(&self, direction: &str, frame: &GrpcFrame) {
+        self.session_manager.append_grpc_message(
+            &self.session_id,
+            GrpcInspectorMiddleware::message_from_frame(direction, frame),
+        );
     }
 
     fn message_protocol_context(&self) -> crate::core::forward::ProtocolContext {
@@ -537,6 +551,7 @@ mod tests {
 
         let mut res = ResponseContext {
             session_id: Some("call".into()),
+            headers: grpc_ctx("/").headers,
             body: [
                 encode_grpc_frame(false, b"\x0a\x03one"),
                 encode_grpc_frame(false, b"\x0a\x03two"),
@@ -664,8 +679,8 @@ mod tests {
         let mut s = GrpcFrameSplitter::new();
         let out = s.push(&grpc_frame(false, b"\x0a\x03foo"));
         assert_eq!(out.len(), 1);
-        assert!(!out[0].0);
-        assert_eq!(out[0].1, b"\x0a\x03foo");
+        assert!(!out[0].compressed);
+        assert_eq!(out[0].message, b"\x0a\x03foo");
         assert_eq!(s.pending(), 0);
     }
 
@@ -676,9 +691,12 @@ mod tests {
         chunk.extend_from_slice(&grpc_frame(true, b"bbbb"));
         let out = s.push(&chunk);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].1, b"aa");
-        assert!(out[1].0, "second frame's compressed flag must be set");
-        assert_eq!(out[1].1, b"bbbb");
+        assert_eq!(out[0].message, b"aa");
+        assert!(
+            out[1].compressed,
+            "second frame's compressed flag must be set"
+        );
+        assert_eq!(out[1].message, b"bbbb");
         assert_eq!(s.pending(), 0);
     }
 
@@ -691,7 +709,7 @@ mod tests {
         assert!(s.pending() > 0);
         let out = s.push(b);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].1, b"hello-message");
+        assert_eq!(out[0].message, b"hello-message");
         assert_eq!(s.pending(), 0);
     }
 
@@ -702,7 +720,7 @@ mod tests {
         chunk.extend_from_slice(&[0, 0, 0, 0, 10, b'p']); // header claims 10, only 1 byte
         let out = s.push(&chunk);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].1, b"complete");
+        assert_eq!(out[0].message, b"complete");
         assert_eq!(
             s.pending(),
             6,
@@ -711,12 +729,40 @@ mod tests {
     }
 
     #[test]
+    fn splitter_lists_large_messages_without_keeping_them() {
+        let mut s = GrpcFrameSplitter {
+            limit: Some(3),
+            ..Default::default()
+        };
+        let bytes = [
+            grpc_frame(false, b"ok"),
+            grpc_frame(true, b"too large"),
+            grpc_frame(false, b"yes"),
+        ]
+        .concat();
+        let mut frames = Vec::new();
+        for byte in bytes {
+            frames.extend(s.push(&[byte]));
+            assert!(s.pending() < 5 + 3);
+        }
+        let shown: Vec<_> = frames
+            .iter()
+            .map(|f| (f.length, f.message.as_slice()))
+            .collect();
+        assert_eq!(shown, [(2, &b"ok"[..]), (9, b""), (3, b"yes")]);
+        assert!(s.is_between_messages());
+    }
+
+    #[test]
     fn message_from_frame_decodes_fields_and_direction() {
         // field 1, wire type 2, "hi"
         let msg = GrpcInspectorMiddleware::message_from_frame(
             "response",
-            true,
-            &[0x0a, 0x02, b'h', b'i'],
+            &GrpcFrame {
+                compressed: true,
+                length: 4,
+                message: vec![0x0a, 0x02, b'h', b'i'],
+            },
         );
         assert_eq!(msg.direction, "response");
         assert!(msg.compressed);
@@ -802,6 +848,24 @@ mod tests {
         });
     }
 
+    /// Records a call the way the request chain does.
+    async fn record_call(sm: &crate::session::SharedSessionManager, mut ctx: RequestContext) {
+        make_mw(sm.clone()).on_request(&mut ctx).await;
+        let inspector = ctx.inspector.clone();
+        sm.record_request("sess-1".to_string(), ctx);
+        sm.update_inspector_data("sess-1", inspector);
+        sm.flush().await;
+    }
+
+    static NO_TRAILERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(HeaderMap::new);
+
+    fn end() -> StreamEnd<'static> {
+        StreamEnd {
+            trailers: &NO_TRAILERS,
+            error: None,
+        }
+    }
+
     fn empty_res() -> crate::middleware::ResponseContext {
         crate::middleware::ResponseContext {
             status: 200,
@@ -812,8 +876,7 @@ mod tests {
     #[tokio::test]
     async fn observer_decodes_request_and_response_messages_in_order() {
         let sm = make_sm();
-        sm.record_request("sess-1".to_string(), grpc_ctx("/pkg.Svc/Method"));
-        sm.flush().await;
+        record_call(&sm, grpc_ctx("/pkg.Svc/Method")).await;
         let mw = make_mw(sm.clone());
         let req = grpc_ctx("/pkg.Svc/Method");
         let mut obs = mw.stream_observer(&req).unwrap();
@@ -829,7 +892,7 @@ mod tests {
         let forwarded_res = obs.on_chunk(Bytes::from(res_frame.clone())).await;
         assert_eq!(forwarded_res.as_deref(), Some(res_frame.as_slice()));
 
-        obs.finish().await;
+        obs.finish(&end()).await;
         sm.flush().await;
 
         // update_inspector_data is queued; peek via get_session
@@ -845,8 +908,7 @@ mod tests {
     #[tokio::test]
     async fn observer_reassembles_frame_split_across_chunks() {
         let sm = make_sm();
-        sm.record_request("sess-1".to_string(), grpc_ctx("/pkg.Svc/Bidi"));
-        sm.flush().await;
+        record_call(&sm, grpc_ctx("/pkg.Svc/Bidi")).await;
         let mw = make_mw(sm.clone());
         let req = grpc_ctx("/pkg.Svc/Bidi");
         let mut obs = mw.stream_observer(&req).unwrap();
@@ -855,15 +917,12 @@ mod tests {
 
         let frame = grpc_frame(false, b"split-message");
         let (a, b) = frame.split_at(4);
-        assert_eq!(
-            obs.on_chunk(Bytes::copy_from_slice(a)).await,
-            Some(Bytes::new())
-        );
-        assert_eq!(
-            obs.on_chunk(Bytes::copy_from_slice(b)).await.as_deref(),
-            Some(frame.as_slice())
-        );
-        obs.finish().await;
+        // Watching a call does not delay it.
+        for part in [a, b] {
+            let forwarded = obs.on_chunk(Bytes::copy_from_slice(part)).await;
+            assert_eq!(forwarded.as_deref(), Some(part));
+        }
+        obs.finish(&end()).await;
         sm.flush().await;
 
         let ex = sm.get_session("sess-1").unwrap();
@@ -883,8 +942,7 @@ mod tests {
     #[tokio::test]
     async fn observer_captures_grpc_status_from_response_headers() {
         let sm = make_sm();
-        sm.record_request("sess-1".to_string(), grpc_ctx("/pkg.Svc/Unary"));
-        sm.flush().await;
+        record_call(&sm, grpc_ctx("/pkg.Svc/Unary")).await;
         let mw = make_mw(sm.clone());
         let req = grpc_ctx("/pkg.Svc/Unary");
         let mut obs = mw.stream_observer(&req).unwrap();
@@ -895,7 +953,7 @@ mod tests {
         res.headers
             .insert("grpc-message".to_string(), "OK".to_string());
         obs.on_response_head(&res, std::time::Instant::now()).await;
-        obs.finish().await;
+        obs.finish(&end()).await;
         sm.flush().await;
 
         let ex = sm.get_session("sess-1").unwrap();
@@ -905,10 +963,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trailers_decide_the_result_of_a_call() {
+        let sm = make_sm();
+        record_call(&sm, grpc_ctx("/pkg.Svc/Unary")).await;
+        let mw = make_mw(sm.clone());
+        let mut obs = mw.stream_observer(&grpc_ctx("/pkg.Svc/Unary")).unwrap();
+        obs.on_response_head(&empty_res(), std::time::Instant::now())
+            .await;
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", "5");
+        trailers.insert("grpc-message", "missing");
+        obs.finish(&StreamEnd {
+            trailers: &trailers,
+            error: None,
+        })
+        .await;
+        sm.flush().await;
+
+        let ex = sm.get_session("sess-1").unwrap();
+        let grpc = ex.inspector_data.unwrap().grpc.unwrap();
+        assert_eq!(grpc.grpc_status.as_deref(), Some("5"));
+        assert_eq!(grpc.grpc_status_message.as_deref(), Some("missing"));
+    }
+
+    #[tokio::test]
+    async fn breakpoints_take_over_only_between_messages() {
+        let sm = make_sm();
+        record_call(&sm, grpc_ctx("/pkg.Svc/Bidi")).await;
+        let manager = std::sync::Arc::new(BreakpointManager::new());
+        let mw = make_mw_with_breakpoints(sm.clone(), manager.clone());
+        let mut obs = mw.stream_observer(&grpc_ctx("/pkg.Svc/Bidi")).unwrap();
+        let frame = grpc_frame(false, b"message");
+        let (a, b) = frame.split_at(6);
+
+        // Half a message is on its way when a rule appears: let it finish.
+        obs.on_request_chunk(Bytes::copy_from_slice(a)).await;
+        manager
+            .add_rule(frame_breakpoint_rule("/elsewhere", BreakpointType::Request))
+            .await;
+        let rest = obs.on_request_chunk(Bytes::copy_from_slice(b)).await;
+        assert_eq!(rest.as_deref(), Some(b));
+
+        // From the next one on, wait for whole messages.
+        let first = obs.on_request_chunk(Bytes::copy_from_slice(a)).await;
+        assert_eq!(first.as_deref(), Some(&[][..]));
+        let whole = obs.on_request_chunk(Bytes::copy_from_slice(b)).await;
+        assert_eq!(whole.as_deref(), Some(frame.as_slice()));
+    }
+
+    #[tokio::test]
     async fn frame_breakpoint_can_drop_request_message() {
         let sm = make_sm();
-        sm.record_request("sess-1".to_string(), grpc_ctx("/pkg.Svc/Drop"));
-        sm.flush().await;
+        record_call(&sm, grpc_ctx("/pkg.Svc/Drop")).await;
         let manager = std::sync::Arc::new(BreakpointManager::new());
         manager
             .add_rule(frame_breakpoint_rule(
@@ -926,7 +1032,7 @@ mod tests {
             obs.on_request_chunk(Bytes::from(frame)).await,
             Some(Bytes::new())
         );
-        obs.finish().await;
+        obs.finish(&end()).await;
         sm.flush().await;
 
         let ex = sm.get_session("sess-1").unwrap();
@@ -937,8 +1043,7 @@ mod tests {
     #[tokio::test]
     async fn frame_breakpoint_can_modify_response_message() {
         let sm = make_sm();
-        sm.record_request("sess-1".to_string(), grpc_ctx("/pkg.Svc/Modify"));
-        sm.flush().await;
+        record_call(&sm, grpc_ctx("/pkg.Svc/Modify")).await;
         let manager = std::sync::Arc::new(BreakpointManager::new());
         manager
             .add_rule(frame_breakpoint_rule(
@@ -981,7 +1086,7 @@ mod tests {
             forwarded.as_ref(),
             grpc_frame(false, b"\x0a\x03new").as_slice()
         );
-        obs.finish().await;
+        obs.finish(&end()).await;
         sm.flush().await;
 
         let ex = sm.get_session("sess-1").unwrap();

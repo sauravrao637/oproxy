@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 
 use crate::middleware::{
     Middleware, MiddlewareAction, RequestContext, ResponseContext, apply_message_edits,
+    full_body_if,
 };
 
 const LUA_TIMEOUT: Duration = Duration::from_millis(500);
@@ -311,6 +312,14 @@ fn check_abort(lua: &Lua) -> Option<(u16, Vec<u8>)> {
 impl Middleware for LuaEngineMiddleware {
     fn name(&self) -> &str {
         "LuaEngineMiddleware"
+    }
+
+    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
+        // Scripts have no location, so any enabled one may want the body.
+        full_body_if(head, |_| match self.scripts.try_read() {
+            Ok(scripts) => scripts.iter().any(|script| script.enabled),
+            Err(_) => true,
+        })
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

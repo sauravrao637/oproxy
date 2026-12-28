@@ -1489,6 +1489,7 @@ dependencies = [
  "h3",
  "h3-quinn",
  "hmac",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",

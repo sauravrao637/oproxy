@@ -283,6 +283,8 @@ function normalizeInspectorData(data) {
       kind: 'grpc',
       service: data.grpc.service || '(unknown service)',
       rpc: data.grpc.method || '(unknown method)',
+      status: data.grpc.grpc_status,
+      statusMessage: data.grpc.grpc_status_message,
       // Full ordered, direction-aware message stream for the timeline view.
       messages,
       reqCount: messages.filter(m => m.direction === 'request').length,

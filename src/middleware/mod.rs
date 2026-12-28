@@ -415,6 +415,9 @@ pub struct ResponseContext {
     /// recorded, usually by response middleware or the engine.
     #[serde(skip)]
     pub flow: Vec<RequestFlowEvent>,
+    /// Headers that follow the body, such as the `grpc-status` of a call.
+    #[serde(skip)]
+    pub trailers: HeaderMap,
 }
 
 impl ResponseContext {
@@ -646,8 +649,41 @@ pub trait BodyObserver: Send + 'static {
         Some(chunk)
     }
     /// Called once after the last chunk. The observer is responsible for any
-    /// deferred recording or side-effects (e.g. persisting metrics).
-    async fn finish(self: Box<Self>);
+    /// deferred recording or side-effects (e.g. persisting metrics). A client
+    /// that hangs up drops the observer without this call.
+    async fn finish(self: Box<Self>, end: &StreamEnd<'_>);
+}
+
+/// How a streamed response ended.
+pub struct StreamEnd<'a> {
+    pub trailers: &'a HeaderMap,
+    /// Set when the upstream broke off before the end.
+    pub error: Option<String>,
+}
+
+/// The body hint of a plugin that can change bodies.
+///
+/// A gRPC call may be a conversation in which the server answers one message
+/// before the client sends the next, so waiting for its whole body can hang it.
+/// Do that only if a rule `needs` the body of this request.
+pub(crate) fn full_body_if(
+    head: &RequestContext,
+    needs: impl FnOnce(&matcher::MatchTarget) -> bool,
+) -> crate::core::forward::BodyHint {
+    use crate::core::forward::{BodyHint, Granularity};
+    if is_grpc(&head.headers) && !needs(&matcher::MatchTarget::from_request(head)) {
+        BodyHint::StreamingInspect {
+            granularity: Granularity::Messages,
+        }
+    } else {
+        BodyHint::FullBody
+    }
+}
+
+pub(crate) fn is_grpc(headers: &HeaderMap) -> bool {
+    headers
+        .get("content-type")
+        .is_some_and(|mime| mime.starts_with("application/grpc"))
 }
 
 /// A single stage in the request/response pipeline. Every traffic feature
@@ -698,9 +734,9 @@ pub trait Middleware: Send + Sync {
     /// the forwarding class (buffered vs streaming) up front — see
     /// [`crate::core::forward::plan_execution`].
     ///
-    /// The default is [`BodyHint::FullBody`]. Mutating plugins (mock, rewrite,
-    /// Lua, breakpoint) must keep this default; inspectors that can work
-    /// incrementally should return [`BodyHint::StreamingInspect`].
+    /// The default is [`BodyHint::FullBody`]. Plugins that can change bodies use
+    /// [`full_body_if`]; inspectors that can work incrementally should return
+    /// [`BodyHint::StreamingInspect`].
     fn body_hint(&self, _head: &RequestContext) -> crate::core::forward::BodyHint {
         crate::core::forward::BodyHint::FullBody
     }
