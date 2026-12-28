@@ -29,6 +29,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Save and the values of variables are no longer cut off in small windows.
   - Sending a request no longer hides that it has unsaved changes.
   - Switching between HTTP and WebSocket changes the address to match.
+- Imports, replays, Compose requests and Map Local fixtures larger than 2 MB are accepted.
 - The waterfall in the session list is drawn again, also when some times were not measured.
 - Mock Server, Webhooks and DNS Override show their column headings as a row again.
 - What you click or type while the UI is still loading is no longer undone.

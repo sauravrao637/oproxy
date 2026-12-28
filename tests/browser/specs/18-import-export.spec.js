@@ -47,6 +47,16 @@ test.describe('Import / Export flows', () => {
     fs.unlinkSync(filePath);
   });
 
+  test('requests to the API can be as large as traffic, except the login', async ({ request }) => {
+    const large = 'x'.repeat(3_000_000);
+    const session = sampleSession({ id: 'large', responseBody: large });
+    const imported = await request.post('/admin/sessions/import', { data: { sessions: [session], merge: false } });
+    expect(imported.status()).toBe(200);
+    const { exchange } = await (await request.get('/api/sessions/large')).json();
+    expect(exchange.response.body).toHaveLength(large.length);
+    expect((await request.post('/login', { form: { token: large } })).status()).toBe(413);
+  });
+
   test('/admin/sessions returns imported sessions as JSON', async ({ request }) => {
     const session = {
       id: 'json-export-sess',

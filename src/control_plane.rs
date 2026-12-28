@@ -87,7 +87,6 @@ use workspace::{execute_workspace_action, get_workspace, patch_workspace};
 pub fn control_plane_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
-        .route("/login", get(get_login).post(post_login))
         .route("/health", get(health))
         .merge(session_routes())
         .merge(asset_routes())
@@ -96,6 +95,10 @@ pub fn control_plane_router(state: Arc<AppState>) -> Router {
         .merge(extension_routes())
         .merge(settings_routes())
         .fallback(proxy_fallback)
+        // Imports, fixtures and composed requests can be as large as traffic is.
+        // The login form is open to anyone, so it keeps the default limit.
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .route("/login", get(get_login).post(post_login))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_layer,
