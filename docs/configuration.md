@@ -29,6 +29,8 @@ Configuration precedence is:
 | `max_sessions` | `OPROXY_MAX_SESSIONS` | `10000` | `10000` |
 | `max_retained_body_bytes` | `OPROXY_MAX_RETAINED_BODY_BYTES` | `67108864` | `67108864` |
 | `max_connections` | `OPROXY_MAX_CONNECTIONS` | `1024` | `1024` |
+| `lua_timeout_ms` | `OPROXY_LUA_TIMEOUT_MS` | `500` | `500` |
+| `lua_memory_limit_mb` | `OPROXY_LUA_MEMORY_LIMIT_MB` | `64` | `64` |
 | `https_port` | `OPROXY_HTTPS_PORT` | unset | unset |
 | `inspect_ws_frames` | `OPROXY_INSPECT_WS_FRAMES` | `true` | `true` by default |
 | `allow_remote_admin` | `OPROXY_ALLOW_REMOTE_ADMIN` | `false` | `false` |
@@ -188,6 +190,8 @@ stream_threshold_bytes: 524288
 pool_max_idle_per_host: 10
 pool_idle_timeout_secs: 30
 max_connections: 1024
+lua_timeout_ms: 500
+lua_memory_limit_mb: 64
 https_port:
 inspect_ws_frames: true
 socks5_port: 1080

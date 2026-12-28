@@ -45,19 +45,23 @@ pub fn export_as_curl_raw(ex: &Exchange) -> String {
 
 fn export_as_curl_with_redaction(ex: &Exchange, redact: bool) -> String {
     let req = request_to_export(ex, redact);
-    let mut parts: Vec<String> = vec![format!("curl -X {} '{}'", req.method, req.uri)];
+    let mut parts: Vec<String> = vec![format!(
+        "curl -X {} {}",
+        shell_quote(&req.method),
+        shell_quote(&req.uri)
+    )];
     for (k, v) in &req.headers {
         if should_skip_replay_header(k) {
             continue;
         }
-        let escaped = v.replace('\'', "'\\''");
-        parts.push(format!("-H '{}: {}'", k, escaped));
+        parts.push(format!("-H {}", shell_quote(&format!("{k}: {v}"))));
     }
 
     match snippet_body(&req) {
         SnippetBody::Empty => {}
         SnippetBody::Text(text) => {
-            parts.push(format!("--data '{}'", text.replace('\'', "'\\''")));
+            // `--data` would read a file for a body that starts with `@`.
+            parts.push(format!("--data-raw {}", shell_quote(text)));
         }
         SnippetBody::Binary => parts.push(format!("--data-binary '@{BODY_FILE}'")),
     }
@@ -75,7 +79,6 @@ pub fn export_as_fetch_raw(ex: &Exchange) -> String {
 
 fn export_as_fetch_with_redaction(ex: &Exchange, redact: bool) -> String {
     let req = request_to_export(ex, redact);
-    let method = req.method.as_str();
     let headers_obj: Vec<String> = req
         .headers
         .iter()
@@ -84,7 +87,7 @@ fn export_as_fetch_with_redaction(ex: &Exchange, redact: bool) -> String {
         .collect();
 
     let mut opts_parts = vec![
-        format!("  method: \"{}\"", method),
+        format!("  method: {}", js_string(&req.method)),
         format!("  headers: {{\n{}\n  }}", headers_obj.join(",\n")),
     ];
 
@@ -97,8 +100,8 @@ fn export_as_fetch_with_redaction(ex: &Exchange, redact: bool) -> String {
     }
 
     format!(
-        "fetch(\"{}\", {{\n{}\n}});",
-        req.uri,
+        "fetch({}, {{\n{}\n}});",
+        js_string(&req.uri),
         opts_parts.join(",\n")
     )
 }
@@ -135,8 +138,12 @@ fn export_as_python_with_redaction(ex: &Exchange, redact: bool) -> String {
     };
 
     format!(
-        "import requests\n\nurl = \"{}\"\nheaders = {}{}\nresponse = requests.request(\"{}\", url, headers=headers{})\nprint(response.text)",
-        req.uri, headers_str, body_line, req.method, data_arg
+        "import requests\n\nurl = {}\nheaders = {}{}\nresponse = requests.request({}, url, headers=headers{})\nprint(response.text)",
+        python_string(&req.uri),
+        headers_str,
+        body_line,
+        python_string(&req.method),
+        data_arg
     )
 }
 
@@ -162,8 +169,13 @@ fn js_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+/// Every JSON string literal is also a Python one.
 fn python_string(value: &str) -> String {
-    format!("{:?}", value)
+    js_string(value)
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 // ── Import (parse curl command) ───────────────────────────────────────────────
@@ -402,7 +414,7 @@ mod tests {
             "",
         );
         let out = export_as_curl(&ex);
-        assert!(out.contains("curl -X GET 'https://example.com/api'"));
+        assert!(out.contains("curl -X 'GET' 'https://example.com/api'"));
         assert!(out.contains("-H 'accept: application/json'"));
         assert!(!out.contains("--data"));
     }
@@ -416,7 +428,7 @@ mod tests {
             r#"{"key":"val"}"#,
         );
         let out = export_as_curl(&ex);
-        assert!(out.contains("curl -X POST"));
+        assert!(out.contains("curl -X 'POST'"));
         assert!(out.contains("--data"));
         assert!(out.contains("key"));
     }
@@ -461,6 +473,55 @@ mod tests {
         let ex = make_exchange("GET", "https://x.com/", vec![("x-val", "it's here")], "");
         let out = export_as_curl(&ex);
         assert!(out.contains("it'\\''s here"));
+    }
+
+    #[test]
+    fn snippets_quote_every_part_of_a_hostile_request() {
+        let ex = make_exchange(
+            "GET';id;'",
+            "http://h/a';id;'\";evil();\"",
+            vec![("x'k", "v'\"")],
+            "@/etc/passwd",
+        );
+        let curl = tokenise_quoted(&export_as_curl_raw(&ex));
+        assert_eq!(
+            curl,
+            [
+                "curl",
+                "-X",
+                "GET';id;'",
+                "http://h/a';id;'\";evil();\"",
+                "-H",
+                "x'k: v'\"",
+                "--data-raw",
+                "@/etc/passwd",
+            ]
+        );
+        for snippet in [export_as_fetch_raw(&ex), export_as_python_raw(&ex)] {
+            assert!(snippet.contains(&js_string(&ex.request.uri)), "{snippet}");
+            assert!(!snippet.contains("';id;'\";"), "{snippet}");
+        }
+    }
+
+    /// Splits a command the way a POSIX shell does, joining `'a'\''b'`.
+    fn tokenise_quoted(command: &str) -> Vec<String> {
+        let (mut words, mut word, mut quoted) = (vec![], String::new(), false);
+        let mut chars = command.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => quoted = !quoted,
+                _ if quoted => word.push(c),
+                '\\' => word.extend(chars.next().filter(|c| *c != '\n')),
+                c if c.is_whitespace() => {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                }
+                _ => word.push(c),
+            }
+        }
+        words.push(word);
+        words
     }
 
     #[test]

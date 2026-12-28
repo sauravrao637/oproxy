@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::RwLock;
 
@@ -14,7 +15,7 @@ use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
 use crate::middleware::plugins::grpc_inspector::GrpcInspectorMiddleware;
 use crate::middleware::plugins::inspection::InspectionMiddleware;
 use crate::middleware::plugins::jwt_inspector::JwtInspectorMiddleware;
-use crate::middleware::plugins::lua_engine::LuaEngineMiddleware;
+use crate::middleware::plugins::lua_engine::{LuaEngineMiddleware, LuaLimits};
 use crate::middleware::plugins::map_local::{MapLocalMiddleware, SharedMapLocalRules};
 use crate::middleware::plugins::map_remote::{MapRemoteMiddleware, SharedMapRemoteRules};
 use crate::middleware::plugins::mock::MockMiddleware;
@@ -204,7 +205,12 @@ async fn add_short_circuit_middlewares(
     map_local.rules = map_local_rules;
     chain.add_middleware(Arc::new(map_local));
     chain.add_middleware(Arc::new(MockMiddleware::new(mock_rules)));
-    chain.add_middleware(Arc::new(LuaEngineMiddleware::new(lua_scripts)));
+    let lua_limits = LuaLimits {
+        time: (config.lua_timeout_ms > 0).then(|| Duration::from_millis(config.lua_timeout_ms)),
+        memory: (config.lua_memory_limit_mb > 0)
+            .then(|| config.lua_memory_limit_mb.saturating_mul(1024 * 1024)),
+    };
+    chain.add_middleware(Arc::new(LuaEngineMiddleware::new(lua_scripts, lua_limits)));
     chain.add_middleware(Arc::new(InspectionMiddleware::new_response_pass(
         session_manager,
     )));

@@ -480,7 +480,11 @@ pub(super) async fn forward_http_exchange(
             if req.apply_proxy_rules {
                 let engine = &state.proxy_engine;
                 res_ctx.extend_flow(req_ctx.take_flow());
-                res_ctx.body = decoded_response_body(&mut res_ctx.headers, &res_ctx.body);
+                res_ctx.body = decoded_response_body(
+                    &mut res_ctx.headers,
+                    &res_ctx.body,
+                    state.proxy_engine.max_body_bytes(),
+                );
                 if let MiddlewareOutcome::ShortCircuit(response) =
                     engine.finish_response(&mut res_ctx, &req_ctx).await
                 {

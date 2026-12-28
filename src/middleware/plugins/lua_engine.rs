@@ -12,7 +12,22 @@ use crate::middleware::{
     full_body_if,
 };
 
-const LUA_TIMEOUT: Duration = Duration::from_millis(500);
+/// What one run of a script may use. `None` means no limit.
+#[derive(Debug, Clone, Copy)]
+pub struct LuaLimits {
+    pub time: Option<Duration>,
+    /// Bytes, on top of room for copies of the message body.
+    pub memory: Option<usize>,
+}
+
+impl Default for LuaLimits {
+    fn default() -> Self {
+        Self {
+            time: Some(Duration::from_millis(500)),
+            memory: Some(64 * 1024 * 1024),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LuaScript {
@@ -27,11 +42,12 @@ pub type SharedLuaScripts = Arc<RwLock<Vec<LuaScript>>>;
 
 pub struct LuaEngineMiddleware {
     pub scripts: SharedLuaScripts,
+    limits: LuaLimits,
 }
 
 impl LuaEngineMiddleware {
-    pub fn new(scripts: SharedLuaScripts) -> Self {
-        Self { scripts }
+    pub fn new(scripts: SharedLuaScripts, limits: LuaLimits) -> Self {
+        Self { scripts, limits }
     }
 }
 
@@ -57,35 +73,40 @@ fn make_sandbox() -> mlua::Result<Lua> {
         let string_table: mlua::Table = globals.get("string")?;
         string_table.set(
             "rep",
-            lua.create_function(|_, (s, n, sep): (String, usize, Option<String>)| {
-                let sep = sep.unwrap_or_default();
-                let out = s.len() * n + sep.len().saturating_mul(n.saturating_sub(1));
-                if out > 1_048_576 {
-                    return Err(mlua::Error::RuntimeError(
-                        "string.rep: output exceeds 1 MiB limit".into(),
-                    ));
-                }
-                let mut result = String::with_capacity(out);
-                for i in 0..n {
-                    if i > 0 {
-                        result.push_str(&sep);
+            lua.create_function(
+                |lua, (s, n, sep): (mlua::LuaString, i64, Option<mlua::LuaString>)| {
+                    let mut unit = sep.map(|sep| sep.as_bytes().to_vec()).unwrap_or_default();
+                    let sep_len = unit.len();
+                    unit.extend_from_slice(&s.as_bytes());
+                    // The timeout cannot stop native code, so an empty result
+                    // must not loop `n` times.
+                    if n <= 0 || unit.is_empty() {
+                        return lua.create_string("");
                     }
-                    result.push_str(&s);
-                }
-                Ok(result)
-            })?,
+                    let n = usize::try_from(n).unwrap_or(usize::MAX);
+                    if unit.len().saturating_mul(n) - sep_len > 1_048_576 {
+                        return Err(mlua::Error::RuntimeError(
+                            "string.rep: output exceeds 1 MiB limit".into(),
+                        ));
+                    }
+                    lua.create_string(&unit.repeat(n)[sep_len..])
+                },
+            )?,
         )?;
     }
     Ok(lua)
 }
 
-/// Execute Lua code with a timeout enforced via the debug hook.
-fn exec_with_timeout(lua: &Lua, code: &str) -> mlua::Result<()> {
-    let deadline = Instant::now() + LUA_TIMEOUT;
+/// Execute Lua code with a time limit enforced via the debug hook.
+fn exec_within(limit: Option<Duration>, lua: &Lua, code: &str) -> mlua::Result<()> {
+    let Some(limit) = limit else {
+        return lua.load(code).exec();
+    };
+    let started = Instant::now();
     let _ = lua.set_hook(
         mlua::HookTriggers::new().every_nth_instruction(1000),
         move |_lua, _debug| {
-            if Instant::now() >= deadline {
+            if started.elapsed() >= limit {
                 Err(mlua::Error::RuntimeError("script timeout".into()))
             } else {
                 Ok(VmState::Continue)
@@ -199,20 +220,21 @@ struct RequestScriptOutcome {
 /// `spawn_blocking` so the Lua VM never blocks a Tokio worker thread.
 fn run_request_scripts(
     scripts: Vec<LuaScript>,
+    limits: LuaLimits,
     mut method: String,
     mut uri: String,
     mut body: Vec<u8>,
     mut headers: HashMap<String, String>,
 ) -> RequestScriptOutcome {
     for script in scripts {
-        let Some(lua) = prepare_script_vm(true) else {
+        let Some(lua) = prepare_script_vm(true, body.len(), limits.memory) else {
             continue;
         };
         if let Err(e) = inject_request(&lua, &method, &uri, &body, &headers) {
             tracing::warn!("Lua inject failed: {e}");
             continue;
         }
-        if !execute_script(&lua, &script) {
+        if !execute_script(&lua, &script, limits.time) {
             continue;
         }
         if let Some((status, abort_body)) = check_abort(&lua) {
@@ -246,19 +268,20 @@ struct ResponseScriptOutcome {
 /// Runs the enabled response scripts synchronously inside `spawn_blocking`.
 fn run_response_scripts(
     scripts: Vec<LuaScript>,
+    limits: LuaLimits,
     mut status: u16,
     mut body: Vec<u8>,
     mut headers: HashMap<String, String>,
 ) -> ResponseScriptOutcome {
     for script in scripts {
-        let Some(lua) = prepare_script_vm(false) else {
+        let Some(lua) = prepare_script_vm(false, body.len(), limits.memory) else {
             continue;
         };
         if let Err(e) = inject_response(&lua, status, &body, &headers) {
             tracing::warn!("Lua inject resp failed: {e}");
             continue;
         }
-        if !execute_script(&lua, &script) {
+        if !execute_script(&lua, &script, limits.time) {
             continue;
         }
         if let Err(e) = extract_response(&lua, &mut status, &mut body, &mut headers) {
@@ -272,7 +295,7 @@ fn run_response_scripts(
     }
 }
 
-fn prepare_script_vm(allow_abort: bool) -> Option<Lua> {
+fn prepare_script_vm(allow_abort: bool, body_len: usize, memory: Option<usize>) -> Option<Lua> {
     let lua = make_sandbox()
         .map_err(|error| tracing::warn!("Lua sandbox init failed: {error}"))
         .ok()?;
@@ -284,11 +307,16 @@ fn prepare_script_vm(allow_abort: bool) -> Option<Lua> {
             .map_err(|error| tracing::warn!("Lua abort setup failed: {error}"))
             .ok()?;
     }
+    if let Some(memory) = memory {
+        lua.set_memory_limit(memory.saturating_add(body_len.saturating_mul(4)))
+            .map_err(|error| tracing::warn!("Lua memory limit failed: {error}"))
+            .ok()?;
+    }
     Some(lua)
 }
 
-fn execute_script(lua: &Lua, script: &LuaScript) -> bool {
-    exec_with_timeout(lua, &script.code)
+fn execute_script(lua: &Lua, script: &LuaScript, limit: Option<Duration>) -> bool {
+    exec_within(limit, lua, &script.code)
         .map_err(|error| tracing::warn!(script = %script.name, "Lua exec error: {error}"))
         .is_ok()
 }
@@ -358,13 +386,14 @@ impl Middleware for LuaEngineMiddleware {
             return MiddlewareAction::Continue;
         }
 
+        let limits = self.limits;
         let method = ctx.method.clone();
         let uri = ctx.uri.clone();
         let body = ctx.body.to_vec();
         let headers: HashMap<String, String> = ctx.headers.clone().into();
 
         let outcome = match tokio::task::spawn_blocking(move || {
-            run_request_scripts(scripts, method, uri, body, headers)
+            run_request_scripts(scripts, limits, method, uri, body, headers)
         })
         .await
         {
@@ -414,12 +443,13 @@ impl Middleware for LuaEngineMiddleware {
             return MiddlewareAction::Continue;
         }
 
+        let limits = self.limits;
         let status = ctx.status;
         let body = ctx.body.to_vec();
         let headers: HashMap<String, String> = ctx.headers.clone().into();
 
         let outcome = match tokio::task::spawn_blocking(move || {
-            run_response_scripts(scripts, status, body, headers)
+            run_response_scripts(scripts, limits, status, body, headers)
         })
         .await
         {
@@ -457,12 +487,64 @@ mod tests {
         }
     }
 
+    fn middleware(scripts: SharedLuaScripts) -> LuaEngineMiddleware {
+        LuaEngineMiddleware::new(scripts, LuaLimits::default())
+    }
+
     const BINARY: &[u8] = &[0x89, b'P', b'N', b'G', 0xff, 0x00];
+
+    #[test]
+    fn scripts_cannot_exhaust_memory_or_hang_in_string_rep() {
+        let run = |code: &str| {
+            let limits = LuaLimits::default();
+            let lua = prepare_script_vm(true, 0, limits.memory).unwrap();
+            let started = Instant::now();
+            let result = exec_within(limits.time, &lua, code);
+            assert!(started.elapsed() < Duration::from_secs(5), "{code}");
+            result
+        };
+        for code in [
+            r#"assert(string.rep("", 1 << 60) == "")"#,
+            r#"assert(string.rep("ab", 3, "-") == "ab-ab-ab")"#,
+            r#"assert(string.rep("ab", -1) == "")"#,
+            r#"assert(#string.rep("\255", 1048576) == 1048576)"#,
+        ] {
+            run(code).unwrap();
+        }
+        for code in [
+            r#"string.rep("xxxx", 1 << 62)"#,
+            r#"string.rep("x", 1048577)"#,
+            r#"local s = string.rep("x", 1048576) while true do s = s .. s end"#,
+        ] {
+            run(code).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn limits_can_be_changed_or_lifted() {
+        let run = |limits: LuaLimits, code: &str| {
+            let lua = prepare_script_vm(true, 0, limits.memory).unwrap();
+            exec_within(limits.time, &lua, code)
+        };
+        let unlimited = LuaLimits {
+            time: None,
+            memory: None,
+        };
+        let small = LuaLimits {
+            time: Some(Duration::from_millis(1)),
+            memory: Some(1024 * 1024),
+        };
+        let hungry = r#"local s = string.rep("x", 1048576) for _ = 1, 7 do s = s .. s end"#;
+        let slow = "for _ = 1, 3000000 do end";
+        for code in [hungry, slow] {
+            run(small, code).unwrap_err();
+            run(unlimited, code).unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn untouched_messages_pass_through_exactly() {
-        let mw =
-            LuaEngineMiddleware::new(Arc::new(RwLock::new(vec![make_script("local seen = 1")])));
+        let mw = middleware(Arc::new(RwLock::new(vec![make_script("local seen = 1")])));
         let mut req = make_req("POST", "/upload", "");
         req.body = Bytes::from_static(BINARY);
         mw.on_request(&mut req).await;
@@ -483,7 +565,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_body_corrects_the_length() {
-        let mw = LuaEngineMiddleware::new(Arc::new(RwLock::new(vec![make_script(
+        let mw = middleware(Arc::new(RwLock::new(vec![make_script(
             r#"response.body = "longer than before""#,
         )])));
         let mut res = ResponseContext {
@@ -509,7 +591,7 @@ mod tests {
     async fn script_can_add_header() {
         let script = make_script(r#"request.headers["x-test"] = "hello""#);
         let scripts = Arc::new(RwLock::new(vec![script]));
-        let mw = LuaEngineMiddleware::new(scripts);
+        let mw = middleware(scripts);
         let mut ctx = make_req("GET", "/api", "");
         let action = mw.on_request(&mut ctx).await;
         assert_eq!(action, MiddlewareAction::Continue);
@@ -520,7 +602,7 @@ mod tests {
     async fn script_can_modify_body() {
         let script = make_script(r#"request.body = "modified""#);
         let scripts = Arc::new(RwLock::new(vec![script]));
-        let mw = LuaEngineMiddleware::new(scripts);
+        let mw = middleware(scripts);
         let mut ctx = make_req("POST", "/api", "original");
         mw.on_request(&mut ctx).await;
         assert_eq!(ctx.body_text(), "modified");
@@ -531,7 +613,7 @@ mod tests {
         let mut script = make_script(r#"request.headers["x-test"] = "hello""#);
         script.enabled = false;
         let scripts = Arc::new(RwLock::new(vec![script]));
-        let mw = LuaEngineMiddleware::new(scripts);
+        let mw = middleware(scripts);
         let mut ctx = make_req("GET", "/api", "");
         mw.on_request(&mut ctx).await;
         assert!(!ctx.headers.contains_key("x-test"));
@@ -541,7 +623,7 @@ mod tests {
     async fn sandbox_prevents_io_access() {
         let script = make_script(r#"io.open("/etc/passwd", "r")"#);
         let scripts = Arc::new(RwLock::new(vec![script]));
-        let mw = LuaEngineMiddleware::new(scripts);
+        let mw = middleware(scripts);
         let mut ctx = make_req("GET", "/api", "");
         // Must not panic — sandbox should log error and continue
         let action = mw.on_request(&mut ctx).await;
@@ -552,7 +634,7 @@ mod tests {
     async fn abort_returns_stop_and_return() {
         let script = make_script(r#"abort(403, "forbidden")"#);
         let scripts = Arc::new(RwLock::new(vec![script]));
-        let mw = LuaEngineMiddleware::new(scripts);
+        let mw = middleware(scripts);
         let mut ctx = make_req("GET", "/api", "");
         let action = mw.on_request(&mut ctx).await;
         assert_eq!(action, MiddlewareAction::StopAndReturn);
@@ -565,7 +647,7 @@ mod tests {
     async fn syntax_error_handled_gracefully() {
         let script = make_script("this is not valid lua!!!!");
         let scripts = Arc::new(RwLock::new(vec![script]));
-        let mw = LuaEngineMiddleware::new(scripts);
+        let mw = middleware(scripts);
         let mut ctx = make_req("GET", "/api", "");
         let action = mw.on_request(&mut ctx).await;
         assert_eq!(action, MiddlewareAction::Continue);

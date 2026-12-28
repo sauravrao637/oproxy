@@ -1,20 +1,26 @@
-use brotli::BrotliDecompress;
+use std::io::Read;
+
 use bytes::Bytes;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::middleware::{HeaderMap, header_value, remove_header};
 
-fn read_decoder_to_bytes<R: std::io::Read>(mut reader: R) -> Option<Vec<u8>> {
+/// `None` when the data is damaged or decodes to more than `limit` bytes.
+fn read_decoder_to_bytes<R: Read>(reader: R, limit: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    reader.read_to_end(&mut out).ok().map(|_| out)
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() <= limit).then_some(out)
 }
 
-fn decode_deflate(bytes: &[u8]) -> Option<Vec<u8>> {
+fn decode_deflate(bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
     // HTTP "deflate" is zlib-wrapped deflate per RFC 9110. Some servers send
     // raw deflate, so keep that fallback for interoperability.
-    read_decoder_to_bytes(ZlibDecoder::new(bytes))
-        .or_else(|| read_decoder_to_bytes(DeflateDecoder::new(bytes)))
+    read_decoder_to_bytes(ZlibDecoder::new(bytes), limit)
+        .or_else(|| read_decoder_to_bytes(DeflateDecoder::new(bytes), limit))
 }
 
 fn looks_like_zstd_frame(bytes: &[u8]) -> bool {
@@ -28,25 +34,33 @@ fn looks_like_zstd_frame(bytes: &[u8]) -> bool {
 /// Returns the canonical response body bytes, transparently decompressing
 /// gzip/deflate/br/zstd. On success the `content-encoding`/`content-length` headers
 /// are stripped so they match the decoded body.
-pub fn decoded_response_body(res_headers: &mut HeaderMap, res_bytes: &Bytes) -> Bytes {
+///
+/// A body that decodes to more than `limit` bytes is returned still compressed,
+/// with its headers, so a small reply cannot exhaust memory.
+pub fn decoded_response_body(
+    res_headers: &mut HeaderMap,
+    res_bytes: &Bytes,
+    limit: usize,
+) -> Bytes {
+    // Replies to HEAD describe a body they do not carry.
+    if res_bytes.is_empty() {
+        return res_bytes.clone();
+    }
     let encoding = header_value(res_headers, "content-encoding")
         .unwrap_or_default()
         .to_lowercase();
 
     let decoded = if encoding.contains("gzip") {
-        read_decoder_to_bytes(GzDecoder::new(&res_bytes[..]))
+        read_decoder_to_bytes(GzDecoder::new(&res_bytes[..]), limit)
     } else if encoding.contains("deflate") {
-        decode_deflate(res_bytes)
+        decode_deflate(res_bytes, limit)
     } else if encoding.contains("br") {
-        let mut out = Vec::new();
-        BrotliDecompress(&mut &res_bytes[..], &mut out)
-            .ok()
-            .map(|_| out)
+        read_decoder_to_bytes(brotli::Decompressor::new(&res_bytes[..], 4096), limit)
     } else if encoding.contains("zstd") {
         if looks_like_zstd_frame(res_bytes) {
             ZstdDecoder::new(&res_bytes[..])
                 .ok()
-                .and_then(read_decoder_to_bytes)
+                .and_then(|decoder| read_decoder_to_bytes(decoder, limit))
         } else {
             Some(res_bytes.to_vec())
         }
@@ -61,4 +75,65 @@ pub fn decoded_response_body(res_headers: &mut HeaderMap, res_bytes: &Bytes) -> 
     }
 
     res_bytes.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn compress(encoding: &str, data: &[u8]) -> Bytes {
+        let level = flate2::Compression::default();
+        match encoding {
+            "gzip" => {
+                let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+                encoder.write_all(data).unwrap();
+                encoder.finish().unwrap()
+            }
+            "deflate" => {
+                let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), level);
+                encoder.write_all(data).unwrap();
+                encoder.finish().unwrap()
+            }
+            "br" => {
+                let mut out = Vec::new();
+                brotli::CompressorWriter::new(&mut out, 4096, 5, 22)
+                    .write_all(data)
+                    .unwrap();
+                out
+            }
+            _ => zstd::stream::encode_all(data, 0).unwrap(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn replies_that_decode_past_the_limit_stay_compressed() {
+        const LIMIT: usize = 64 * 1024;
+        for encoding in ["gzip", "deflate", "br", "zstd"] {
+            for (size, decoded) in [(LIMIT, true), (LIMIT + 1, false)] {
+                let plain = vec![b'x'; size];
+                let sent = compress(encoding, &plain);
+                let mut headers = HeaderMap::new();
+                headers.insert("content-encoding", encoding);
+
+                let body = decoded_response_body(&mut headers, &sent, LIMIT);
+
+                let expected = if decoded { Bytes::from(plain) } else { sent };
+                assert!(body == expected, "{encoding} {size}");
+                assert_eq!(headers.contains_key("content-encoding"), !decoded);
+            }
+        }
+    }
+
+    #[test]
+    fn replies_without_a_body_keep_their_encoding_headers() {
+        for encoding in ["gzip", "deflate", "br", "zstd"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-encoding", encoding);
+            headers.insert("content-length", "42");
+            decoded_response_body(&mut headers, &Bytes::new(), 1024);
+            assert_eq!(headers.len(), 2, "{encoding}");
+        }
+    }
 }

@@ -1501,7 +1501,8 @@ impl ProxyEngine {
                 // On success strip Content-Encoding and Content-Length so they match the decoded body.
                 // The canonical decoded bytes are the single source of truth; binary vs. text
                 // presentation (base64 for the UI) is handled at serialisation time.
-                let res_body = decoded_response_body(&mut res_headers, &res_bytes);
+                let res_body =
+                    decoded_response_body(&mut res_headers, &res_bytes, self.max_body_bytes());
 
                 let mut res_ctx = ResponseContext {
                     status,
@@ -1803,7 +1804,7 @@ impl ProxyEngine {
                     if !too_large {
                         let raw = Bytes::from(raw);
                         res_ctx.trailers = upstream.into_trailers();
-                        let decoded = decoded_response_body(&mut res_ctx.headers, &raw);
+                        let decoded = decoded_response_body(&mut res_ctx.headers, &raw, max);
                         res_ctx.body = decoded.clone();
                         res_ctx.body_ms = body_start.elapsed().as_millis() as u64;
                         res_ctx.response_body_observer_pending = false;
@@ -2290,7 +2291,7 @@ mod tests {
         headers.insert("Content-Encoding".to_string(), "deflate".to_string());
         headers.insert("Content-Length".to_string(), compressed.len().to_string());
 
-        let bytes = decoded_response_body(&mut headers, &Bytes::from(compressed));
+        let bytes = decoded_response_body(&mut headers, &Bytes::from(compressed), 1024);
 
         assert_eq!(&bytes[..], b"hello-deflate-body");
         assert!(!headers.contains_key("Content-Encoding"));
@@ -2304,7 +2305,7 @@ mod tests {
         headers.insert("Content-Encoding".to_string(), "zstd".to_string());
         headers.insert("Content-Length".to_string(), compressed.len().to_string());
 
-        let bytes = decoded_response_body(&mut headers, &Bytes::from(compressed));
+        let bytes = decoded_response_body(&mut headers, &Bytes::from(compressed), 1024);
 
         assert_eq!(&bytes[..], b"hello-zstd-body");
         assert!(!headers.contains_key("Content-Encoding"));
@@ -2322,7 +2323,7 @@ mod tests {
             let original_headers = headers.clone();
             let original = Bytes::from(frame);
 
-            let decoded = decoded_response_body(&mut headers, &original);
+            let decoded = decoded_response_body(&mut headers, &original, 1024);
 
             assert_eq!(
                 decoded, original,
@@ -2338,7 +2339,8 @@ mod tests {
         headers.insert("Content-Encoding".to_string(), "zstd".to_string());
         headers.insert("Content-Length".to_string(), "15".to_string());
 
-        let bytes = decoded_response_body(&mut headers, &Bytes::from_static(b"already decoded"));
+        let bytes =
+            decoded_response_body(&mut headers, &Bytes::from_static(b"already decoded"), 1024);
 
         assert_eq!(&bytes[..], b"already decoded");
         assert!(!headers.contains_key("Content-Encoding"));

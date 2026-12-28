@@ -92,6 +92,10 @@ services:
       # OPROXY_MAX_RETAINED_BODY_BYTES: "67108864"
       # Max concurrent downstream connections across all listeners. (default: 1024)
       # OPROXY_MAX_CONNECTIONS: "1024"
+      # Time one Lua script may run per message, milliseconds; 0 = no limit. (default: 500)
+      # OPROXY_LUA_TIMEOUT_MS: "500"
+      # Memory one Lua script may use, MB; 0 = no limit. (default: 64)
+      # OPROXY_LUA_MEMORY_LIMIT_MB: "64"
       # Parse and record individual WebSocket frames. (default: true)
       # OPROXY_INSPECT_WS_FRAMES: "true"
 

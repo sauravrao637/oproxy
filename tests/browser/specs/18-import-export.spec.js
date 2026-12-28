@@ -123,7 +123,7 @@ test.describe('Import / Export flows', () => {
     expect(pythonCode).not.toContain('x-oproxy-session-id');
 
     const curlCode = await (await request.get('/api/sessions/snippet-export-sess/export')).text();
-    expect(curlCode).toContain('curl -X POST');
+    expect(curlCode).toContain("curl -X 'POST'");
     expect(curlCode).toContain('[redacted]');
     expect(curlCode).not.toContain('secret-token');
     expect(curlCode).not.toContain('x-oproxy-session-id');

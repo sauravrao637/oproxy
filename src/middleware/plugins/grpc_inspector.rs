@@ -101,12 +101,15 @@ impl GrpcInspectorMiddleware {
                     match read_varint(data, pos) {
                         Some((len, n)) => {
                             pos += n;
-                            let len = len as usize;
-                            if pos + len > data.len() {
+                            // The peer picks this length, so it can overflow.
+                            let Some(bytes) = usize::try_from(len)
+                                .ok()
+                                .and_then(|len| pos.checked_add(len))
+                                .and_then(|end| data.get(pos..end))
+                            else {
                                 break;
-                            }
-                            let bytes = &data[pos..pos + len];
-                            pos += len;
+                            };
+                            pos += bytes.len();
                             // Try to decode as UTF-8 string, else hex
                             match std::str::from_utf8(bytes) {
                                 Ok(s) => serde_json::Value::String(s.to_string()),
@@ -649,6 +652,14 @@ mod tests {
         assert_eq!(fields[0].field_number, 1);
         assert_eq!(fields[0].wire_type, 0);
         assert_eq!(fields[0].value, serde_json::json!(42));
+    }
+
+    #[test]
+    fn wire_format_stops_at_a_length_that_overflows() {
+        let mut data = vec![0x08, 0x01, 0x12];
+        data.extend([0xff; 9]);
+        data.push(0x01);
+        assert_eq!(GrpcInspectorMiddleware::decode_wire_format(&data).len(), 1);
     }
 
     #[test]

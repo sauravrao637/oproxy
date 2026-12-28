@@ -110,6 +110,8 @@ pub(super) async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoR
         "max_sessions": state.config.max_sessions,
         "max_retained_body_bytes": state.config.max_retained_body_bytes,
         "max_connections": state.config.max_connections,
+        "lua_timeout_ms": state.config.lua_timeout_ms,
+        "lua_memory_limit_mb": state.config.lua_memory_limit_mb,
         "timeout_secs": state.config.timeout_secs,
         "connect_timeout_secs": state.config.connect_timeout_secs,
         "handshake_timeout_secs": state.config.handshake_timeout_secs,

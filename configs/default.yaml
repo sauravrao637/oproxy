@@ -10,6 +10,8 @@
 #   OPROXY_ADMIN_TOKEN    - optional management UI/API token
 #   OPROXY_ALLOW_PRIVATE_ADMIN_EGRESS - true/false; allow remote-admin forward/webhook to private IPs
 #   OPROXY_MAX_CONNECTIONS - maximum concurrent downstream connections
+#   OPROXY_LUA_TIMEOUT_MS  - time one Lua script may run per message (0 = no limit)
+#   OPROXY_LUA_MEMORY_LIMIT_MB - memory one Lua script may use (0 = no limit)
 #   OPROXY_CONNECT_TIMEOUT_SECS - TCP connect timeout for tunnels
 #   OPROXY_HANDSHAKE_TIMEOUT_SECS - TLS/SOCKS handshake timeout
 #   OPROXY_SHUTDOWN_GRACE_SECS - graceful shutdown drain period
@@ -91,6 +93,13 @@ pool_idle_timeout_secs: 30
 
 # Maximum concurrent accepted downstream connections across all listeners.
 max_connections: 1024
+
+# ── Lua scripts ────────────────────────────────────────────────────────────────
+
+# Time in milliseconds and memory in MB that one script may use per message. Copies
+# of the message body get extra room. 0 means no limit.
+lua_timeout_ms: 500
+lua_memory_limit_mb: 64
 
 # ── SOCKS5 listener ────────────────────────────────────────────────────────────
 

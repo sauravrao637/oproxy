@@ -540,7 +540,11 @@ mod tests {
             _ => panic!("unsupported fixture encoding"),
         });
         assert!(payload.len() > encoded.len());
-        let cap = encoded.len() - usize::from(!at_limit);
+        let cap = if at_limit {
+            payload.len()
+        } else {
+            encoded.len() - 1
+        };
         let expected_status = if at_limit { 200 } else { 413 };
 
         let upstream = Router::new().route(
