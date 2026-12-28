@@ -12,7 +12,7 @@ PySocks==1.7.1
 PyYAML==6.0.3
 requests==2.34.2
 trustme==1.2.1
-urllib3==2.8.1
+urllib3[zstd]==2.8.1
 websocket-client==1.9.2
 websockets==17.4
 zstandard==0.26.0
