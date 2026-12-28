@@ -1711,15 +1711,34 @@ def test_socks5_tcp(proxy_url, target_host, target_port, timeout, verbose=False)
             traceback.print_exc()
         return False
 
-def test_socks5_session_events(socks_proxy_url, http_proxy_url, target_host, target_port, timeout, verbose=False):
+def _socks5_echo(socks_proxy_url, message, timeout):
+    """Sends bytes that are not HTTP through a tunnel, and returns the server's port."""
+    parsed = urlparse(socks_proxy_url)
+    with socket.create_server(('127.0.0.1', 0)) as server:
+        def echo_once():
+            connection, _ = server.accept()
+            with connection:
+                connection.sendall(connection.recv(4096))
+
+        server.settimeout(timeout)
+        threading.Thread(target=echo_once, daemon=True).start()
+        port = server.getsockname()[1]
+        with socks.socksocket() as tunnel:
+            tunnel.set_proxy(socks.SOCKS5, parsed.hostname, parsed.port or 1080)
+            tunnel.settimeout(timeout)
+            tunnel.connect(('127.0.0.1', port))
+            tunnel.sendall(message)
+            if tunnel.recv(4096) != message:
+                raise AssertionError('the tunnel changed the bytes')
+    return port
+
+def test_socks5_session_events(socks_proxy_url, http_proxy_url, timeout, verbose=False):
+    """HTTP in a tunnel is read. Other protocols are recorded as an unread tunnel."""
     if not http_proxy_url:
         print("[SKIP] SOCKS5 Session Events: requires --http-proxy for admin API")
         return None
     try:
-        response = _socks5_http_get(socks_proxy_url, target_host, target_port, timeout)
-        if b"200 OK" not in response or b"Hello HTTP/1.1" not in response:
-            print("[FAIL] SOCKS5 Session Events: SOCKS HTTP request failed")
-            return False
+        target_port = _socks5_echo(socks_proxy_url, b'\x00not http\n', timeout)
 
         def matches(exchange):
             req = exchange.get('request') or {}
@@ -1727,7 +1746,7 @@ def test_socks5_session_events(socks_proxy_url, http_proxy_url, target_host, tar
             events = _event_types(exchange)
             uri = req.get('uri') or ''
             return (
-                uri == f"socks5://{target_host}:{target_port}"
+                uri == f"socks5://127.0.0.1:{target_port}"
                 and pc.get('downstream') == 'socks5'
                 and pc.get('body_mode') == 'tunnel'
                 and 'tunnel_opened' in events
@@ -3237,7 +3256,7 @@ def run_tests():
 
         socks_add("SOCKS5 TCP", test_socks5_tcp(socks_proxy, target_host, http1_port, timeout, verbose))
         socks_add("SOCKS5 Session Events", test_socks5_session_events(
-            socks_proxy, http_proxy, target_host, http1_port, timeout, verbose
+            socks_proxy, http_proxy, timeout, verbose
         ))
 
         socks_add("SOCKS5 UDP", test_socks5_udp(socks_proxy, target_host, 0, timeout, verbose))

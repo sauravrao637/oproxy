@@ -4,6 +4,7 @@
 
 use crate::core::engine::is_binary_content_type;
 use crate::middleware::header_value;
+use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
 use serde::{Deserialize, Serialize};
 
 /// Protocol family on one side of a proxied exchange. This is deliberately
@@ -83,6 +84,17 @@ impl ApplicationProtocol {
             Self::Binary
         } else {
             Self::Http
+        }
+    }
+
+    /// What a request is once its body is known. Most GraphQL calls name JSON as their type.
+    pub fn of_request(headers: &crate::middleware::HeaderMap, body: &[u8]) -> Self {
+        let announced = Self::of(headers);
+        let is_graphql = || GraphQLInspectorMiddleware::parse(&String::from_utf8_lossy(body));
+        if announced == Self::Json && is_graphql().is_some() {
+            Self::Graphql
+        } else {
+            announced
         }
     }
 

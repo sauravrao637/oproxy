@@ -707,8 +707,8 @@ async fn dns_overrides_change_only_the_address() {
             proxy.clear("/admin/breakpoints").await;
 
             // The open connection to the old address must not be used again.
-            // No system looks up a name with a NUL, so this fails at once.
-            set("not\0an address").await;
+            // Labels have at most 63 characters, so this name fails without asking DNS.
+            set(&"a".repeat(64)).await;
             assert_eq!(proxy.send(sender, &url).await.status, 502);
             assert!(origin.received.try_recv().is_err());
             proxy.clear("/admin/breakpoints").await;

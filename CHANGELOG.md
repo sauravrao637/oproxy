@@ -53,6 +53,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Rules
   - Conditions on the protocol and the body look at replies as well, so `SSE`, `Binary` and `Stream`
     match. GraphQL calls sent as JSON count as GraphQL and as JSON, and `HTTP` covers all but gRPC.
+    Requests from Compose are recognised the same way.
   - `Set query param` encodes `&`, `=`, `#`, `+` and spaces. `Replace body` works in texts with
     other charsets than UTF-8.
   - `Show disabled` works on every tab. Throttling is marked on only when it is applied, and

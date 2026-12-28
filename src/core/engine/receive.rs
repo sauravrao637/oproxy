@@ -5,7 +5,6 @@ use super::{
     wire::{display_request_uri, infer_body_mode, protocol_label, request_scheme},
 };
 use crate::core::forward::{ApplicationProtocol, ForwardClass, ProtocolContext};
-use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
 use crate::middleware::{HeaderMap, RequestContext, header_value};
 use crate::redaction::loggable_url;
 use crate::session::RequestFlowEvent;
@@ -53,13 +52,9 @@ impl ProxyEngine {
                 Ended::with(StatusCode::BAD_REQUEST, message)
             }
         })?;
-        // Most GraphQL calls name JSON as their type.
         let held = &mut exchange.request;
-        if let Some(protocol) = &mut held.protocol_context
-            && protocol.application == ApplicationProtocol::Json
-            && GraphQLInspectorMiddleware::parse(&String::from_utf8_lossy(&held.body)).is_some()
-        {
-            protocol.application = ApplicationProtocol::Graphql;
+        if let Some(protocol) = &mut held.protocol_context {
+            protocol.application = ApplicationProtocol::of_request(&held.headers, &held.body);
         }
         Ok((exchange, RequestBody::Held))
     }

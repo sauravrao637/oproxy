@@ -303,11 +303,11 @@ async fn send_for_user(
 
     let applies_rules = req.apply_proxy_rules;
     let session_id = uuid::Uuid::new_v4().to_string();
-    let protocol = protocol_context_for_kind(req.kind, url.scheme(), None);
     let mut request = request_to_send(&req, &url, body);
+    let protocol = protocol_of(req.kind, url.scheme(), &request);
     request.session_id = Some(session_id.clone());
     request.downstream_protocol = Some(protocol.downstream.label().to_string());
-    request.protocol_context = Some(protocol);
+    request.protocol_context = Some(protocol.clone());
 
     let sessions = &state.api_handler.session_manager;
     sessions.record_request_with_source(session_id.clone(), request.clone(), source);
@@ -350,8 +350,10 @@ async fn send_for_user(
     for (name, value) in std::mem::take(&mut response.trailers) {
         response.headers.insert(name, value);
     }
-    let answered_with = response.protocol.as_deref().map(protocol_from_label);
-    let protocol = protocol_context_for_kind(req.kind, url.scheme(), answered_with);
+    let protocol = ProtocolContext {
+        upstream: response.protocol.as_deref().map(protocol_from_label),
+        ..protocol
+    };
     response.protocol_context = Some(protocol.clone());
     let engine = &state.proxy_engine;
     engine.record_reply(&mut exchange, &mut response).await;
@@ -727,48 +729,28 @@ fn record_ws_failure(
     ForwardWsFailure::Upstream { session_id, error }
 }
 
-fn protocol_context_for_kind(
-    kind: ForwardKind,
-    scheme: &str,
-    upstream: Option<WireProtocol>,
-) -> ProtocolContext {
-    match kind {
-        ForwardKind::Http => ProtocolContext {
-            downstream: WireProtocol::Http1,
-            upstream,
-            application: ApplicationProtocol::Http,
-            body_mode: BodyMode::Full,
-            scheme: scheme.to_string(),
-            connection_id: None,
-            stream_id: None,
+/// What rules see of a request, the same as if a client had sent it through the proxy.
+fn protocol_of(kind: ForwardKind, scheme: &str, request: &RequestContext) -> ProtocolContext {
+    let (application, body_mode) = if kind == ForwardKind::Grpc {
+        (ApplicationProtocol::Grpc, BodyMode::StreamMessages)
+    } else if request.body.is_empty() {
+        (ApplicationProtocol::of(&request.headers), BodyMode::Empty)
+    } else {
+        let application = ApplicationProtocol::of_request(&request.headers, &request.body);
+        (application, BodyMode::Full)
+    };
+    ProtocolContext {
+        downstream: match kind {
+            ForwardKind::Http => WireProtocol::Http1,
+            ForwardKind::Http2 | ForwardKind::Grpc => WireProtocol::Http2,
+            ForwardKind::Http3 => WireProtocol::Http3,
         },
-        ForwardKind::Http2 => ProtocolContext {
-            downstream: WireProtocol::Http2,
-            upstream,
-            application: ApplicationProtocol::Http,
-            body_mode: BodyMode::Full,
-            scheme: scheme.to_string(),
-            connection_id: None,
-            stream_id: None,
-        },
-        ForwardKind::Http3 => ProtocolContext {
-            downstream: WireProtocol::Http3,
-            upstream,
-            application: ApplicationProtocol::Http,
-            body_mode: BodyMode::Full,
-            scheme: scheme.to_string(),
-            connection_id: None,
-            stream_id: None,
-        },
-        ForwardKind::Grpc => ProtocolContext {
-            downstream: WireProtocol::Http2,
-            upstream,
-            application: ApplicationProtocol::Grpc,
-            body_mode: BodyMode::StreamMessages,
-            scheme: scheme.to_string(),
-            connection_id: None,
-            stream_id: None,
-        },
+        upstream: None,
+        application,
+        body_mode,
+        scheme: scheme.to_string(),
+        connection_id: None,
+        stream_id: None,
     }
 }
 
@@ -887,16 +869,47 @@ mod tests {
 
     #[test]
     fn grpc_protocol_response_uses_stream_message_body_mode() {
-        let response = protocol_response(protocol_context_for_kind(
-            ForwardKind::Grpc,
-            "https",
-            Some(WireProtocol::Http2),
-        ));
+        let response = protocol_response(ProtocolContext {
+            upstream: Some(WireProtocol::Http2),
+            ..protocol_of(ForwardKind::Grpc, "https", &RequestContext::default())
+        });
 
         assert_eq!(response.downstream, "HTTP/2");
         assert_eq!(response.upstream.as_deref(), Some("HTTP/2"));
         assert_eq!(response.application, "grpc");
         assert_eq!(response.body_mode, "stream_messages");
+    }
+
+    #[test]
+    fn composed_requests_are_recognised_like_proxied_ones() {
+        let seen = |content_type: &str, body: &'static str| {
+            let request = RequestContext {
+                headers: [("content-type".to_string(), content_type.to_string())]
+                    .into_iter()
+                    .collect(),
+                body: body.into(),
+                ..Default::default()
+            };
+            let protocol = protocol_of(ForwardKind::Http, "http", &request);
+            (protocol.application, protocol.body_mode)
+        };
+        let json = "application/json";
+        for (sent, expected) in [
+            (
+                seen(json, r#"{"a":1}"#),
+                (ApplicationProtocol::Json, BodyMode::Full),
+            ),
+            (
+                seen(json, r#"{"query":"{ shop { name } }"}"#),
+                (ApplicationProtocol::Graphql, BodyMode::Full),
+            ),
+            (
+                seen("text/plain", ""),
+                (ApplicationProtocol::Http, BodyMode::Empty),
+            ),
+        ] {
+            assert_eq!(sent, expected);
+        }
     }
 
     #[test]
