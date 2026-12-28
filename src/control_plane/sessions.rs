@@ -638,14 +638,8 @@ pub(super) struct CurlImportBody {
 pub(super) async fn import_curl(
     axum::extract::Json(body): axum::extract::Json<CurlImportBody>,
 ) -> impl IntoResponse {
-    match crate::export::parse_curl(&body.curl) {
-        Ok(parsed) => axum::Json(serde_json::json!({
-            "method": parsed.method,
-            "url": parsed.url,
-            "headers": parsed.headers,
-            "body": parsed.body,
-        }))
-        .into_response(),
+    match crate::curl::parse(&body.curl) {
+        Ok(request) => axum::Json(request).into_response(),
         Err(e) => (
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             axum::Json(serde_json::json!({ "error": e })),

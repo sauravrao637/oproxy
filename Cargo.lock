@@ -1501,6 +1501,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "mlua",
+ "percent-encoding",
  "proptest",
  "prost",
  "qrcode",

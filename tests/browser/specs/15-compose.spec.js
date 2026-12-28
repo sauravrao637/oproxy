@@ -241,7 +241,7 @@ test.describe('Compose', () => {
         contentType: 'application/json',
         body: JSON.stringify({
           status: 200,
-          statusText: 'OK',
+          status_text: 'OK',
           body: '{"ok":true}',
           headers: {
             'content-type': 'application/json',
@@ -260,7 +260,6 @@ test.describe('Compose', () => {
     await expect(page.getByText('application/json')).toBeVisible();
 
     await page.getByRole('button', { name: 'timing', exact: true }).click();
-    await expect(page.locator('.cmp-response .kv .k', { hasText: 'Request' })).toBeVisible();
     await expect(page.locator('.cmp-response .kv .k', { hasText: 'Total' })).toBeVisible();
 
     expect(errors).toEqual([]);
@@ -315,7 +314,7 @@ test.describe('Compose', () => {
         contentType: 'application/json',
         body: JSON.stringify({
           status: 200,
-          statusText: 'OK',
+          status_text: 'OK',
           body: 'grpc-ok',
           headers: { 'content-type': 'application/grpc+proto' },
           protocol: {

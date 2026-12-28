@@ -41,6 +41,20 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     when a regex is not valid. Regexes search everything that words do.
   - Columns sort by what they show, now also App, Source and TLS. The newest sessions come first.
   - Closed details stay closed, and the structure view works with the keyboard.
+- Compose
+  - Open tabs stay open while you use other pages, and closing one with changes asks first.
+    A request that is waiting can be cancelled, and collections can be imported.
+  - Requests are sent as shown: repeated parameters are kept, a body typed for `POST` is not
+    sent with `GET`, credentials may hold any character, and a header that is not valid is
+    reported instead of left out.
+  - Variables may have dashes in their names or be empty, and unknown ones are pointed out.
+  - Replies show images and text in any charset, and their size in bytes. `POST /admin/forward`
+    returns `body_encoding` and `size` in place of `is_binary`.
+- Pasted cURL commands keep `-u`, `-b`, `-G`, `--json`, `--url`, `--data-urlencode` and every
+  `-d`. Commands copied from a browser for bash or the Windows prompt work too. What cannot be
+  imported, such as files, is named.
+- Copied cURL commands work for `HEAD`, compressed replies and brackets in the address, and
+  copied websocat commands run.
 - Imported HAR files keep WebSocket messages, and requests a browser blocked are no longer
   shown as pending. HAR exports include WebSocket messages.
 - `Ctrl`+`1`–`9` opens the pages in the order of the menu.

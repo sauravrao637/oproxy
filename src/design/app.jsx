@@ -4,6 +4,7 @@ const {
   Icon, SessionsTable, DetailPanel, RulesSurface, BreakpointsSurface,
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
+  isReplayableHeader, curlCommand, websocatCommand, copyText, decodeTextCapture, openInCompose,
   SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
@@ -293,22 +294,6 @@ function normalizeInspectorData(data) {
   return null;
 }
 
-// The recorder stores any body that is not valid UTF-8 as base64. That includes
-// readable text in another charset, or UTF-8 cut mid-character by the capture
-// limit, so decode those for display. Other compressed or binary bodies return null.
-function decodeTextCapture(message, contentType) {
-  if (!message?.body_encoding) return message?.body || '';
-  const encoded = headerValues(message.headers, 'content-encoding').some(value =>
-    !['', 'identity'].includes(value.trim().toLowerCase()));
-  const mime = contentType.split(';')[0].trim().toLowerCase();
-  if (encoded || !/^text\/|[/+](json|xml|javascript|x-www-form-urlencoded)$|^multipart\/form-data$/.test(mime)) return null;
-  const charset = /charset\s*=\s*"?([^\s;"]+)/i.exec(contentType)?.[1] || 'utf-8';
-  try {
-    const bytes = Uint8Array.from(atob(message.body || ''), c => c.charCodeAt(0));
-    let decoder;
-    try { decoder = new TextDecoder(charset); } catch { decoder = new TextDecoder(); }
-    return decoder.decode(bytes);
-  } catch { return null; }
 }
 
 function adaptExchange(exchange, idx) {
@@ -414,30 +399,12 @@ function replayableHeaders(headers) {
   return Object.fromEntries(Object.entries(headers || {}).filter(([k]) => isReplayableHeader(k)));
 }
 
-function isReplayableHeader(name) {
-  const key = String(name || '').toLowerCase();
-  return ![
-    'host',
-    'content-length',
-    'connection',
-    'keep-alive',
-    'proxy-authenticate',
-    'proxy-authorization',
-    'proxy-connection',
-    'te',
-    'trailer',
-    'transfer-encoding',
-    'upgrade',
-  ].includes(key) && !key.startsWith('x-oproxy-');
-}
-
 function sessionToComposeRequest(s) {
   const bucket = s.appBucket || appBucketOf(s.appProtocol, s);
   if (bucket === 'tunnel') return null;
   const kind = bucket === 'ws' ? 'websocket' : bucket === 'grpc' ? 'grpc' : 'http';
   const headers = s.reqHeadersRaw ?? s.reqHeaders ?? {};
   return {
-    importId: `${s.id}_${Date.now()}`,
     name: `${s.host}${s.path || '/'}`,
     kind,
     method: kind === 'grpc' ? 'POST' : s.method,
@@ -452,31 +419,23 @@ function sessionToComposeRequest(s) {
   };
 }
 
-function shellQuote(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
-}
-
 function buildCurlFromSession(s) {
   const bucket = s.appBucket || appBucketOf(s.appProtocol, s);
   if (bucket === 'ws') return buildWebsocketCommandFromSession(s, false);
   if (bucket === 'tunnel') return '';
-  const parts = ['curl'];
-  if (bucket === 'grpc') parts.push('--http2');
-  const method = bucket === 'grpc' ? 'POST' : s.method;
-  if (method && method !== 'GET') parts.push('-X', shellQuote(method));
-  headerEntries(s.reqHeaders)
-    .filter(([k]) => isReplayableHeader(k))
-    .forEach(([k, v]) => parts.push('-H', shellQuote(`${k}: ${v}`)));
-  if (bucket === 'grpc' && !Object.keys(s.reqHeaders || {}).some(k => k.toLowerCase() === 'content-type')) {
-    parts.push('-H', shellQuote('Content-Type: application/grpc+proto'));
+  const headers = headerEntries(s.reqHeaders).filter(([name]) => isReplayableHeader(name));
+  if (bucket === 'grpc' && !headers.some(([name]) => name.toLowerCase() === 'content-type')) {
+    headers.push(['Content-Type', 'application/grpc+proto']);
   }
-  if (s.reqCapture?.body_encoding) {
-    parts.push('--data-binary', shellQuote('@body.bin'));
-  } else if (s.reqBody) {
-    parts.push('--data-raw', shellQuote(s.reqBody));
-  }
-  parts.push(shellQuote(s.shownUrl));
-  return parts.join(' ');
+  const bodyEncoding = s.reqCapture?.body_encoding;
+  return curlCommand({
+    kind: bucket,
+    method: bucket === 'grpc' ? 'POST' : s.method,
+    url: s.shownUrl,
+    headers,
+    body: bodyEncoding ? s.reqCapture.body : s.reqBody,
+    bodyEncoding,
+  });
 }
 
 function buildRawCurlFromSession(s) {
@@ -492,13 +451,11 @@ function buildRawCurlFromSession(s) {
 }
 
 function buildWebsocketCommandFromSession(s, raw = false) {
-  const headers = raw ? (s.reqHeadersRaw ?? s.reqHeaders) : s.reqHeaders;
-  const parts = ['websocat'];
-  headerEntries(headers)
-    .filter(([k]) => isReplayableHeader(k))
-    .forEach(([k, v]) => parts.push('-H', shellQuote(`${k}: ${v}`)));
-  parts.push(shellQuote(raw ? s.url : s.shownUrl));
-  return parts.join(' ');
+  const headers = headerEntries(raw ? (s.reqHeadersRaw ?? s.reqHeaders) : s.reqHeaders);
+  return websocatCommand({
+    url: raw ? s.url : s.shownUrl,
+    headers: headers.filter(([name]) => isReplayableHeader(name)),
+  });
 }
 
 function isClientWsFrame(frame) {
@@ -527,22 +484,6 @@ function wsFramesForCompose(s) {
     opcode: wsOpcodeLabel(frame.opcode),
     payload: wsFramePayload(frame),
   }));
-}
-
-function copyText(text) {
-  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
-  else fallbackCopy(text);
-}
-
-function fallbackCopy(text) {
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand('copy');
-  ta.remove();
 }
 
 async function downloadHar({ ids, name, raw }) {
@@ -786,7 +727,6 @@ function App() {
   const [bulkSel, setBulkSel] = React.useState(new Set());
   const [comparing, setComparing] = React.useState(null);
   const [showSaved, setShowSaved] = React.useState(false);
-  const [composeRequest, setComposeRequest] = React.useState(null);
   const [createFromTarget, setCreateFromTarget] = React.useState(null); // { action, prefill }
   const [runtime, setRuntime] = React.useState({ config: null, throttle: null, socks5: null, caBytes: 0, breakpointHeld: 0, errors: {} });
   const [sessionsError, setSessionsError] = React.useState(null);
@@ -1398,7 +1338,7 @@ function App() {
       showToast('Tunnel sessions are metadata-only and cannot be opened in Compose.', true);
       return;
     }
-    setComposeRequest(request);
+    openInCompose(request);
     setActiveRail('compose');
   };
 
@@ -1691,7 +1631,7 @@ function App() {
           )}
           {activeRail === 'inspector' && <InspectorsSurface />}
           {activeRail === 'ca' && <CertSurface />}
-          {activeRail === 'compose' && <ComposeSurface incomingRequest={composeRequest} />}
+          {activeRail === 'compose' && <ComposeSurface />}
           {activeRail === 'mock' && <MockSurface createFrom={createFromTarget?.action === 'mock' ? createFromTarget.prefill : null} />}
           {activeRail === 'lua' && <LuaSurface />}
           {activeRail === 'webhooks' && <WebhooksSurface />}

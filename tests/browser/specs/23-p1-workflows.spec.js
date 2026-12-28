@@ -1,18 +1,6 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
-const http = require('http');
-const { resetWorkspace } = require('./helpers');
-
-async function withServer(handler, run) {
-  const server = http.createServer(handler);
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  try {
-    await run(port);
-  } finally {
-    await new Promise(resolve => server.close(resolve));
-  }
-}
+const { resetWorkspace, withServer } = require('./helpers');
 
 function session(overrides = {}) {
   return {

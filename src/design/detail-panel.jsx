@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues } = window;
+const { Icon, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues, copyText } = window;
 /* Detail panel — tabs: Overview, Headers, Request, Response, Timing, Inspector, Cookies */
 
 const STATUS_TEXT = {
@@ -101,25 +101,6 @@ function CodeBlock({ title, lang, content }) {
       </div>
     </div>
   );
-}
-
-function copyText(text) {
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
-  } else {
-    fallbackCopy(text);
-  }
-}
-
-function fallbackCopy(text) {
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand('copy');
-  ta.remove();
 }
 
 /** Saves base64 content as the bytes it stands for. */

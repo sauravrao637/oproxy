@@ -1,4 +1,5 @@
 // @ts-check
+const http = require('node:http');
 const { expect } = require('@playwright/test');
 
 async function gotoRail(page, name, heading = name) {
@@ -81,4 +82,16 @@ async function exportHar(page, choice) {
   await page.getByRole('menuitem', { name: choice }).click();
 }
 
-module.exports = { exportHar, gotoRail, sampleSession, importSession, resetWorkspace };
+/** Runs `run` with the port of a server that answers with `handler`. */
+async function withServer(handler, run) {
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await run(server.address().port);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+module.exports = { exportHar, gotoRail, sampleSession, importSession, resetWorkspace, withServer };

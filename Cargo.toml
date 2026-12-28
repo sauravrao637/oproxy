@@ -73,6 +73,7 @@ tokio-stream = { version = "0.1.19", features = ["sync"] }
 thiserror = "2.0.20"
 futures-util = "0.3.34"
 base64 = "0.23.1"
+percent-encoding = "2.3"
 similar = "3.2.0"
 graphql-parser = "0.4.1"
 prost = "0.14.4"

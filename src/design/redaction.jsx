@@ -85,6 +85,24 @@ function headerValues(headers, name) {
   return headerEntries(headers).filter(([key]) => key.toLowerCase() === name).map(([, value]) => value);
 }
 
+// The recorder stores any body that is not valid UTF-8 as base64. That includes
+// readable text in another charset, or UTF-8 cut mid-character by the capture
+// limit, so decode those for display. Other compressed or binary bodies return null.
+function decodeTextCapture(message, contentType) {
+  if (!message?.body_encoding) return message?.body || '';
+  const encoded = headerValues(message.headers, 'content-encoding').some(value =>
+    !['', 'identity'].includes(value.trim().toLowerCase()));
+  const mime = contentType.split(';')[0].trim().toLowerCase();
+  if (encoded || !/^text\/|[/+](json|xml|javascript|x-www-form-urlencoded)$|^multipart\/form-data$/.test(mime)) return null;
+  const charset = /charset\s*=\s*"?([^\s;"]+)/i.exec(contentType)?.[1] || 'utf-8';
+  try {
+    const bytes = Uint8Array.from(atob(message.body || ''), c => c.charCodeAt(0));
+    let decoder;
+    try { decoder = new TextDecoder(charset); } catch { decoder = new TextDecoder(); }
+    return decoder.decode(bytes);
+  } catch { return null; }
+}
+
 function redactJsonValue(value, key = '') {
   if (isSensitiveKey(key)) return REDACTED;
   if (typeof value === 'string') return redactText(value);
@@ -110,6 +128,7 @@ Object.assign(window, {
   REDACTED,
   headerEntries,
   headerValues,
+  decodeTextCapture,
   headersFromEntries,
   isSensitiveKey,
   redactHeaders,

@@ -45,6 +45,7 @@ test.describe('Large captures', () => {
     await request.post('/admin/sessions/import', { data: { sessions, merge: true } });
 
     await page.goto('/');
+    await expect(page.locator('.page-more')).toBeVisible();
     await page.getByPlaceholder(/Filter requests/).fill('large.example.com');
 
     await expect(page.locator('tbody tr')).toHaveCount(250, { timeout: 10000 });
@@ -60,6 +61,7 @@ test.describe('Large captures', () => {
     await request.post('/admin/sessions/import', { data: { sessions, merge: true } });
 
     await page.goto('/');
+    await expect(page.locator('.page-more')).toBeVisible();
     const filterPatch = page.waitForResponse((res) => res.url().includes('/admin/workspace') && res.request().method() === 'PATCH');
     await page.getByPlaceholder(/Filter requests/).fill('large.example.com');
     await filterPatch;

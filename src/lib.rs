@@ -26,6 +26,7 @@ pub mod api;
 pub mod certs;
 pub mod config;
 pub mod core;
+pub mod curl;
 pub mod diff;
 pub mod examples;
 pub mod export;

@@ -1,3 +1,4 @@
+use axum::http::{HeaderName, HeaderValue};
 use axum::{extract::State, response::IntoResponse};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -8,7 +9,6 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 use crate::AppState;
 use crate::core::engine::{
     Ended, InFlight, NotOpened, Patience, PreparedUpstream, RequestBody, UpstreamWebSocket,
-    is_binary_content_type,
 };
 use crate::core::forward::{
     ApplicationProtocol, BodyMode, ProtocolContext, WireProtocol, encode_grpc_frame,
@@ -17,7 +17,7 @@ use crate::middleware::plugins::dns_override::overridden;
 use crate::middleware::plugins::grpc_inspector::{
     GrpcFrameSplitter, GrpcInspectorMiddleware, grpc_result,
 };
-use crate::middleware::{HeaderMap, RequestContext, ResponseContext, header_value, is_grpc};
+use crate::middleware::{HeaderMap, RequestContext, ResponseContext, body, is_grpc};
 use crate::redaction::loggable_url;
 use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
 use crate::session::{InspectionMetrics, SessionSource, WsDirection, WsFrame};
@@ -79,7 +79,11 @@ pub(super) struct ForwardResp {
     status_text: String,
     headers: HeaderMap,
     body: String,
-    is_binary: bool,
+    /// `base64` when text would not hold every byte of `body`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_encoding: Option<String>,
+    /// Bytes in the body.
+    size: usize,
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     protocol: Option<ForwardProtocolResp>,
@@ -222,12 +226,26 @@ pub(super) async fn forward_http_exchange(
     state: &Arc<AppState>,
     req: ForwardReq,
 ) -> Result<ForwardResp, ForwardFailure> {
-    let body = crate::middleware::body::decode(
+    check_headers(&req.headers).map_err(ForwardFailure::BadRequest)?;
+    let body = body::decode(
         req.body.clone().unwrap_or_default(),
         req.body_encoding.as_deref(),
     )
     .map_err(ForwardFailure::BadRequest)?;
     send_for_user(state, req, body, SessionSource::AdminForward).await
+}
+
+/// Refuses headers that cannot be sent, rather than leaving them out.
+fn check_headers(headers: &HeaderMap) -> Result<(), String> {
+    for (name, value) in headers {
+        if HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(format!("“{name}” is not a valid header name"));
+        }
+        if HeaderValue::from_bytes(value.as_bytes()).is_err() {
+            return Err(format!("The value of the header {name} is not valid"));
+        }
+    }
+    Ok(())
 }
 
 /// Sends every recorded request again, to where it went and as it was sent.
@@ -440,13 +458,8 @@ impl ForwardResp {
         body: bytes::Bytes,
         protocol: Option<ForwardProtocolResp>,
     ) -> Self {
-        let content_type = header_value(&headers, "content-type").unwrap_or_default();
-        let is_binary = is_binary_content_type(&content_type);
-        let body = if is_binary {
-            base64::engine::general_purpose::STANDARD.encode(&body)
-        } else {
-            String::from_utf8_lossy(&body).into_owned()
-        };
+        let size = body.len();
+        let (body, body_encoding) = body::encode(&body, &headers);
         let known = axum::http::StatusCode::from_u16(status).ok();
         let status_text = known.and_then(|status| status.canonical_reason());
         Self {
@@ -454,7 +467,8 @@ impl ForwardResp {
             status_text: status_text.unwrap_or_default().to_string(),
             headers,
             body,
-            is_binary,
+            body_encoding,
+            size,
             session_id,
             protocol,
         }
@@ -551,6 +565,7 @@ async fn prepare_websocket_forward(
             url.scheme()
         )));
     }
+    check_headers(&req.headers).map_err(ForwardWsFailure::BadRequest)?;
     let mut policy_url = ws_url_to_http(&url).map_err(ForwardWsFailure::BadRequest)?;
     let host = url.host_str().unwrap_or_default();
     if let Some(address) = overridden(&state.dns_overrides, host).await {
@@ -882,6 +897,40 @@ mod tests {
         assert_eq!(response.upstream.as_deref(), Some("HTTP/2"));
         assert_eq!(response.application, "grpc");
         assert_eq!(response.body_mode, "stream_messages");
+    }
+
+    #[test]
+    fn replies_keep_every_byte_and_their_size() {
+        let reply = |content_type: &str, body: &'static [u8]| {
+            let headers = [("content-type".to_string(), content_type.to_string())];
+            ForwardResp::new(
+                String::new(),
+                200,
+                headers.into_iter().collect(),
+                bytes::Bytes::from_static(body),
+                None,
+            )
+        };
+        let text = reply("text/plain", "gr\u{fc}n".as_bytes());
+        assert_eq!((text.body.as_str(), text.size), ("gr\u{fc}n", 5));
+        assert_eq!(text.body_encoding, None);
+        let latin1 = reply("text/plain; charset=iso-8859-1", b"gr\xfcn");
+        assert_eq!((latin1.body.as_str(), latin1.size), ("Z3L8bg==", 4));
+        assert_eq!(latin1.body_encoding.as_deref(), Some("base64"));
+    }
+
+    #[test]
+    fn headers_that_cannot_be_sent_are_refused() {
+        let check = |name: &str, value: &str| {
+            check_headers(
+                &[(name.to_string(), value.to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        assert!(check("x-name", "\u{fc}").is_ok());
+        assert!(check("bad name", "v").unwrap_err().contains("bad name"));
+        assert!(check("x-name", "a\nb").unwrap_err().contains("x-name"));
     }
 
     #[test]
