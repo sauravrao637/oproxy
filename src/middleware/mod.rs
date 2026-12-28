@@ -774,6 +774,15 @@ pub trait Middleware: Send + Sync {
         crate::core::forward::BodyHint::FullBody
     }
 
+    /// Whether [`on_response`](Self::on_response) wants to read or change the
+    /// body of this reply, of which only the head has arrived.
+    ///
+    /// Replies that are large or of unknown length are passed on as they
+    /// arrive, without a body to change, unless a plugin asks for it here.
+    async fn wants_response_body(&self, _head: &ResponseContext) -> bool {
+        false
+    }
+
     /// Optionally return a per-stream observer for the streaming forward path.
     /// Called after the **request** middleware chain has run (so `req` has the
     /// final session ID and side-channel state), but *before* the upstream

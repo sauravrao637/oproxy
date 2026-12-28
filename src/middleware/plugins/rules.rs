@@ -223,6 +223,16 @@ impl Middleware for UnifiedRewriteMiddleware {
         })
     }
 
+    async fn wants_response_body(&self, head: &ResponseContext) -> bool {
+        let target = MatchTarget::from_response(head);
+        self.rules.read().await.iter().any(|rule| {
+            rule.enabled
+                && rule.applies_to != AppliesTo::Request
+                && rule.changes_body()
+                && rule.location.matches(&target)
+        })
+    }
+
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
         let rules = self.rules.read().await;
         let target = MatchTarget::from_request(ctx);

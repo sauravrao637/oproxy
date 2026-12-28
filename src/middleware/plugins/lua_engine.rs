@@ -336,6 +336,15 @@ impl Middleware for LuaEngineMiddleware {
         })
     }
 
+    async fn wants_response_body(&self, _head: &ResponseContext) -> bool {
+        // Scripts have no location, but one that never names the reply cannot
+        // change it.
+        let scripts = self.scripts.read().await;
+        scripts
+            .iter()
+            .any(|script| script.enabled && script.code.contains("response"))
+    }
+
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
         let scripts: Vec<LuaScript> = self
             .scripts

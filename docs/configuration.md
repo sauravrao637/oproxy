@@ -118,13 +118,21 @@ forwarded:
   responses stream unconditionally regardless of this threshold; it only
   controls the size cutoff for responses that declare a `Content-Length`.
 
-In both streaming cases, body-mutating middleware (rewrite `replace_body`,
-Mock, Lua) cannot act on a body it never sees in full, so it has no effect.
-The recorded session is tagged `streamed` so this is visible rather than a
-silent no-op. Raising `stream_threshold_bytes` lets more responses be
-buffered (and therefore inspected/rewritten) before falling back to
-streaming, at the cost of buffering more per exchange - set it in step with
-`max_body_bytes` if you need larger responses to be capturable.
+Changing the body of a response needs all of it. oproxy therefore holds back a chunked or
+large response when a matching rewrite rule replaces its body, a matching response
+breakpoint edits it, or an enabled Lua script mentions `response`. The client then gets it
+once it is complete. Other responses still stream.
+
+Two kinds of response are never held, so body rules do not apply to them:
+
+- those larger than `max_body_bytes`. Raise it to change them;
+- live streams such as `text/event-stream` and newline-delimited JSON, which may never end.
+
+They reach the client unchanged, and their session is tagged `body-rules-skipped`. Header
+and status changes apply to every response.
+
+A request whose `Content-Length` exceeds `max_body_bytes` is not held either, so rules
+cannot change its body. Its session is tagged `streamed`.
 
 ### `advertised_host` and the setup wizard in containers
 

@@ -353,6 +353,17 @@ impl Middleware for BreakpointMiddleware {
         full_body_if(head, |_| false)
     }
 
+    async fn wants_response_body(&self, head: &ResponseContext) -> bool {
+        let target = MatchTarget::from_response(head);
+        self.manager.rules.read().await.iter().any(|rule| {
+            rule.enabled
+                && matches!(rule.bp_type, BreakpointType::Response)
+                && rule.tier == BreakpointTier::Body
+                && rule.tier.is_compatible_with_target(&target)
+                && rule.location.matches(&target)
+        })
+    }
+
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
         let target = MatchTarget::from_request(ctx);
         let Some(rule) = self

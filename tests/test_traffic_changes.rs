@@ -8,7 +8,7 @@
 mod application;
 
 use application::Application;
-use axum::{Router, extract::Request, serve::Listener};
+use axum::{Router, body::Body, extract::Request, response::IntoResponse, serve::Listener};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Method, Url};
 use serde_json::{Value, json};
@@ -18,6 +18,9 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
+
+/// Repetitions that make a reply larger than oproxy holds in these tests.
+const LARGE: usize = 20_000;
 
 /// The parts of a request that a user can change.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +41,8 @@ struct Reply {
 }
 
 /// A server that reports what it receives.
+///
+/// It replies "old reply", in the way that the path asks for.
 struct Origin {
     address: String,
     received: mpsc::UnboundedReceiver<Message>,
@@ -66,7 +71,25 @@ impl Origin {
                 let body = axum::body::to_bytes(body, 1024).await;
                 message.body = String::from_utf8(body.unwrap().to_vec()).unwrap();
                 report.send(message).unwrap();
-                ([("x-mark", "old")], "old reply")
+                let chunks = |chunks: Vec<&'static str>| {
+                    let chunks = chunks.into_iter().map(Ok::<_, io::Error>);
+                    Body::from_stream(futures_util::stream::iter(chunks))
+                };
+                let mark = [("x-mark", "old")];
+                match head.uri.path() {
+                    "/api/chunked" => (mark, chunks(vec!["old", " reply"])).into_response(),
+                    "/api/endless" => {
+                        let first = futures_util::stream::iter([Ok::<_, io::Error>("old reply")]);
+                        let body = first.chain(futures_util::stream::pending());
+                        let mime = [("content-type", "text/event-stream")];
+                        (mark, mime, Body::from_stream(body)).into_response()
+                    }
+                    "/api/large" => (mark, "old reply".repeat(LARGE)).into_response(),
+                    "/api/large-chunked" => {
+                        (mark, chunks(vec!["old reply"; LARGE])).into_response()
+                    }
+                    _ => (mark, "old reply").into_response(),
+                }
             }
         });
         if tls {
@@ -307,6 +330,7 @@ impl Proxy {
             "storage_path": directory.join("storage"), "update_check": false,
             "mitm": {"enabled": true, "root_ca_path": directory.join("certs")},
             "log": {"dir": directory.join("logs")},
+            "max_body_bytes": 100_000, "stream_threshold_bytes": 1_000,
         });
         std::fs::write(directory.join("config.json"), config.to_string()).unwrap();
         // The test server's certificate is self-signed.
@@ -522,9 +546,11 @@ async fn changed_replies_are_received_and_recorded_as_changed() {
     let mut failures = Vec::new();
     for scheme in ["http", "https"] {
         let origin = Origin::start(scheme == "https").await;
-        let url = format!("{scheme}://{}/api/old", origin.address);
+        let paths = ["whole", "chunked"];
+        let senders = [Sender::Client, Sender::Compose];
         for change in reply_changes() {
-            for sender in [Sender::Client, Sender::Compose] {
+            for (path, sender) in paths.iter().flat_map(|path| senders.map(|s| (path, s))) {
+                let url = format!("{scheme}://{}/api/{path}", origin.address);
                 let list = proxy.add(Side::Response, &change.by, "").await;
                 let received = if let By::Hand(edit) = change.by {
                     tokio::join!(proxy.send(sender, &url), proxy.release(edit)).0
@@ -542,7 +568,7 @@ async fn changed_replies_are_received_and_recorded_as_changed() {
                     if actual != expected {
                         let name = change.name;
                         failures.push(format!(
-                            "{name}, {scheme} to {sender:?}, {what}:\n  {actual:?}\n  expected\n  {expected:?}"
+                            "{name}, {path} {scheme} to {sender:?}, {what}:\n  {actual:?}\n  expected\n  {expected:?}"
                         ));
                     }
                 }
@@ -556,6 +582,54 @@ async fn changed_replies_are_received_and_recorded_as_changed() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// A reply that is too large to hold must arrive complete, and its session must
+/// say that the rule did not apply.
+#[tokio::test]
+async fn replies_too_large_to_change_are_passed_on_and_marked() {
+    let proxy = Proxy::start().await;
+    let origin = Origin::start(false).await;
+    let replace = By::Rule(json!({"type": "replace_body", "pattern": "old", "replacement": "new"}));
+    for path in ["large", "large-chunked"] {
+        let url = format!("http://{}/api/{path}", origin.address);
+        let list = proxy.add(Side::Response, &replace, "").await;
+        let reply = proxy.send(Sender::Client, &url).await;
+        assert!(reply.body == "old reply".repeat(LARGE), "{path}");
+        let session = proxy.session().await;
+        assert_eq!(session["tags"], json!(["streamed", "body-rules-skipped"]));
+        proxy.clear(list).await;
+
+        // Without a rule there is nothing to mention.
+        proxy.send(Sender::Client, &url).await;
+        assert_eq!(proxy.session().await["tags"], json!(["streamed"]));
+        proxy.clear(list).await;
+    }
+}
+
+/// Events must arrive as they happen even if a rule would like to change them.
+#[tokio::test]
+async fn live_events_are_never_held_back() {
+    let proxy = Proxy::start().await;
+    let origin = Origin::start(false).await;
+    let url = format!("http://{}/api/endless", origin.address);
+    let replace = By::Rule(json!({"type": "replace_body", "pattern": "old", "replacement": "new"}));
+    proxy.add(Side::Response, &replace, "").await;
+    let mut reply = proxy.client.post(&url).send().await.unwrap();
+    assert_eq!(reply.chunk().await.unwrap().unwrap(), "old reply");
+}
+
+/// A script can replace a reply that it never saw, whatever its size.
+#[tokio::test]
+async fn a_large_reply_can_be_replaced() {
+    let proxy = Proxy::start().await;
+    let origin = Origin::start(false).await;
+    let script = By::Script(r#"if response then response.body = "short" end"#);
+    proxy.add(Side::Response, &script, "").await;
+    let url = format!("http://{}/api/large", origin.address);
+    assert_eq!(proxy.send(Sender::Client, &url).await.body, "short");
+    let session = proxy.session().await;
+    assert_eq!(reply_in(&session["response"]).body, "short");
 }
 
 /// An override replaces the address and nothing else: the server still sees

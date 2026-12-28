@@ -162,6 +162,22 @@ pub(super) fn display_request_uri(
     format!("http://{}{}", host, path_and_query)
 }
 
+/// Whether a reply sends events as they happen, so that waiting for its end
+/// would withhold them, perhaps forever.
+pub(super) fn is_live_stream(content_type: &str) -> bool {
+    const LIVE: [&str; 7] = [
+        "text/event-stream",
+        "application/x-ndjson",
+        "application/ndjson",
+        "application/jsonl",
+        "application/stream+json",
+        "application/json-seq",
+        "multipart/x-mixed-replace",
+    ];
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    LIVE.iter().any(|live| mime.eq_ignore_ascii_case(live))
+}
+
 /// The path and query to ask the upstream server for.
 pub(super) fn upstream_path(uri: &str) -> String {
     let (_, target) = split_origin(uri);
