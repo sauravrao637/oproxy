@@ -14,6 +14,7 @@
 #   OPROXY_LUA_MEMORY_LIMIT_MB - memory one Lua script may use (0 = no limit)
 #   OPROXY_CONNECT_TIMEOUT_SECS - TCP connect timeout for tunnels
 #   OPROXY_HANDSHAKE_TIMEOUT_SECS - TLS/SOCKS handshake timeout
+#   OPROXY_IDLE_TIMEOUT_SECS - close client connections idle this long (0 = never)
 #   OPROXY_SHUTDOWN_GRACE_SECS - graceful shutdown drain period
 #   OPROXY_HTTP3_ENABLED - true/false; enables the feature-gated HTTP/3 listener
 #   OPROXY_HTTP3_PORT    - UDP port for the HTTP/3 listener
@@ -75,6 +76,10 @@ connect_timeout_secs: 10
 # Timeout for client-side SOCKS5 and TLS handshake phases.
 handshake_timeout_secs: 10
 
+# Close a client connection after this many seconds without a byte in either
+# direction. 0 leaves that to the client and the server.
+idle_timeout_secs: 0
+
 # Grace period for listener tasks and accepted connections during shutdown.
 shutdown_grace_secs: 10
 
@@ -91,7 +96,8 @@ stream_threshold_bytes: 524288
 pool_max_idle_per_host: 10
 pool_idle_timeout_secs: 30
 
-# Maximum concurrent accepted downstream connections across all listeners.
+# Maximum concurrent accepted downstream connections across all listeners. When all
+# are taken, the one waiting longest for a request makes room for a new client.
 max_connections: 1024
 
 # ── Lua scripts ────────────────────────────────────────────────────────────────

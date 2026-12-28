@@ -14,6 +14,8 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::AppState;
 use crate::api::{SessionListFilter, SessionListOptions, SessionSort, SessionSortDirection};
 use crate::diff::diff_exchanges;
+use crate::transport::http::ShutdownSignal;
+use crate::transport::lifecycle::wait_for_shutdown;
 
 use super::metrics::record_endpoint_timing;
 use super::workspace::{SessionsViewState, SortDirection as WorkspaceSortDirection};
@@ -501,6 +503,7 @@ fn parse_sort_dir(value: Option<&str>) -> SessionSortDirection {
 /// once and re-fetch sessions on each event rather than polling every 2 s.
 pub(super) async fn sessions_stream(
     State(state): State<Arc<AppState>>,
+    shutdown: Option<axum::Extension<ShutdownSignal>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
     let rx = state.session_manager.subscribe();
     let stream = BroadcastStream::new(rx).map(|result| {
@@ -512,6 +515,15 @@ pub(super) async fn sessions_stream(
             Err(_) => r#"{"kind":"reload"}"#.to_string(),
         };
         Ok::<_, std::convert::Infallible>(Event::default().data(data))
+    });
+    // This stream never ends by itself, and would hold up a shutdown.
+    let stream = futures_util::StreamExt::take_until(stream, async move {
+        match shutdown {
+            Some(axum::Extension(ShutdownSignal(mut shutdown))) => {
+                wait_for_shutdown(&mut shutdown).await;
+            }
+            None => std::future::pending().await,
+        }
     });
     Sse::new(stream).keep_alive(
         axum::response::sse::KeepAlive::new()

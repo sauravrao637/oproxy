@@ -12,6 +12,7 @@ use super::StartupError;
 struct RuntimeTimeouts {
     connect: Duration,
     handshake: Duration,
+    idle: Option<Duration>,
     shutdown_grace: Duration,
 }
 
@@ -241,6 +242,7 @@ fn build_timeouts(config: &crate::config::Config) -> RuntimeTimeouts {
     RuntimeTimeouts {
         connect: Duration::from_secs(config.connect_timeout_secs),
         handshake: Duration::from_secs(config.handshake_timeout_secs),
+        idle: (config.idle_timeout_secs > 0).then(|| Duration::from_secs(config.idle_timeout_secs)),
         shutdown_grace: Duration::from_secs(config.shutdown_grace_secs),
     }
 }
@@ -323,6 +325,7 @@ fn spawn_runtime_listeners(
         listeners.http,
         http_service.clone(),
         shutdown_rx.clone(),
+        timeouts.idle,
         supervisor,
     );
 
@@ -331,6 +334,7 @@ fn spawn_runtime_listeners(
         http_service,
         shutdown_rx.clone(),
         timeouts.handshake,
+        timeouts.idle,
         supervisor,
     );
 
@@ -338,6 +342,7 @@ fn spawn_runtime_listeners(
         listeners.socks5,
         socks5_service,
         shutdown_rx.clone(),
+        timeouts.idle,
         supervisor,
     );
 
@@ -360,7 +365,12 @@ async fn wait_for_shutdown(
     tracing::info!("Shutdown signal received; stopping listeners");
     let _ = shutdown_tx.send(true);
 
-    supervisor.drain(shutdown_grace).await;
+    tokio::select! {
+        _ = supervisor.drain(shutdown_grace) => {}
+        _ = super::shutdown::wait_for_signal() => {
+            tracing::warn!("Second shutdown signal received; closing open connections");
+        }
+    }
 
     tracing::info!("Proxy stopped");
 }

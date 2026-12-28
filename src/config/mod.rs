@@ -147,6 +147,10 @@ pub struct Config {
     /// Timeout for client-side SOCKS5 and TLS handshake phases.
     #[serde(default = "default_handshake_timeout_secs")]
     pub handshake_timeout_secs: u64,
+    /// Close a client connection after this long without a byte in either
+    /// direction (seconds). 0, the default, never does.
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
     /// Time to wait for listener tasks and accepted connections after shutdown signal.
     #[serde(default = "default_shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
@@ -270,6 +274,7 @@ impl Default for Config {
             timeout_secs: default_timeout_secs(),
             connect_timeout_secs: default_connect_timeout_secs(),
             handshake_timeout_secs: default_handshake_timeout_secs(),
+            idle_timeout_secs: 0,
             shutdown_grace_secs: default_shutdown_grace_secs(),
             max_body_bytes: default_max_body_bytes(),
             stream_threshold_bytes: default_stream_threshold_bytes(),
@@ -459,6 +464,9 @@ impl Config {
         }
         if let Some(value) = env_value("OPROXY_HANDSHAKE_TIMEOUT_SECS") {
             self.handshake_timeout_secs = parse_env("OPROXY_HANDSHAKE_TIMEOUT_SECS", &value);
+        }
+        if let Some(value) = env_value("OPROXY_IDLE_TIMEOUT_SECS") {
+            self.idle_timeout_secs = parse_env("OPROXY_IDLE_TIMEOUT_SECS", &value);
         }
         if let Some(value) = env_value("OPROXY_SHUTDOWN_GRACE_SECS") {
             self.shutdown_grace_secs = parse_env("OPROXY_SHUTDOWN_GRACE_SECS", &value);

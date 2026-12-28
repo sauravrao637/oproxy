@@ -115,6 +115,7 @@ pub(super) async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoR
         "timeout_secs": state.config.timeout_secs,
         "connect_timeout_secs": state.config.connect_timeout_secs,
         "handshake_timeout_secs": state.config.handshake_timeout_secs,
+        "idle_timeout_secs": state.config.idle_timeout_secs,
         "shutdown_grace_secs": state.config.shutdown_grace_secs,
         "inspect_ws_frames": state.config.inspect_ws_frames,
         "allow_remote_admin": state.config.allow_remote_admin,

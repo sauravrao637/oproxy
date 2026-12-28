@@ -21,6 +21,7 @@ Configuration precedence is:
 | `timeout_secs` | none | `30` | `30` |
 | `connect_timeout_secs` | `OPROXY_CONNECT_TIMEOUT_SECS` | `10` | `10` |
 | `handshake_timeout_secs` | `OPROXY_HANDSHAKE_TIMEOUT_SECS` | `10` | `10` |
+| `idle_timeout_secs` | `OPROXY_IDLE_TIMEOUT_SECS` | `0` (never) | `0` |
 | `shutdown_grace_secs` | `OPROXY_SHUTDOWN_GRACE_SECS` | `10` | `10` |
 | `max_body_bytes` | `OPROXY_MAX_BODY_BYTES` | `10485760` | `10485760` |
 | `stream_threshold_bytes` | `OPROXY_STREAM_THRESHOLD_BYTES` | `524288` | `524288` |
@@ -184,6 +185,7 @@ log:
 timeout_secs: 30
 connect_timeout_secs: 10
 handshake_timeout_secs: 10
+idle_timeout_secs: 0
 shutdown_grace_secs: 10
 max_body_bytes: 10485760
 stream_threshold_bytes: 524288

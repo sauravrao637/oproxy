@@ -102,3 +102,6 @@ split-debuginfo = "unpacked"
 
 [profile.test.package."*"]
 debug = false
+
+[dev-dependencies]
+tokio = { version = "1.53.5", features = ["test-util"] }

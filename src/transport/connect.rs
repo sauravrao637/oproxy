@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -11,7 +12,7 @@ use tokio::time::timeout;
 use crate::middleware::plugins::dns_override::overridden;
 use crate::transport::TransportContext;
 use crate::transport::lifecycle::wait_for_shutdown;
-use crate::transport::tls::{WebSocketUpgradeContext, mitm_intercept};
+use crate::transport::tls::{InterceptedClient, mitm_intercept};
 
 /// First byte of a TLS record carrying a handshake (ClientHello). Used to tell
 /// a real TLS connection from a cleartext CONNECT tunnel (e.g. `ws://`).
@@ -192,6 +193,7 @@ pub async fn handle_connect(
     connections.spawn_tracked("connect-tunnel", peer, async move {
         let ws_transport_context = ws_transport_context;
         let ws_shutdown = ws_shutdown;
+        let intercepted = AtomicBool::new(false);
         let tunnel = async {
             match on_upgrade.await {
                 Ok(upgraded) => {
@@ -219,6 +221,7 @@ pub async fn handle_connect(
                             let is_tls = peek[0] == TLS_HANDSHAKE_RECORD;
                             let prefixed = PrefixedIo::new(peek, io);
                             if is_tls && let Some(ca) = engine.ca.clone() {
+                                intercepted.store(true, Ordering::Relaxed);
                                 mitm_intercept(
                                     prefixed,
                                     target.hostname.clone(),
@@ -226,11 +229,12 @@ pub async fn handle_connect(
                                     engine.clone(),
                                     ca,
                                     handshake_timeout,
-                                    Some(WebSocketUpgradeContext {
-                                        transport: ws_transport_context,
+                                    InterceptedClient {
+                                        transport: Some(ws_transport_context),
+                                        slot: None,
                                         peer,
                                         shutdown: ws_shutdown,
-                                    }),
+                                    },
                                 )
                                 .await;
                                 return;
@@ -280,9 +284,17 @@ pub async fn handle_connect(
             }
         };
         tokio::pin!(tunnel);
+        // An opaque tunnel cannot tell when it is idle, so it stops at once. An
+        // intercepted one finishes its requests first.
+        let stop_opaque_tunnel = async {
+            wait_for_shutdown(&mut shutdown).await;
+            if intercepted.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             _ = &mut tunnel => {}
-            _ = wait_for_shutdown(&mut shutdown) => {
+            _ = stop_opaque_tunnel => {
                 tracing::debug!(host=%target.authority, "CONNECT tunnel stopped by shutdown");
             }
         }

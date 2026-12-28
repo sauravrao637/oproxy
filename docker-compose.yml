@@ -104,6 +104,8 @@ services:
       # OPROXY_CONNECT_TIMEOUT_SECS: "10"
       # SOCKS5/TLS handshake phase timeout, seconds. (default: 10)
       # OPROXY_HANDSHAKE_TIMEOUT_SECS: "10"
+      # Close client connections idle this long, seconds; 0 = never. (default: 0)
+      # OPROXY_IDLE_TIMEOUT_SECS: "0"
       # Graceful shutdown: time to drain active connections, seconds. (default: 10)
       # OPROXY_SHUTDOWN_GRACE_SECS: "10"
       # Per-request upstream read timeout has no env var; set timeout_secs in YAML.

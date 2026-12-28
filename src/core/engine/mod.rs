@@ -1185,6 +1185,13 @@ impl ProxyEngine {
         } else {
             match axum::body::to_bytes(req.into_body(), self.max_body_bytes()).await {
                 Ok(b) => (b, None),
+                Err(error) if !is_length_limit(&error) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("The request body did not arrive: {error}"),
+                    )
+                        .into_response();
+                }
                 Err(_) => {
                     return (
                         StatusCode::PAYLOAD_TOO_LARGE,
@@ -1995,6 +2002,11 @@ pub(crate) fn end_of_response(
             latency_ms: start.elapsed().as_millis() as u64,
         },
     }
+}
+
+fn is_length_limit(error: &axum::Error) -> bool {
+    std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source())
+        .any(|e| e.is::<http_body_util::LengthLimitError>())
 }
 
 /// Classify a failed upstream request into a short, actionable cause

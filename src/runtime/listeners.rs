@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::transport::http::{ProxyHttpService, serve_http_connection};
+use crate::transport::idle_timeout::IdleTimeout;
 use crate::transport::lifecycle::wait_for_shutdown;
 use crate::transport::socks5::ProxySocks5Service;
 
@@ -109,6 +110,7 @@ pub(super) fn spawn_http_listener(
     listener: tokio::net::TcpListener,
     http_service: ProxyHttpService,
     shutdown_rx: watch::Receiver<bool>,
+    idle_timeout: Option<Duration>,
     supervisor: &mut RuntimeSupervisor,
 ) {
     let connections = supervisor.connections();
@@ -129,15 +131,16 @@ pub(super) fn spawn_http_listener(
                 }
             };
             tracing::debug!(peer = %peer, "new connection");
-            let Some(conn_permit) = connections.try_acquire("http", Some(peer)) else {
+            let Some(slot) = connections.admit("http", peer).await else {
                 continue;
             };
+            let stream = IdleTimeout::new(stream, idle_timeout);
             let io = hyper_util::rt::TokioIo::new(stream);
             let service = http_service.clone();
             let conn_shutdown = shutdown_rx.clone();
 
-            connections.spawn_connection("http", Some(peer), conn_permit, async move {
-                serve_http_connection(io, service, conn_shutdown, "http", Some(peer)).await;
+            connections.spawn_connection("http", Some(peer), async move {
+                serve_http_connection(io, service, conn_shutdown, "http", Some(peer), slot).await;
             });
         }
     });
@@ -148,6 +151,7 @@ pub(super) fn spawn_https_listener(
     http_service: ProxyHttpService,
     shutdown_rx: watch::Receiver<bool>,
     handshake_timeout: Duration,
+    idle_timeout: Option<Duration>,
     supervisor: &mut RuntimeSupervisor,
 ) {
     let Some((tls_tcp, tls_acceptor)) = tls_listener_state else {
@@ -172,22 +176,32 @@ pub(super) fn spawn_https_listener(
                     continue;
                 }
             };
-            let Some(conn_permit) = connections.try_acquire("https", Some(peer)) else {
+            let Some(slot) = connections.admit("https", peer).await else {
                 continue;
             };
-            match timeout(handshake_timeout, tls_acceptor.accept(tcp_stream)).await {
-                Ok(Ok(tls_stream)) => {
-                    let io = hyper_util::rt::TokioIo::new(tls_stream);
-                    let service = http_service.clone();
-                    let conn_shutdown = shutdown_rx.clone();
-                    connections.spawn_connection("https", Some(peer), conn_permit, async move {
-                        serve_http_connection(io, service, conn_shutdown, "https", Some(peer))
-                            .await;
-                    });
+            let service = http_service.clone();
+            let conn_shutdown = shutdown_rx.clone();
+            let tcp_stream = IdleTimeout::new(tcp_stream, idle_timeout);
+            let handshake = timeout(handshake_timeout, tls_acceptor.accept(tcp_stream));
+            // Handshakes run on their own task, so a slow one delays nobody else.
+            connections.spawn_connection("https", Some(peer), async move {
+                match handshake.await {
+                    Ok(Ok(tls_stream)) => {
+                        let io = hyper_util::rt::TokioIo::new(tls_stream);
+                        serve_http_connection(
+                            io,
+                            service,
+                            conn_shutdown,
+                            "https",
+                            Some(peer),
+                            slot,
+                        )
+                        .await;
+                    }
+                    Ok(Err(e)) => tracing::debug!(error=%e, "HTTPS TLS handshake failed"),
+                    Err(_) => tracing::debug!("HTTPS TLS handshake timed out"),
                 }
-                Ok(Err(e)) => tracing::debug!(error=%e, "HTTPS TLS handshake failed"),
-                Err(_) => tracing::debug!("HTTPS TLS handshake timed out"),
-            }
+            });
         }
     });
 }
@@ -230,6 +244,7 @@ pub fn spawn_socks5_listener(
     listener: Option<tokio::net::TcpListener>,
     service: ProxySocks5Service,
     shutdown_rx: watch::Receiver<bool>,
+    idle_timeout: Option<Duration>,
     supervisor: &mut RuntimeSupervisor,
 ) {
     let Some(socks5_listener) = listener else {
@@ -254,13 +269,16 @@ pub fn spawn_socks5_listener(
                     continue;
                 }
             };
-            let Some(conn_permit) = connections.try_acquire("socks5", Some(peer)) else {
+            let Some(slot) = connections.admit("socks5", peer).await else {
                 continue;
             };
 
+            let stream = IdleTimeout::new(stream, idle_timeout);
             let conn_service = service.clone();
-            connections.spawn_connection("socks5", Some(peer), conn_permit, async move {
-                conn_service.serve_connection(stream, shutdown_rx).await;
+            connections.spawn_connection("socks5", Some(peer), async move {
+                conn_service
+                    .serve_connection(stream, Some(peer), slot, shutdown_rx)
+                    .await;
             });
         }
     });

@@ -169,6 +169,13 @@ async fn assert_intercepted_tls(
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let (client_io, server_io) = tokio::io::duplex(16_384);
+    let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
+    let intercepted_client = crate::transport::tls::InterceptedClient {
+        transport: None,
+        peer: None,
+        slot: None,
+        shutdown,
+    };
     let interceptor = tokio::spawn(crate::transport::tls::mitm_intercept(
         server_io,
         "localhost".into(),
@@ -176,7 +183,7 @@ async fn assert_intercepted_tls(
         engine,
         proxy_ca,
         Duration::from_secs(5),
-        None,
+        intercepted_client,
     ));
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
     let successful = production_clients.unwrap_or(origin_trusted && origin_name == "127.0.0.1");
@@ -334,6 +341,13 @@ async fn downstream_tls_rejects_unknown_ca_and_wrong_hostname_without_capture() 
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let (client, server) = tokio::io::duplex(16_384);
+        let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
+        let intercepted_client = crate::transport::tls::InterceptedClient {
+            transport: None,
+            peer: None,
+            slot: None,
+            shutdown,
+        };
         let interceptor = tokio::spawn(crate::transport::tls::mitm_intercept(
             server,
             "localhost".into(),
@@ -341,7 +355,7 @@ async fn downstream_tls_rejects_unknown_ca_and_wrong_hostname_without_capture() 
             engine,
             ca.clone(),
             Duration::from_secs(5),
-            None,
+            intercepted_client,
         ));
         let name = if trusted {
             "wrong.example"
