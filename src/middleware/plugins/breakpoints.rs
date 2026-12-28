@@ -1,5 +1,7 @@
 use crate::middleware::matcher::{Location, MatchTarget};
-use crate::middleware::{Middleware, MiddlewareAction, RequestContext, ResponseContext};
+use crate::middleware::{
+    Middleware, MiddlewareAction, RequestContext, ResponseContext, full_body_if,
+};
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -344,6 +346,11 @@ impl BreakpointMiddleware {
 impl Middleware for BreakpointMiddleware {
     fn name(&self) -> &str {
         "BreakpointMiddleware"
+    }
+
+    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
+        // Calls are held message by message, or by their headers alone.
+        full_body_if(head, |_| false)
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

@@ -11,8 +11,8 @@
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
     InterceptedResponse, Middleware, MiddlewareAction, RequestContext, ResponseContext,
-    append_header, path_of, remove_header, remove_query_param, set_header, set_query_param,
-    split_path_query,
+    append_header, full_body_if, path_of, remove_header, remove_query_param, set_header,
+    set_query_param, split_path_query,
 };
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 use async_trait::async_trait;
@@ -187,6 +187,14 @@ pub type SharedRuleSets = Arc<RwLock<Vec<RewriteRuleSet>>>;
 
 // ── Middleware ────────────────────────────────────────────────────────────────
 
+impl RewriteRuleSet {
+    fn changes_body(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|action| matches!(action, RewriteAction::ReplaceBody { .. }))
+    }
+}
+
 pub struct UnifiedRewriteMiddleware {
     pub rules: SharedRuleSets,
 }
@@ -203,6 +211,16 @@ impl UnifiedRewriteMiddleware {
 impl Middleware for UnifiedRewriteMiddleware {
     fn name(&self) -> &str {
         "UnifiedRewriteMiddleware"
+    }
+
+    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
+        full_body_if(head, |target| match self.rules.try_read() {
+            Ok(rules) => rules
+                .iter()
+                .any(|rule| rule.enabled && rule.location.matches(target) && rule.changes_body()),
+            // They are being edited right now, so assume that one applies.
+            Err(_) => true,
+        })
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
@@ -1015,5 +1033,43 @@ mod tests {
         let replaced = pattern.replace_in_body(&body, "GIF").unwrap();
         assert_eq!(&replaced[..], &[0x89, b'G', b'I', b'F', 0xff]);
         assert!(pattern.replace_in_body(&replaced, "GIF").is_none());
+    }
+
+    #[test]
+    fn grpc_calls_wait_for_their_body_only_if_a_rule_changes_it() {
+        use crate::core::forward::BodyHint;
+        let mut call = RequestContext {
+            uri: "/echo.Echo/Chat".into(),
+            ..Default::default()
+        };
+        call.headers.insert("content-type", "application/grpc");
+        let hint = |action, path: &str, enabled| {
+            let rule = RewriteRuleSet {
+                id: "r".into(),
+                name: "r".into(),
+                enabled,
+                location: Location {
+                    path: Some(path.into()),
+                    ..Default::default()
+                },
+                applies_to: AppliesTo::Both,
+                actions: vec![action],
+            };
+            UnifiedRewriteMiddleware::new(vec![rule]).body_hint(&call)
+        };
+        let replace = || RewriteAction::ReplaceBody {
+            pattern: CompiledPattern::new("a"),
+            replacement: "b".into(),
+        };
+        let header = RewriteAction::RemoveHeader { name: "x".into() };
+
+        assert_eq!(hint(replace(), "/echo*", true), BodyHint::FullBody);
+        for streamed in [
+            hint(replace(), "/echo*", false),
+            hint(replace(), "/other", true),
+            hint(header, "/echo*", true),
+        ] {
+            assert!(matches!(streamed, BodyHint::StreamingInspect { .. }));
+        }
     }
 }

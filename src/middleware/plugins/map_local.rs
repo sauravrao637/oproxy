@@ -12,7 +12,9 @@
 //! absolute paths work as before for backward compatibility.
 
 use crate::middleware::matcher::{Location, MatchTarget};
-use crate::middleware::{InterceptedResponse, Middleware, MiddlewareAction, RequestContext};
+use crate::middleware::{
+    InterceptedResponse, Middleware, MiddlewareAction, RequestContext, full_body_if,
+};
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -181,6 +183,16 @@ fn map_local_error(message: String) -> InterceptedResponse {
 impl Middleware for MapLocalMiddleware {
     fn name(&self) -> &str {
         "MapLocalMiddleware"
+    }
+
+    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
+        full_body_if(head, |target| match self.rules.try_read() {
+            Ok(rules) => rules
+                .iter()
+                .any(|rule| rule.enabled && rule.location.matches(target)),
+            // They are being edited right now, so assume that one applies.
+            Err(_) => true,
+        })
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

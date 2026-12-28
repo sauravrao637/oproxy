@@ -18,7 +18,14 @@ pub(crate) fn is_text(body: &[u8], headers: &HeaderMap) -> bool {
     body.is_empty()
         || !(is_content_encoded(headers)
             || is_binary_content_type(&content_type_of(headers))
+            || is_held_grpc_message(headers)
             || body.contains(&0))
+}
+
+/// A gRPC message held by a breakpoint comes without its frame and can look like
+/// text, but it holds the lengths of its fields, so editing it as text breaks it.
+fn is_held_grpc_message(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-oproxy-grpc-direction") && !content_type_of(headers).contains("json")
 }
 
 /// The body as text, if nothing is lost by treating it that way.
@@ -78,6 +85,22 @@ mod tests {
     fn ordinary_text_stays_readable() {
         let (text, encoding) = encode("h\u{e9}llo".as_bytes(), &headers(&[]));
         assert_eq!((text.as_str(), encoding), ("h\u{e9}llo", None));
+    }
+
+    #[test]
+    fn held_grpc_messages_are_not_offered_as_text() {
+        let held = |mime| {
+            headers(&[
+                ("content-type", mime),
+                ("x-oproxy-grpc-direction", "request"),
+            ])
+        };
+        let message = b"\x0a\x05third";
+        assert_eq!(
+            encode(message, &held("application/grpc")).1.as_deref(),
+            Some(BASE64)
+        );
+        assert_eq!(encode(b"{}", &held("application/grpc+json")).1, None);
     }
 
     #[test]

@@ -4,7 +4,7 @@ mod dependency_tests;
 use crate::core::forward::{ProtocolContext, WireProtocol};
 use crate::middleware::chain::MiddlewareChain;
 use crate::middleware::{
-    MiddlewareAction, RequestContext, ResponseContext, header_value, remove_header,
+    MiddlewareAction, RequestContext, ResponseContext, StreamEnd, header_value, remove_header,
 };
 use crate::session::{FlowStage, FlowTargetSource, InspectionMetrics, RequestFlowEvent};
 use bytes::Bytes;
@@ -49,8 +49,10 @@ use std::time::Instant;
 use tracing::{debug, info, instrument};
 
 use crate::core::decompression::decoded_response_body;
-use http_body_util::{BodyExt as _, Full};
-use std::future::ready;
+use http_body::Frame;
+use http_body_util::StreamBody;
+pub(crate) use upstream_body::UpstreamBody;
+use upstream_body::{body_with_trailers, to_http_trailers};
 
 /// Downstream connection/stream identity captured at request entry,
 /// bundled so it can be threaded through the streaming path in one argument.
@@ -237,6 +239,7 @@ struct RequestHead {
     protocol_context: ProtocolContext,
 }
 
+mod upstream_body;
 mod wire;
 use wire::{
     display_request_uri, infer_application_protocol, infer_body_mode, request_scheme,
@@ -1369,14 +1372,19 @@ impl ProxyEngine {
                     let expected_total = (content_length > 0).then_some(content_length as usize);
                     let engine = self.clone();
                     let body_start = Instant::now();
-                    let stream_body = axum::body::Body::from_stream(async_stream::stream! {
+                    let stream_body = Body::new(StreamBody::new(async_stream::stream! {
                         let mut terminal_guard = terminal_guard;
                         let mut res_ctx = res_ctx;
-                        let mut r = res;
+                        let mut upstream = UpstreamBody::new(res);
                         let mut retained: Vec<u8> = Vec::new();
                         let mut total_bytes: usize = 0;
                         let mut recorded_terminal = false;
-                        while let Ok(Some(chunk)) = r.chunk().await {
+                        let failure = loop {
+                            let chunk = match upstream.chunk().await {
+                                Ok(Some(chunk)) => chunk,
+                                Ok(None) => break None,
+                                Err(error) => break Some(error),
+                            };
                             total_bytes += chunk.len();
                             if retained.len() < max_retained {
                                 let remaining = max_retained - retained.len();
@@ -1398,28 +1406,56 @@ impl ProxyEngine {
                                 }
                                 recorded_terminal = true;
                             }
-                            yield Ok::<_, reqwest::Error>(chunk);
-                        }
+                            yield Ok::<_, reqwest::Error>(Frame::data(chunk));
+                        };
                         if !recorded_terminal {
                             res_ctx.body_ms = body_start.elapsed().as_millis() as u64;
                             res_ctx.body = Bytes::from(retained);
-                            res_ctx.push_flow(RequestFlowEvent::Completed {
-                                status: res_ctx.status,
-                                latency_ms: start.elapsed().as_millis() as u64,
-                            });
+                            res_ctx.push_flow(end_of_response(&failure, res_ctx.status, start));
                             engine.record_streamed_response(res_ctx, total_bytes).await;
                             if let Some(guard) = terminal_guard.as_mut() {
                                 guard.disarm();
                             }
                         }
-                    });
+                        match failure {
+                            Some(error) => yield Err(error),
+                            None => {
+                                let trailers = upstream.into_trailers();
+                                if !trailers.is_empty() {
+                                    yield Ok(Frame::trailers(to_http_trailers(&trailers)));
+                                }
+                            }
+                        }
+                    }));
                     return builder
                         .body(stream_body)
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
 
                 let body_start = Instant::now();
-                let res_bytes = res.bytes().await.unwrap_or_default();
+                let (res_bytes, trailers) = match UpstreamBody::new(res).collect().await {
+                    Ok(complete) => complete,
+                    Err(error) => {
+                        let response = self
+                            .record_forward_failure(
+                                &error,
+                                RequestMetadata {
+                                    uri: &display_uri,
+                                    host: &host,
+                                    method: &req_method,
+                                },
+                                upstream.session_id,
+                                upstream.protocol_context,
+                                ttfb_ms,
+                                req_ctx.take_flow(),
+                            )
+                            .await;
+                        if let Some(guard) = terminal_guard.as_mut() {
+                            guard.disarm();
+                        }
+                        return response;
+                    }
+                };
                 let body_ms = body_start.elapsed().as_millis() as u64;
 
                 // Decompress gzip/deflate if the upstream ignored our stripped Accept-Encoding.
@@ -1432,6 +1468,7 @@ impl ProxyEngine {
                     status,
                     headers: res_headers,
                     body: res_body,
+                    trailers,
                     request_uri: display_uri.clone(),
                     session_id: upstream.session_id,
                     ttfb_ms,
@@ -1494,35 +1531,9 @@ impl ProxyEngine {
 
                 let builder = self.response_builder(&res_ctx);
 
-                // gRPC over HTTP/2 requires the response to end with a HEADERS frame
-                // (trailers) carrying `grpc-status`, NOT with DATA+END_STREAM.  reqwest
-                // silently discards upstream trailer frames, so we synthesise
-                // `grpc-status: 0` for HTTP 200 gRPC responses.  Non-200 statuses are
-                // left as plain bodies (the client already sees an error from the status
-                // code).  TODO: surface the actual upstream grpc-status once reqwest
-                // exposes trailer access (tracked upstream issue).
-                let is_grpc = content_type.starts_with("application/grpc");
-                if is_grpc && res_ctx.status == 200 {
-                    let mut grpc_trailers = axum::http::HeaderMap::new();
-                    grpc_trailers.insert(
-                        axum::http::header::HeaderName::from_static("grpc-status"),
-                        axum::http::header::HeaderValue::from_static("0"),
-                    );
-                    let body_with_trailers =
-                        Full::new(res_ctx.body).with_trailers(ready(Some(Ok::<
-                            _,
-                            std::convert::Infallible,
-                        >(
-                            grpc_trailers
-                        ))));
-                    builder
-                        .body(Body::new(body_with_trailers))
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-                } else {
-                    builder
-                        .body(Body::from(res_ctx.body))
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-                }
+                builder
+                    .body(body_with_trailers(res_ctx.body, &res_ctx.trailers))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
             }
             Err(error) => {
                 let response = self
@@ -1737,11 +1748,11 @@ impl ProxyEngine {
                     // `res.bytes()` first and checking the size afterwards would
                     // let a hostile upstream exhaust memory before the check runs.
                     let max = self.max_body_bytes();
-                    let mut res = res;
+                    let mut upstream = UpstreamBody::new(res);
                     let mut raw: Vec<u8> =
                         Vec::with_capacity(content_length.unwrap_or(0).min(64 * 1024) as usize);
                     let mut too_large = false;
-                    while let Ok(Some(chunk)) = res.chunk().await {
+                    while let Ok(Some(chunk)) = upstream.chunk().await {
                         if raw.len() + chunk.len() > max {
                             too_large = true;
                             break;
@@ -1750,6 +1761,7 @@ impl ProxyEngine {
                     }
                     if !too_large {
                         let raw = Bytes::from(raw);
+                        res_ctx.trailers = upstream.into_trailers();
                         let decoded = decoded_response_body(&mut res_ctx.headers, &raw);
                         res_ctx.body = decoded.clone();
                         res_ctx.body_ms = body_start.elapsed().as_millis() as u64;
@@ -1764,8 +1776,12 @@ impl ProxyEngine {
                             obs.on_response_head(&res_ctx, start).await;
                             let _ = obs.on_chunk(decoded.clone()).await;
                         }
+                        let end = StreamEnd {
+                            trailers: &res_ctx.trailers,
+                            error: None,
+                        };
                         for obs in observers {
-                            obs.finish().await;
+                            obs.finish(&end).await;
                         }
                         if let Some(guard) = terminal_guard.as_mut() {
                             guard.disarm();
@@ -1773,7 +1789,7 @@ impl ProxyEngine {
 
                         let builder = self.response_builder(&res_ctx);
                         return builder
-                            .body(Body::from(decoded))
+                            .body(body_with_trailers(decoded, &res_ctx.trailers))
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
                     let message = format!(
@@ -1827,12 +1843,33 @@ impl ProxyEngine {
                     "Streaming request completed"
                 );
 
+                let mut upstream = UpstreamBody::new(res);
                 let builder = self.response_builder(&res_ctx);
-                let stream_body = axum::body::Body::from_stream(async_stream::stream! {
+                if upstream.is_finished() {
+                    let observers = std::mem::take(&mut *observers_arc.lock().await);
+                    let end = StreamEnd {
+                        trailers: &crate::middleware::HeaderMap::new(),
+                        error: None,
+                    };
+                    for obs in observers {
+                        obs.finish(&end).await;
+                    }
+                    if let Some(guard) = terminal_guard.as_mut() {
+                        guard.disarm();
+                    }
+                    return builder
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                let stream_body = Body::new(StreamBody::new(async_stream::stream! {
                     let mut terminal_guard = terminal_guard;
-                    let mut r = res;
                     let observers_arc = observers_arc;
-                    while let Ok(Some(chunk)) = r.chunk().await {
+                    let failure = loop {
+                        let chunk = match upstream.chunk().await {
+                            Ok(Some(chunk)) => chunk,
+                            Ok(None) => break None,
+                            Err(error) => break Some(error),
+                        };
                         let mut next = Some(chunk);
                         {
                             // Lock held across on_chunk: a paused frame breakpoint
@@ -1847,19 +1884,31 @@ impl ProxyEngine {
                         if let Some(bytes) = next
                             && !bytes.is_empty()
                         {
-                            yield Ok::<_, reqwest::Error>(bytes);
+                            yield Ok::<_, reqwest::Error>(Frame::data(bytes));
                         }
-                    }
+                    };
+                    let trailers = upstream.into_trailers();
                     // Response complete: take the observers out (a still-running
                     // request stream then sees an empty set) and finalize.
                     let observers = std::mem::take(&mut *observers_arc.lock().await);
+                    let end = StreamEnd {
+                        trailers: &trailers,
+                        error: failure.as_ref().map(ToString::to_string),
+                    };
                     for obs in observers {
-                        obs.finish().await;
+                        obs.finish(&end).await;
                     }
                     if let Some(guard) = terminal_guard.as_mut() {
                         guard.disarm();
                     }
-                });
+                    match failure {
+                        Some(error) => yield Err(error),
+                        None if !trailers.is_empty() => {
+                            yield Ok(Frame::trailers(to_http_trailers(&trailers)));
+                        }
+                        None => {}
+                    }
+                }));
                 builder
                     .body(stream_body)
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -1885,6 +1934,24 @@ impl ProxyEngine {
                 response
             }
         }
+    }
+}
+
+/// The last entry of a session's flow: how its response ended.
+pub(crate) fn end_of_response(
+    failure: &Option<impl std::fmt::Display>,
+    status: u16,
+    start: Instant,
+) -> RequestFlowEvent {
+    match failure {
+        Some(error) => RequestFlowEvent::Failed {
+            stage: FlowStage::Forwarding,
+            message: format!("The upstream response broke off: {error}"),
+        },
+        None => RequestFlowEvent::Completed {
+            status,
+            latency_ms: start.elapsed().as_millis() as u64,
+        },
     }
 }
 

@@ -254,14 +254,20 @@ impl SessionEvent {
                 frame.payload_text.as_ref().map_or(0, String::len)
                     + frame.payload_hex.as_ref().map_or(0, String::len)
             }
+            // Kept here and in the inspector data.
+            SessionEvent::GrpcMessage { message, .. } => message.length as usize * 2,
             _ => 0,
         }
     }
 
     fn clear_retained_body(&mut self) {
-        if let SessionEvent::WsFrame { frame } = self {
-            frame.payload_text = None;
-            frame.payload_hex = None;
+        match self {
+            SessionEvent::WsFrame { frame } => {
+                frame.payload_text = None;
+                frame.payload_hex = None;
+            }
+            SessionEvent::GrpcMessage { message, .. } => message.fields.clear(),
+            _ => {}
         }
     }
 }
@@ -288,6 +294,15 @@ pub struct InspectorData {
     pub jwt: Option<JwtInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grpc: Option<GrpcInfo>,
+}
+
+impl From<GrpcInfo> for InspectorData {
+    fn from(call: GrpcInfo) -> Self {
+        Self {
+            grpc: Some(call),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -382,6 +397,19 @@ enum WriteOp {
     AppendEvent {
         id: String,
         event: SessionEvent,
+    },
+    AppendGrpcMessage {
+        id: String,
+        message: GrpcMessage,
+    },
+    RecordGrpcStatus {
+        id: String,
+        status: Option<String>,
+        message: Option<String>,
+    },
+    RecordRequestBody {
+        id: String,
+        body: bytes::Bytes,
     },
     Annotate {
         id: String,
@@ -534,6 +562,31 @@ impl SessionManager {
         });
     }
 
+    /// Adds a message to a recorded gRPC call. Other sessions stay as they are.
+    pub fn append_grpc_message(&self, id: &str, message: GrpcMessage) {
+        self.enqueue(WriteOp::AppendGrpcMessage {
+            id: id.to_string(),
+            message,
+        });
+    }
+
+    /// Records how a gRPC call ended, as its trailers or headers say.
+    pub fn record_grpc_status(&self, id: &str, headers: &crate::middleware::HeaderMap) {
+        self.enqueue(WriteOp::RecordGrpcStatus {
+            id: id.to_string(),
+            status: headers.get("grpc-status").cloned(),
+            message: headers.get("grpc-message").cloned(),
+        });
+    }
+
+    /// Fills in the body of a request that was recorded before it arrived.
+    pub fn record_request_body(&self, id: &str, body: bytes::Bytes) {
+        self.enqueue(WriteOp::RecordRequestBody {
+            id: id.to_string(),
+            body,
+        });
+    }
+
     pub fn clear_sessions(&self) {
         self.enqueue(WriteOp::ClearSessions);
     }
@@ -649,6 +702,13 @@ impl SessionManager {
         for event in &mut exchange.events {
             event.clear_retained_body();
         }
+        if let Some(grpc) = exchange
+            .inspector_data
+            .as_mut()
+            .and_then(|d| d.grpc.as_mut())
+        {
+            grpc.messages.iter_mut().for_each(|m| m.fields.clear());
+        }
     }
 }
 
@@ -673,6 +733,9 @@ pub trait ExchangeRecorder: Send + Sync {
     fn import_sessions(&self, exchanges: Vec<Exchange>);
     fn append_ws_frame(&self, id: &str, frame: WsFrame);
     fn append_event(&self, id: &str, event: SessionEvent);
+    fn append_grpc_message(&self, id: &str, message: GrpcMessage);
+    fn record_grpc_status(&self, id: &str, headers: &crate::middleware::HeaderMap);
+    fn record_request_body(&self, id: &str, body: bytes::Bytes);
     fn clear_sessions(&self);
     fn update_inspector_data(&self, id: &str, data: InspectorData);
     fn mark_paused(&self, id: &str);
@@ -735,6 +798,15 @@ impl ExchangeRecorder for SessionManager {
     }
     fn append_event(&self, id: &str, event: SessionEvent) {
         self.append_event(id, event)
+    }
+    fn append_grpc_message(&self, id: &str, message: GrpcMessage) {
+        self.append_grpc_message(id, message)
+    }
+    fn record_grpc_status(&self, id: &str, headers: &crate::middleware::HeaderMap) {
+        self.record_grpc_status(id, headers)
+    }
+    fn record_request_body(&self, id: &str, body: bytes::Bytes) {
+        self.record_request_body(id, body)
     }
     fn clear_sessions(&self) {
         self.clear_sessions()
@@ -860,6 +932,34 @@ impl SessionStore<'_> {
             });
             exchange.ws_frames.push(frame);
             self.body_bytes += added;
+        }
+        self.enforce_body_budget(&mut exchanges);
+    }
+
+    fn with_grpc(&self, id: &str, update: impl FnOnce(&mut GrpcInfo)) -> bool {
+        let mut exchanges = write_lock(self.exchanges);
+        let grpc = exchanges
+            .get_mut(id)
+            .and_then(|exchange| exchange.inspector_data.as_mut()?.grpc.as_mut());
+        grpc.map(update).is_some()
+    }
+
+    fn append_grpc_message(&mut self, id: &str, message: GrpcMessage) {
+        if self.with_grpc(id, |grpc| grpc.messages.push(message.clone())) {
+            let direction = message.direction.clone();
+            self.append_event(id, SessionEvent::GrpcMessage { direction, message });
+        }
+    }
+
+    fn record_request_body(&mut self, id: &str, body: bytes::Bytes) {
+        let mut exchanges = write_lock(self.exchanges);
+        if let Some(exchange) = exchanges.get_mut(id) {
+            self.body_bytes += body.len();
+            self.body_bytes -= exchange.request.body.len();
+            if let Some(metrics) = &mut exchange.metrics {
+                metrics.request_size_bytes = body.len();
+            }
+            exchange.request.body = body;
         }
         self.enforce_body_budget(&mut exchanges);
     }
@@ -1015,6 +1115,28 @@ fn process_write_op(
         WriteOp::ClearSessions => {
             store.clear();
             publish_change(change_tx, None, SessionChangeKind::SessionsCleared);
+        }
+
+        WriteOp::AppendGrpcMessage { id, message } => {
+            store.append_grpc_message(&id, message);
+            publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
+        }
+
+        WriteOp::RecordGrpcStatus {
+            id,
+            status,
+            message,
+        } => {
+            store.with_grpc(&id, |grpc| {
+                grpc.grpc_status = status;
+                grpc.grpc_status_message = message;
+            });
+            publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
+        }
+
+        WriteOp::RecordRequestBody { id, body } => {
+            store.record_request_body(&id, body);
+            publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
         }
 
         WriteOp::UpdateInspectorData { id, data } => {

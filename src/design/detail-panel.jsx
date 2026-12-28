@@ -592,6 +592,22 @@ function JwtInspectorPanel({ i }) {
   );
 }
 
+const GRPC_STATUS = [
+  'OK', 'CANCELLED', 'UNKNOWN', 'INVALID_ARGUMENT', 'DEADLINE_EXCEEDED', 'NOT_FOUND', 'ALREADY_EXISTS',
+  'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'FAILED_PRECONDITION', 'ABORTED', 'OUT_OF_RANGE',
+  'UNIMPLEMENTED', 'INTERNAL', 'UNAVAILABLE', 'DATA_LOSS', 'UNAUTHENTICATED',
+];
+
+/** A call can fail with HTTP 200, so its own status is what counts. */
+function grpcResult({ status, statusMessage }) {
+  if (status == null) return 'not reported';
+  let message = statusMessage || '';
+  try { message = decodeURIComponent(message); } catch { /* not percent-encoded */ }
+  return `${GRPC_STATUS[status] || 'unknown code'} (${status})${message && `: ${message}`}`;
+}
+
+window.grpcResult = grpcResult;
+
 function InspectorTab({ s, raw }) {
   const i = raw ? s.inspector : redactJsonValue(s.inspector);
   if (!i) {
@@ -634,6 +650,8 @@ function InspectorTab({ s, raw }) {
               <div className="k">Encoding</div><div className="v">application/grpc+proto</div>
               <div className="k">Messages</div>
               <div className="v">{i.reqCount} sent ↑ · {i.resCount} received ↓</div>
+              <div className="k">Result</div>
+              <div className={'v' + (i.status && i.status !== '0' ? ' grpc-failed' : '')}>{grpcResult(i)}</div>
             </div>
           </div>
         </div>

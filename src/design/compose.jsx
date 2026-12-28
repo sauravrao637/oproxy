@@ -480,7 +480,9 @@ function ComposeSurface({ incomingRequest }) {
       updateActive({
         response: {
           status: data.status || res.status,
-          statusText: data.statusText || data.status_text || res.statusText || '',
+          statusText: data.headers?.['grpc-status']
+            ? `· gRPC ${window.grpcResult({ status: data.headers['grpc-status'], statusMessage: data.headers['grpc-message'] })}`
+            : data.statusText || data.status_text || res.statusText || '',
           timeMs: Math.round(performance.now() - started),
           size: data.body ? String(data.body).length : JSON.stringify(data.frames || []).length,
           body: data.error || data.body || '',

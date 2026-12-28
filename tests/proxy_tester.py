@@ -24,6 +24,7 @@ make. Also read from the OPROXY_ADMIN_TOKEN env var.
 """
 
 import os
+import queue
 import sys
 import subprocess
 import tempfile
@@ -1070,10 +1071,15 @@ message EchoResponse {
 
         class EchoServicer(echo_pb2_grpc.EchoServiceServicer):
             def UnaryEcho(self, request, context):
+                context.set_trailing_metadata((("x-trace", "kept"),))
+                if request.message == "missing":
+                    context.abort(grpc.StatusCode.NOT_FOUND, "no such thing")
                 return echo_pb2.EchoResponse(message=request.message)
             def ServerStreamingEcho(self, request, context):
                 for _ in range(3):
                     yield echo_pb2.EchoResponse(message=request.message)
+                if request.message == "breaks":
+                    context.abort(grpc.StatusCode.INTERNAL, "broke midway")
             def ClientStreamingEcho(self, request_iterator, context):
                 msgs = [req.message for req in request_iterator]
                 return echo_pb2.EchoResponse(message=",".join(msgs))
@@ -1579,6 +1585,38 @@ def test_grpc(proxy_url, target_host, target_port, timeout, verbose=False,
             msgs = [r.message for r in bidi_responses]
             assert msgs == ["hello", "world"], f"bidi mismatch: {msgs}"
 
+            # A conversation: send the next message only after an answer. A proxy
+            # that waits for the whole request first never gets there.
+            outbox = queue.Queue()
+            answers = stub.BidirectionalStreamingEcho(iter(outbox.get, None), timeout=timeout)
+            for text in ("one", "two", "three"):
+                outbox.put(echo_pb2.EchoRequest(message=text))
+                assert next(answers).message == text, f"no live answer to {text}"
+            outbox.put(None)
+            assert list(answers) == [], "unexpected extra answers"
+
+            # The result of a call follows its body.
+            _, call = stub.UnaryEcho.with_call(req, timeout=timeout)
+            assert ("x-trace", "kept") in call.trailing_metadata(), "trailers were lost"
+            failures = [
+                ("missing", 0, grpc.StatusCode.NOT_FOUND, "no such thing"),
+                ("breaks", 3, grpc.StatusCode.INTERNAL, "broke midway"),
+            ]
+            for text, expected_count, code, details in failures:
+                request = echo_pb2.EchoRequest(message=text)
+                received = 0
+                try:
+                    if expected_count:
+                        for _ in stub.ServerStreamingEcho(request, timeout=timeout):
+                            received += 1
+                    else:
+                        stub.UnaryEcho(request, timeout=timeout)
+                    raise AssertionError(f"{text}: the call's error was hidden")
+                except grpc.RpcError as error:
+                    assert (error.code(), error.details()) == (code, details), (
+                        f"{text}: got {error.code()} {error.details()}")
+                assert received == expected_count, f"{text}: {received} answers"
+
         if session_admin_proxy:
             def matches(exchange):
                 req = exchange.get('request') or {}
@@ -1598,7 +1636,33 @@ def test_grpc(proxy_url, target_host, target_port, timeout, verbose=False,
 
             _wait_for_recorded_session(session_admin_proxy, matches, timeout, include_bodies=True)
 
-        print("[PASS] gRPC (unary, server streaming, client streaming, bidirectional)")
+            def recorded_failure(exchange):
+                info = (exchange.get('inspector_data') or {}).get('grpc') or {}
+                directions = [m['direction'] for m in info.get('messages') or []]
+                return (
+                    matches(exchange)
+                    and info.get('grpc_status') == '13'
+                    and info.get('grpc_status_message') == 'broke midway'
+                    and directions == ['request'] + ['response'] * 3
+                )
+
+            _wait_for_recorded_session(
+                session_admin_proxy, recorded_failure, timeout, include_bodies=True)
+
+            # Compose and Replay make the same call themselves.
+            for text, status in (("hello", "0"), ("missing", "5")):
+                message = echo_pb2.EchoRequest(message=text).SerializeToString()
+                answer = _admin_request(
+                    session_admin_proxy, "POST", "/admin/forward", timeout,
+                    json={
+                        "kind": "grpc", "method": "POST",
+                        "url": f"https://{target}/echo.EchoService/UnaryEcho",
+                        "body": base64.b64encode(message).decode(), "body_encoding": "base64",
+                    })
+                assert answer.status_code == 200, f"composed call failed: {answer.text}"
+                assert answer.json()["headers"].get("grpc-status") == status, answer.text
+
+        print("[PASS] gRPC (unary, streaming, live conversation, errors and trailers)")
         return True
     except Exception as e:
         print(f"[FAIL] gRPC: {e}")

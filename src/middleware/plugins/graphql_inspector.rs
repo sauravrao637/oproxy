@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use graphql_parser::query::{Definition, OperationDefinition, parse_query};
 
-use crate::middleware::{Middleware, MiddlewareAction, RequestContext};
+use crate::middleware::{Middleware, MiddlewareAction, RequestContext, full_body_if};
 use crate::session::GraphQLInfo;
 
 pub struct GraphQLInspectorMiddleware;
@@ -72,6 +72,10 @@ impl GraphQLInspectorMiddleware {
 impl Middleware for GraphQLInspectorMiddleware {
     fn name(&self) -> &str {
         "GraphQLInspectorMiddleware"
+    }
+
+    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
+        full_body_if(head, |_| false)
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

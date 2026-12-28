@@ -12,15 +12,16 @@ use tokio_tungstenite::{
 };
 
 use crate::AppState;
-use crate::core::engine::is_binary_content_type;
+use crate::core::engine::{UpstreamBody, is_binary_content_type};
 use crate::core::forward::{
     ApplicationProtocol, BodyMode, ProtocolContext, WireProtocol, encode_grpc_frame,
 };
-use crate::middleware::{RequestContext, ResponseContext};
-use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
-use crate::session::{
-    GrpcMessage, InspectionMetrics, SessionEvent, SessionSource, WsDirection, WsFrame,
+use crate::middleware::plugins::grpc_inspector::{
+    GrpcFrameSplitter, GrpcInspectorMiddleware, grpc_result,
 };
+use crate::middleware::{HeaderMap, RequestContext, ResponseContext};
+use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
+use crate::session::{InspectionMetrics, SessionSource, WsDirection, WsFrame};
 
 use super::admin_egress_policy_response;
 
@@ -321,13 +322,11 @@ pub(super) async fn forward_http_exchange(
             .await;
     }
     if is_grpc {
-        state.api_handler.session_manager.append_event(
-            &session_id,
-            SessionEvent::GrpcMessage {
-                direction: "request".to_string(),
-                message: grpc_message("request", false, body_bytes.len().saturating_sub(5) as u32),
-            },
-        );
+        let call = GrpcInspectorMiddleware::describe_call(&display_uri, &body_bytes);
+        state
+            .api_handler
+            .session_manager
+            .update_inspector_data(&session_id, call.into());
     }
 
     // Run request middleware before resolving the destination unless the caller
@@ -433,33 +432,41 @@ pub(super) async fn forward_http_exchange(
     {
         builder = builder.header("content-type", "application/grpc+proto");
     }
+    if is_grpc && !req.headers.keys().any(|k| k.eq_ignore_ascii_case("te")) {
+        // Servers reject calls from clients that do not announce this.
+        builder = builder.header("te", "trailers");
+    }
     if is_grpc || !body_bytes.is_empty() {
         builder = builder.body(body_bytes.clone());
     }
 
     let t0 = std::time::Instant::now();
-    match builder.send().await {
-        Ok(res) => {
-            let ttfb_ms = t0.elapsed().as_millis() as u64;
-            let status = res.status().as_u16();
-            let upstream_protocol = crate::core::engine::protocol_label(res.version()).to_string();
+    let answer = async {
+        let head = builder.send().await?;
+        let ttfb_ms = t0.elapsed().as_millis() as u64;
+        let head_only = (head.status(), head.version(), head.headers().clone());
+        let (body, trailers) = UpstreamBody::new(head).collect().await?;
+        Ok::<_, reqwest::Error>((head_only, ttfb_ms, body, trailers))
+    };
+    match answer.await {
+        Ok(((status, version, headers), ttfb_ms, bytes, trailers)) => {
+            let status = status.as_u16();
+            let upstream_protocol = crate::core::engine::protocol_label(version).to_string();
             let mut res_headers: HashMap<String, String> = HashMap::new();
-            for (k, v) in res.headers() {
+            for (k, v) in &headers {
                 res_headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
             }
             let content_type = res_headers.get("content-type").cloned().unwrap_or_default();
-            let bytes = res.bytes().await.unwrap_or_default();
             if is_grpc {
-                for (compressed, payload_len) in decode_grpc_message_lengths(&bytes) {
-                    state.api_handler.session_manager.append_event(
-                        &session_id,
-                        SessionEvent::GrpcMessage {
-                            direction: "response".to_string(),
-                            message: grpc_message("response", compressed, payload_len),
-                        },
-                    );
+                let sessions = &state.api_handler.session_manager;
+                for message in GrpcInspectorMiddleware::messages_in("response", &bytes) {
+                    sessions.append_grpc_message(&session_id, message);
                 }
+                let head = HeaderMap::from(res_headers.clone());
+                sessions.record_grpc_status(&session_id, grpc_result(&head, &trailers));
             }
+            // Compose has no separate place for trailers.
+            res_headers.extend(HashMap::from(trailers));
             let body_ms = t0.elapsed().as_millis() as u64 - ttfb_ms;
             let (body, is_binary) = if is_binary_content_type(&content_type) {
                 (
@@ -950,37 +957,8 @@ fn protocol_response(ctx: ProtocolContext) -> ForwardProtocolResp {
 /// does. A bare protobuf message never starts with 0 or 1, so typed payloads are
 /// not mistaken for frames.
 fn is_grpc_framed(bytes: &[u8]) -> bool {
-    let framed: usize = decode_grpc_message_lengths(bytes)
-        .iter()
-        .map(|(_, len)| 5 + *len as usize)
-        .sum();
-    bytes.first().is_some_and(|flag| *flag <= 1) && framed == bytes.len()
-}
-
-fn decode_grpc_message_lengths(bytes: &[u8]) -> Vec<(bool, u32)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 5 <= bytes.len() {
-        let compressed = bytes[i] != 0;
-        let len = u32::from_be_bytes([bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4]]);
-        i += 5;
-        let end = i.saturating_add(len as usize);
-        if end > bytes.len() {
-            break;
-        }
-        out.push((compressed, len));
-        i = end;
-    }
-    out
-}
-
-fn grpc_message(direction: &str, compressed: bool, length: u32) -> GrpcMessage {
-    GrpcMessage {
-        direction: direction.to_string(),
-        compressed,
-        length,
-        fields: Vec::new(),
-    }
+    let mut splitter = GrpcFrameSplitter::new();
+    !splitter.push(bytes).is_empty() && splitter.is_between_messages()
 }
 
 fn ws_url_to_http(url: &reqwest::Url) -> Result<reqwest::Url, String> {
@@ -1068,34 +1046,6 @@ fn record_ws_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn grpc_frame_round_trips_message_lengths() {
-        let mut body = encode_grpc_frame(false, b"hello");
-        body.extend_from_slice(&encode_grpc_frame(true, b"world!"));
-
-        assert_eq!(
-            decode_grpc_message_lengths(&body),
-            vec![(false, 5), (true, 6)]
-        );
-    }
-
-    #[test]
-    fn grpc_frame_decoder_ignores_truncated_tail() {
-        let mut body = encode_grpc_frame(false, b"ok");
-        body.extend_from_slice(&[0, 0, 0, 0, 8, b'p']);
-
-        assert_eq!(decode_grpc_message_lengths(&body), vec![(false, 2)]);
-    }
-
-    #[test]
-    fn grpc_message_carries_direction_in_event_payload() {
-        let message = grpc_message("response", true, 42);
-
-        assert_eq!(message.direction, "response");
-        assert!(message.compressed);
-        assert_eq!(message.length, 42);
-    }
 
     #[test]
     fn websocket_policy_url_translates_ws_schemes() {

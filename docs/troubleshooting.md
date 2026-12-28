@@ -130,3 +130,11 @@ Run tests:
 RUSTFLAGS="-D warnings" cargo test
 cargo xtask build-ui
 ```
+
+## A gRPC Conversation Hangs
+
+oproxy passes gRPC messages on as they arrive, except when something may need the
+whole request: an enabled Lua script, or a mock, Map Local or replace-body rule
+that matches the call. The server then sees nothing until the client has finished
+sending, so calls in which both sides take turns time out. Turn off the script or
+rule, or narrow its location. Frame breakpoints do not have this effect.

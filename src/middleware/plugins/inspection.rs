@@ -1,7 +1,7 @@
+use crate::core::engine::end_of_response;
 use crate::middleware::{
-    BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext,
+    BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext, StreamEnd, is_grpc,
 };
-use crate::session::RequestFlowEvent;
 use crate::session::SharedSessionManager;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -74,6 +74,8 @@ impl Middleware for InspectionMiddleware {
             start: None,
             byte_count: 0,
             retained: Vec::new(),
+            request: Vec::new(),
+            request_cut: false,
             max_retained_body_bytes: self.max_retained_body_bytes,
         }))
     }
@@ -201,11 +203,35 @@ struct InspectionObserver {
     /// `max_retained_body_bytes`; the client still receives every byte
     /// regardless (this only caps what's kept in memory for the log).
     retained: Vec<u8>,
+    /// The same for the request, saved when the exchange ends for any reason.
+    request: Vec<u8>,
+    request_cut: bool,
     max_retained_body_bytes: usize,
+}
+
+fn retain(kept: &mut Vec<u8>, chunk: &[u8], limit: usize) {
+    let room = limit.saturating_sub(kept.len());
+    kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
+}
+
+impl Drop for InspectionObserver {
+    fn drop(&mut self) {
+        let body = std::mem::take(&mut self.request);
+        if !body.is_empty() {
+            self.session_manager
+                .record_request_body(&self.session_id, body.into());
+        }
+    }
 }
 
 #[async_trait]
 impl BodyObserver for InspectionObserver {
+    async fn on_request_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
+        self.request_cut |= self.request.len() + chunk.len() > self.max_retained_body_bytes;
+        retain(&mut self.request, &chunk, self.max_retained_body_bytes);
+        Some(chunk)
+    }
+
     async fn on_response_head(&mut self, res: &ResponseContext, start: std::time::Instant) {
         self.res_ctx = Some(res.clone());
         self.start = Some(start);
@@ -213,28 +239,21 @@ impl BodyObserver for InspectionObserver {
 
     async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
         self.byte_count += chunk.len() as u64;
-        if self.retained.len() < self.max_retained_body_bytes {
-            let remaining = self.max_retained_body_bytes - self.retained.len();
-            let take = remaining.min(chunk.len());
-            self.retained.extend_from_slice(&chunk[..take]);
-        }
+        retain(&mut self.retained, &chunk, self.max_retained_body_bytes);
         Some(chunk)
     }
 
-    async fn finish(self: Box<Self>) {
-        let Some(mut res_ctx) = self.res_ctx else {
+    async fn finish(mut self: Box<Self>, end: &StreamEnd<'_>) {
+        let Some(mut res_ctx) = self.res_ctx.take() else {
             return;
         };
         let start = self.start.unwrap_or_else(std::time::Instant::now);
         let latency_ms = start.elapsed().as_millis() as u64;
-        res_ctx.body = Bytes::from(self.retained);
-        res_ctx.push_flow(RequestFlowEvent::Completed {
-            status: res_ctx.status,
-            latency_ms,
-        });
+        res_ctx.body = Bytes::from(std::mem::take(&mut self.retained));
+        res_ctx.push_flow(end_of_response(&end.error, res_ctx.status, start));
         let metrics = crate::session::InspectionMetrics {
             latency_ms,
-            request_size_bytes: 0, // body not buffered on streaming path
+            request_size_bytes: self.request.len(),
             response_size_bytes: self.byte_count as usize,
             status_code: res_ctx.status,
             ttfb_ms: res_ctx.ttfb_ms,
@@ -242,6 +261,14 @@ impl BodyObserver for InspectionObserver {
             protocol: res_ctx.protocol.clone(),
             ..Default::default()
         };
+        // The tag warns that the capture is partial and that rules could not act on
+        // it. Neither holds for a complete gRPC call.
+        if is_grpc(&res_ctx.headers)
+            && self.byte_count as usize == res_ctx.body.len()
+            && !self.request_cut
+        {
+            res_ctx.tags.retain(|tag| tag != "streamed");
+        }
         let tags = res_ctx.tags.clone();
         self.session_manager.record_response_with_metrics(
             self.session_id.clone(),
@@ -543,7 +570,11 @@ mod tests {
         let chunk2 = bytes::Bytes::from_static(b"world");
         assert_eq!(obs.on_chunk(chunk1.clone()).await, Some(chunk1));
         assert_eq!(obs.on_chunk(chunk2.clone()).await, Some(chunk2));
-        obs.finish().await;
+        obs.finish(&StreamEnd {
+            trailers: &crate::middleware::HeaderMap::new(),
+            error: None,
+        })
+        .await;
         sm.flush().await;
 
         let ex = sm.get_session(&session_id).unwrap();
