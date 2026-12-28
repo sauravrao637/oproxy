@@ -1065,7 +1065,7 @@ function ProtocolDashboard() {
     const t = setInterval(load, 3000);
     return () => clearInterval(t);
   }, [load]);
-  const statusTone = (k) => k === '2xx' ? 'ok' : k === '3xx' ? 'redir' : (k === '4xx' || k === '5xx') ? 'err' : '';
+  const statusTone = (k) => k === '2xx' ? 'ok' : k === '3xx' ? 'redir' : k === '4xx' ? 'err' : k === '5xx' ? 'bad' : '';
   const protoTone = (k) => k === 'HTTP/2' ? 'h2' : k === 'HTTP/3' ? 'h3' : k === 'SOCKS5' ? 'socks' : 'h1';
   const appTone = (k) => k === 'WebSocket' ? 'ws' : k === 'gRPC' ? 'grpc' : k === 'Tunnel' ? 'socks' : 'h1';
   return (

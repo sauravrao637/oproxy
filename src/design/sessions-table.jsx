@@ -68,17 +68,20 @@ window.fmtTime = fmtTime;
 window.statusBucket = statusBucket;
 window.protoShort = protoShort;
 
+const PHASES = ['dns', 'tcp', 'tls', 'ttfb', 'body'];
+
 function MiniWaterfall({ timing, max }) {
-  const t = timing;
-  const total = t.dns + t.tcp + t.tls + t.ttfb + t.body;
-  const w = Math.max(2, (total / max) * 100);
+  // Times that were not measured are missing.
+  const phases = PHASES.map(name => [name, timing[name] || 0]).filter(([, ms]) => ms > 0);
+  const total = phases.reduce((sum, [, ms]) => sum + ms, 0);
+  let start = 0;
   return (
-    <div className="waterfall" style={{ width: w + '%' }}>
-      {t.dns > 0 && <span className="seg dns" style={{ left: 0, width: pct(t.dns, total) }} />}
-      {t.tcp > 0 && <span className="seg tcp" style={{ left: pct(t.dns, total), width: pct(t.tcp, total) }} />}
-      {t.tls > 0 && <span className="seg tls" style={{ left: pct(t.dns + t.tcp, total), width: pct(t.tls, total) }} />}
-      {t.ttfb > 0 && <span className="seg ttfb" style={{ left: pct(t.dns + t.tcp + t.tls, total), width: pct(t.ttfb, total) }} />}
-      {t.body > 0 && <span className="seg body" style={{ left: pct(t.dns + t.tcp + t.tls + t.ttfb, total), width: pct(t.body, total) }} />}
+    <div className="waterfall" style={{ width: `${Math.min(100, Math.max(2, (total / max) * 100))}%` }}>
+      {phases.map(([name, ms]) => {
+        const left = start;
+        start += ms;
+        return <span key={name} className={`seg ${name}`} style={{ left: pct(left, total), width: pct(ms, total) }} />;
+      })}
     </div>
   );
 }

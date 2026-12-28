@@ -726,6 +726,7 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 .dist-bar.ok { background: var(--c-2xx); }
 .dist-bar.redir { background: var(--c-3xx); }
 .dist-bar.err { background: var(--c-4xx); }
+.dist-bar.bad { background: var(--c-5xx); }
 .dist-bar.h2 { background: var(--accent); }
 .dist-bar.h3 { background: var(--c-2xx); }
 .dist-bar.h1 { background: var(--text-low); }
@@ -993,6 +994,7 @@ body.col-resizing .t tbody tr { background: inherit !important; }
   border: 1px solid var(--border-soft);
   border-radius: 6px;
   overflow: hidden;
+  margin-bottom: 14px;
 }
 .metric {
   background: var(--surface);
@@ -1486,6 +1488,7 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 .rule-row .col-act .copy-btn { padding: 3px 7px; }
 
 /* ── Rich rule layout (new) ─────────────────────────────────────────── */
+.rule-head,
 .rule-head-rich {
   display: grid;
   grid-template-columns: 36px 1fr 1.4fr 1.4fr 96px;
@@ -2381,10 +2384,10 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 .cmp-req:hover { background: var(--row-hover); }
 .cmp-req.on { background: var(--row-selected); box-shadow: inset 2px 0 0 var(--row-selected-border); }
 .cmp-req .cell-method { font-size: 10px; min-width: 36px; }
-.cmp-req-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-req-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cmp-var {
   display: grid;
-  grid-template-columns: 26px 90px 1fr;
+  grid-template-columns: 26px 1fr 1.4fr auto;
   align-items: center;
   gap: 8px;
   padding: 4px 12px;
@@ -2470,6 +2473,7 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 
 .cmp-req-line {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 10px 14px;
@@ -2505,7 +2509,8 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 .cell-method[data-m="WS"], .cmp-method[data-m="WS"] { color: var(--c-3xx); }
 
 .cmp-url {
-  flex: 1;
+  flex: 1 1 220px;
+  min-width: 0;
   height: 30px;
   background: var(--bg-deep);
   border: 1px solid var(--border);
@@ -2626,6 +2631,9 @@ body.col-resizing .t tbody tr { background: inherit !important; }
   font-size: 14px;
 }
 .kvedit-x:hover { color: var(--c-5xx); }
+.cmp-remove { opacity: 0; }
+:is(.cmp-coll, .cmp-req, .cmp-var):is(:hover, :focus-within) .cmp-remove { opacity: 1; }
+@media (hover: none) { .cmp-remove { opacity: 1; } }
 
 .cmp-body { display: flex; flex-direction: column; height: 100%; }
 .cmp-body-bar {

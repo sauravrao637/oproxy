@@ -136,6 +136,43 @@ test.describe('Everyday use', () => {
     await expect(page.locator('.detail-panel')).toContainText('(no request body)');
   });
 
+  test('lists have a header row', async ({ page }) => {
+    for (const [name, columns] of [['Mock Server', 7], ['Webhooks', 6], ['DNS Override', 4]]) {
+      await gotoRail(page, name);
+      const cells = page.locator('.rule-head > div');
+      await expect(cells).toHaveCount(columns);
+      const boxes = await Promise.all((await cells.all()).map(box));
+      const [first, ...others] = boxes.map(({ y, height }) => y + height / 2);
+      for (const middle of others) expect(middle, name).toBeCloseTo(first, 0);
+    }
+  });
+
+  test('there is a raw view only where something is hidden', async ({ page, request }) => {
+    const views = page.locator('.detail-panel .segctl');
+    await page.locator('tbody tr').first().click();
+    await page.locator('.detail-tabs button', { hasText: 'Request' }).click();
+    await expect(page.locator('.detail-panel')).toContainText('field1');
+    await expect(views).toHaveCount(0);
+    await expect(page.getByTitle(/Copy raw/)).toHaveCount(0);
+    await expect(page.locator('.detail-panel')).not.toContainText('(redacted)');
+
+    const secret = sampleSession({ id: 'secret', host: 'everyday.example.com', requestBody: '{"password":"hunter2"}' });
+    await request.post('/admin/sessions/import', { data: { sessions: [secret], merge: false } });
+    await page.reload();
+    await page.locator('tbody tr').first().click();
+    await expect(views).toHaveText('RedactedRaw');
+  });
+
+  test('the waterfall shows the times that were measured', async ({ page, request }) => {
+    const session = sampleSession({ id: 'timed', host: 'everyday.example.com' });
+    session.metrics = { ...session.metrics, latency_ms: 40, ttfb_ms: 0, body_ms: 40, dns_ms: null, tcp_connect_ms: null, tls_ms: null };
+    await request.post('/admin/sessions/import', { data: { sessions: [session], merge: false } });
+    await page.reload();
+    const bar = page.locator('tbody .waterfall');
+    await expect(bar.locator('.seg')).toHaveClass('seg body');
+    await expect(bar.locator('.seg')).toHaveCSS('width', await bar.evaluate(e => getComputedStyle(e).width));
+  });
+
   test('a click on a page that is still loading is not undone', async ({ page }) => {
     await page.route('**/admin/workspace', async route => {
       await new Promise(resolve => setTimeout(resolve, 1000));

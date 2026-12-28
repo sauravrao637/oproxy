@@ -324,8 +324,8 @@ function adaptExchange(exchange, idx) {
   const reqText = decodeTextCapture(req, reqContentType);
   const resText = decodeTextCapture(res, resContentType);
   const status = metrics.status_code || res?.status || 0;
-  const ttfb = metrics.ttfb_ms || metrics.latency_ms || 0;
-  const body = metrics.body_ms || Math.max(0, (metrics.latency_ms || 0) - ttfb);
+  const ttfb = metrics.ttfb_ms ?? metrics.latency_ms ?? 0;
+  const body = metrics.body_ms ?? Math.max(0, (metrics.latency_ms || 0) - ttfb);
   const inferredType = inferType(exchange);
   const protocol = protocolIdentity(exchange, inferredType, parts);
   const tags = [
@@ -438,7 +438,7 @@ function sessionToComposeRequest(s) {
   const headers = s.reqHeadersRaw ?? s.reqHeaders ?? {};
   return {
     importId: `${s.id}_${Date.now()}`,
-    name: `${s.method} ${s.host}${s.path || '/'}`,
+    name: `${s.host}${s.path || '/'}`,
     kind,
     method: kind === 'grpc' ? 'POST' : s.method,
     url: s.url,

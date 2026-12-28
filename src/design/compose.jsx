@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, SurfaceShell, notifyError, Toggle, headerEntries, headerValues, headersFromEntries } = window;
+const { Icon, SurfaceShell, notifyError, confirmAction, Toggle, headerEntries, headerValues, headersFromEntries } = window;
 /* Compose workspace — Postman-like, multi-tab, collections + variables. */
 
 const COMPOSE_INITIAL = {
@@ -12,6 +12,7 @@ const COMPOSE_KINDS = [
   { key: 'websocket', label: 'WS' },
   { key: 'grpc', label: 'gRPC' },
 ];
+const UNTITLED = 'Untitled';
 const DEFAULT_WS_FRAMES = [{ id: 'wf_1', on: true, opcode: 'text', payload: 'hello' }];
 
 function loadComposeState() {
@@ -97,7 +98,7 @@ function savedRequest(tab, id, name) {
 function makeTab(overrides = {}) {
   return normalizeComposeRequest({
     id: 't_' + Math.random().toString(36).slice(2, 8),
-    name: 'Untitled',
+    name: UNTITLED,
     kind: 'http',
     method: 'GET',
     url: '',
@@ -114,6 +115,11 @@ function makeTab(overrides = {}) {
     dirty: false,
     ...overrides,
   });
+}
+
+/** The name to offer when saving. Lists show the method next to it. */
+function suggestedName({ name, url }) {
+  return name !== UNTITLED ? name : url.replace(/^\w+:\/\//, '') || UNTITLED;
 }
 
 function base64Size(text) {
@@ -279,10 +285,9 @@ function ComposeSurface({ incomingRequest }) {
   const [editingTabId, setEditingTabId] = React.useState(null);
   const [editingTabName, setEditingTabName] = React.useState('');
 
-  // Save-as bar state
-  const [savingMode, setSavingMode] = React.useState(false);
-  const [saveName, setSaveName] = React.useState('');
-  const [saveCollId, setSaveCollId] = React.useState('');
+  // What the save bar holds, and the tab it was opened for.
+  const [saving, setSaving] = React.useState(null);
+  const savedIn = (id) => id && state.collections.find(c => c.requests.some(r => r.id === id));
 
   const commitCollRename = () => {
     if (editingCollName.trim()) {
@@ -293,42 +298,58 @@ function ComposeSurface({ incomingRequest }) {
 
   const commitTabRename = () => {
     if (editingTabName.trim()) {
-      setTabs(prev => prev.map(t => t.id === editingTabId ? {...t, name: editingTabName.trim()} : t));
+      setTabs(prev => prev.map(t => t.id === editingTabId ? {...t, name: editingTabName.trim(), dirty: true} : t));
     }
     setEditingTabId(null);
   };
 
   const openSaveBar = () => {
-    if (!active) return;
-    // Pre-fill name from current tab
-    setSaveName(active.name || `${active.method} ${active.url || '/'}`);
-    // Pre-fill collection: find the one that already holds this request, else first
-    const currentColl = active.savedId
-      ? state.collections.find(c => c.requests.some(r => r.id === active.savedId))
-      : null;
-    setSaveCollId(currentColl?.id || state.collections[0]?.id || '');
-    setSavingMode(true);
+    const collection = savedIn(active.savedId) || state.collections[0];
+    setSaving({ tabId: active.id, name: suggestedName(active), collectionId: collection?.id || '' });
   };
 
-  const doSave = () => {
-    if (!active) return;
-    const name = saveName.trim() || `${active.method} ${active.url || '/'}`;
-    const savedId = active.savedId || 'r_' + Date.now();
-    setState(prev => {
-      let collections = prev.collections.length > 0
-        ? prev.collections
-        : [{ id: 'c_' + Date.now(), name: 'Collection 1', open: true, requests: [] }];
-      const targetId = saveCollId || collections[0].id;
-      const req = savedRequest(active, savedId, name);
-      return {
-        ...prev,
-        collections: collections.map(c => c.id === targetId
-          ? { ...c, open: true, requests: [...c.requests.filter(r => r.id !== req.id), req] }
-          : c),
-      };
-    });
+  /** Adds the open request to a collection, as a new entry. */
+  const saveAs = () => {
+    const collections = state.collections.length > 0
+      ? state.collections
+      : [{ id: 'c_' + Date.now(), name: 'Collection 1', open: true, requests: [] }];
+    const target = collections.find(c => c.id === saving.collectionId) || collections[0];
+    const name = saving.name.trim() || suggestedName(active);
+    const savedId = 'r_' + Date.now();
+    setState(prev => ({
+      ...prev,
+      collections: collections.map(c => c.id === target.id
+        ? { ...c, open: true, requests: [...c.requests, savedRequest(active, savedId, name)] }
+        : c),
+    }));
     updateActive({ savedId, name, dirty: false });
-    setSavingMode(false);
+    setSaving(null);
+  };
+
+  /** Updates the saved request that is open. */
+  const save = () => {
+    const request = savedRequest(active, active.savedId, active.name);
+    setState(prev => ({
+      ...prev,
+      collections: prev.collections.map(c => ({
+        ...c, requests: c.requests.map(r => r.id === request.id ? request : r),
+      })),
+    }));
+    updateActive({ dirty: false });
+  };
+
+  const removeRequest = async (request) => {
+    if (!await confirmAction(`Delete the saved request “${request.name}”?`, 'Delete', 'danger')) return;
+    setState(prev => ({
+      ...prev,
+      collections: prev.collections.map(c => ({ ...c, requests: c.requests.filter(r => r.id !== request.id) })),
+    }));
+  };
+
+  const removeCollection = async ({ id, name, requests }) => {
+    const contents = requests.length ? ` and its ${requests.length} saved request${requests.length === 1 ? '' : 's'}` : '';
+    if (!await confirmAction(`Delete “${name}”${contents}?`, 'Delete', 'danger')) return;
+    setState(prev => ({ ...prev, collections: prev.collections.filter(c => c.id !== id) }));
   };
 
   React.useEffect(() => {
@@ -353,15 +374,21 @@ function ComposeSurface({ incomingRequest }) {
     setTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, ...patch, dirty: patch.dirty ?? true } : t));
   };
 
+  /** A response is not an edit, so it leaves the unsaved mark as it is. */
+  const showResponse = (response) => {
+    setTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, response } : t));
+  };
+
   const toggleCollection = (cid) => setState(prev => ({
     ...prev,
     collections: prev.collections.map(c => c.id === cid ? { ...c, open: !c.open } : c),
   }));
 
   const openRequestInTab = (req) => {
-    const exists = tabs.find(t => t.name === req.name);
+    const exists = tabs.find(t => t.savedId === req.id);
     if (exists) { setActiveTabId(exists.id); return; }
-    const t = makeTab(req);
+    const { id: savedId, ...request } = req;
+    const t = makeTab({ ...request, savedId });
     setTabs(prev => [...prev, t]);
     setActiveTabId(t.id);
   };
@@ -395,41 +422,20 @@ function ComposeSurface({ incomingRequest }) {
     }));
   };
 
-  const saveActive = () => {
-    if (!active) return;
-    const savedId = active.savedId || 'r_' + Date.now();
-    setState(prev => {
-      const collections = prev.collections.length > 0
-        ? prev.collections
-        : [{ id: 'c_' + Date.now(), name: 'Collection 1', open: true, requests: [] }];
-      const target = collections[0];
-      const req = savedRequest(active, savedId, active.name || `${active.method} ${active.url || '/'}`);
-      return {
-        ...prev,
-        collections: collections.map(c => c.id === target.id
-          ? { ...c, open: true, requests: [...c.requests.filter(r => r.id !== req.id), req] }
-          : c),
-      };
-    });
-    updateActive({ savedId, dirty: false });
-  };
-
   const send = async () => {
     if (!active) return;
     const started = performance.now();
     const url = buildComposeUrl(active, resolveVars);
     const validationError = validateComposeTargetForKind(active.kind, url);
     if (validationError) {
-      updateActive({
-        response: {
-          status: 0,
-          statusText: 'Not sent',
-          timeMs: 0,
-          size: validationError.length,
-          body: validationError,
-          headers: {},
-          when: Date.now(),
-        },
+      showResponse({
+        status: 0,
+        statusText: 'Not sent',
+        timeMs: 0,
+        size: validationError.length,
+        body: validationError,
+        headers: {},
+        when: Date.now(),
       });
       return;
     }
@@ -475,33 +481,28 @@ function ComposeSurface({ incomingRequest }) {
       } else {
         data = { body: text };
       }
-      updateActive({
-        response: {
-          status: data.status || res.status,
-          statusText: data.headers?.['grpc-status']
-            ? `· gRPC ${window.grpcResult({ status: data.headers['grpc-status'], statusMessage: data.headers['grpc-message'] })}`
-            : data.statusText || data.status_text || res.statusText || '',
-          timeMs: Math.round(performance.now() - started),
-          size: data.body ? String(data.body).length : JSON.stringify(data.frames || []).length,
-          body: data.error || data.body || '',
-          frames: data.frames || null,
-          headers: data.headers || {},
-          protocol: data.protocol || null,
-          when: Date.now(),
-        },
-        dirty: false,
+      showResponse({
+        status: data.status || res.status,
+        statusText: data.headers?.['grpc-status']
+          ? `· gRPC ${window.grpcResult({ status: data.headers['grpc-status'], statusMessage: data.headers['grpc-message'] })}`
+          : data.statusText || data.status_text || res.statusText || '',
+        timeMs: Math.round(performance.now() - started),
+        size: data.body ? String(data.body).length : JSON.stringify(data.frames || []).length,
+        body: data.error || data.body || '',
+        frames: data.frames || null,
+        headers: data.headers || {},
+        protocol: data.protocol || null,
+        when: Date.now(),
       });
     } catch (err) {
-      updateActive({
-        response: {
-          status: 0,
-          statusText: 'Failed',
-          timeMs: Math.round(performance.now() - started),
-          size: 0,
-          body: String(err),
-          headers: {},
-          when: Date.now(),
-        },
+      showResponse({
+        status: 0,
+        statusText: 'Failed',
+        timeMs: Math.round(performance.now() - started),
+        size: 0,
+        body: String(err),
+        headers: {},
+        when: Date.now(),
       });
     }
   };
@@ -548,13 +549,15 @@ function ComposeSurface({ incomingRequest }) {
                       <span className="cmp-coll-name" onDoubleClick={e => { e.stopPropagation(); setEditingCollId(c.id); setEditingCollName(c.name); }} title="Double-click to rename">{c.name}</span>
                     )}
                     <span className="cmp-coll-count">{c.requests.length}</span>
+                    <RemoveButton label={`Delete collection ${c.name}`} onClick={() => removeCollection(c)} />
                   </div>
                   {c.open && c.requests.map(r => (
                     <div key={r.id}
-                         className={'cmp-req' + (active && active.name === r.name ? ' on' : '')}
+                         className={'cmp-req' + (active?.savedId === r.id ? ' on' : '')}
                          onClick={() => openRequestInTab(r)}>
                       <span className="cell-method" data-m={r.kind === 'websocket' ? 'WS' : r.method}>{r.kind === 'websocket' ? 'WS' : r.method}</span>
-                      <span className="cmp-req-name">{r.name}</span>
+                      <span className="cmp-req-name" title={r.name}>{r.name}</span>
+                      <RemoveButton label={`Delete saved request ${r.name}`} onClick={() => removeRequest(r)} />
                     </div>
                   ))}
                 </div>
@@ -571,9 +574,9 @@ function ComposeSurface({ incomingRequest }) {
               {state.variables.map(v => (
                 <div key={v.id} className={'cmp-var' + (v.enabled ? '' : ' off')}>
                   <Toggle label={`Toggle variable ${v.key}`} on={v.enabled} onChange={(on) => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, enabled: on} : x)}))} />
-                  <span style={{ fontSize: 11, color: 'var(--text-mid)', minWidth: 0 }}>{v.key}</span>
                   <div className="cmp-var-k"><input aria-label="Variable name" value={v.key} onChange={e => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, key: e.target.value} : x)}))} /></div>
-                  <div className="cmp-var-v"><input aria-label="Variable value" value={v.value} title={v.value} onChange={e => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, value: e.target.value} : x)}))} /></div>
+                  <div className="cmp-var-v"><input aria-label="Variable value" value={v.value} title={v.value} onChange={e => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, value: e.target.value} : x)}))} placeholder="value" /></div>
+                  <RemoveButton label={`Delete variable ${v.key}`} onClick={() => setState(p => ({...p, variables: p.variables.filter(x => x.id !== v.id)}))} />
                 </div>
               ))}
             </div>
@@ -606,17 +609,19 @@ function ComposeSurface({ incomingRequest }) {
             <button className="cmp-tab-new" onClick={newTab} title="New tab" aria-label="New request tab">＋</button>
           </div>
 
-          {savingMode && (
-            <div className="cmp-save-bar">
+          {active && saving?.tabId === active.id && (
+            <form className="cmp-save-bar"
+                  onSubmit={e => { e.preventDefault(); saveAs(); }}
+                  onKeyDown={e => { if (e.key === 'Escape') setSaving(null); }}>
               <span style={{ fontSize: 11, color: 'var(--text-mid)', whiteSpace: 'nowrap' }}>Save as</span>
-              <input className="kvedit-i" value={saveName} onChange={e => setSaveName(e.target.value)} placeholder="Request name" style={{ flex: 1, minWidth: 0 }} aria-label="Save request name" />
-              <select className="kvedit-i" value={saveCollId} onChange={e => setSaveCollId(e.target.value)} style={{ width: 160 }} aria-label="Save to collection">
+              <input className="kvedit-i" value={saving.name} onChange={e => setSaving({ ...saving, name: e.target.value })} placeholder="Request name" style={{ flex: 1, minWidth: 0 }} aria-label="Save request name" autoFocus />
+              <select className="kvedit-i" value={saving.collectionId} onChange={e => setSaving({ ...saving, collectionId: e.target.value })} style={{ width: 160 }} aria-label="Save to collection">
                 {state.collections.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                 {state.collections.length === 0 && <option value="">New collection</option>}
               </select>
-              <button className="btn primary sm" onClick={doSave}>Save</button>
-              <button className="btn sm ghost" onClick={() => setSavingMode(false)}>Cancel</button>
-            </div>
+              <button className="btn primary sm" type="submit">Save</button>
+              <button className="btn sm ghost" type="button" onClick={() => setSaving(null)}>Cancel</button>
+            </form>
           )}
 
           {!active && (
@@ -625,14 +630,22 @@ function ComposeSurface({ incomingRequest }) {
             </div>
           )}
 
-          {active && <ComposeEditor key={active.id} tab={active} updateActive={updateActive} send={send} saveActive={saveActive} openSaveBar={openSaveBar} resolveVars={resolveVars} />}
+          {active && <ComposeEditor key={active.id} tab={active} updateActive={updateActive} showResponse={showResponse} send={send} save={savedIn(active.savedId) && save} openSaveBar={openSaveBar} resolveVars={resolveVars} />}
         </div>
       </div>
     </SurfaceShell>
   );
 }
 
-function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resolveVars }) {
+function RemoveButton({ label, onClick }) {
+  return (
+    <button className="kvedit-x cmp-remove" title={label} aria-label={label}
+            onClick={e => { e.stopPropagation(); onClick(); }}>×</button>
+  );
+}
+
+/** `save` is missing while the request is in no collection. */
+function ComposeEditor({ tab, updateActive, showResponse, send, save, openSaveBar, resolveVars }) {
   const [bodyTab, setBodyTab] = React.useState(() => {
     // Default to 'body'/'message' sub-tab when the tab already has body content,
     // so reopening a saved request with a payload lands on the body immediately.
@@ -675,7 +688,7 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
     try {
       const parsed = await importCurlCommand(text);
       updateActive({
-        name: `${parsed.method || 'GET'} ${parsed.url || ''}`.trim(),
+        name: suggestedName({ name: UNTITLED, url: parsed.url || '' }),
         method: parsed.method || 'GET',
         url: parsed.url || '',
         headers: headerRowsFromObject(parsed.headers),
@@ -695,7 +708,8 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
 
   const switchKind = (kind) => {
     if (kind === tab.kind) return;
-    const patch = { kind, response: null };
+    const scheme = kind === 'websocket' ? 'ws' : 'http';
+    const patch = { kind, response: null, url: tab.url.replace(/^(http|ws)(?=s?:\/\/)/i, scheme) };
     if (kind === 'websocket') {
       patch.method = 'GET';
       patch.bodyMode = 'none';
@@ -760,10 +774,10 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
             Rules
           </label>
         )}
-        {tab.savedId
+        {save
           ? <>
-              <button className="btn" onClick={saveActive} title="Save changes to current collection">Save</button>
-              <button className="btn" onClick={openSaveBar} title="Save to a different name or collection">Save as…</button>
+              <button className="btn" onClick={save} disabled={!tab.dirty} title={tab.dirty ? 'Update the saved request' : 'No changes to save'}>Save</button>
+              <button className="btn" onClick={openSaveBar} title="Save a copy with another name or in another collection">Save as…</button>
             </>
           : <button className="btn" onClick={openSaveBar}>Save</button>
         }
@@ -898,7 +912,7 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
                 </button>
               ))}
             </div>
-            <button className="icon-btn" onClick={() => updateActive({ response: null })} title="Close response" aria-label="Close response"><Icon name="x" size={12} /></button>
+            <button className="icon-btn" onClick={() => showResponse(null)} title="Close response" aria-label="Close response"><Icon name="x" size={12} /></button>
           </div>
           <div className="cmp-res-body">
             {resTab === 'frames' && <FrameList frames={tab.response.frames || []} />}

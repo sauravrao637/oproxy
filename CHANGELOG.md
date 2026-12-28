@@ -7,6 +7,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- Session details offer the raw view only where the redacted one hides something.
 - Replays are sent like requests from Compose: they do not follow redirects, a failed one shows
   up as a failed session, and their method is no longer prefixed with `[REPLAY]`. The `replay`
   tag marks them.
@@ -21,6 +22,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   answered with `413`.
 - Sessions of uploads that are too large to hold show their size.
 - Replays keep the headers of the reply.
+- Compose
+  - Saving a request opened from a collection updates it instead of adding a copy, and requests
+    with the same name no longer open each other.
+  - Saved requests, collections and variables can be deleted.
+  - Save and the values of variables are no longer cut off in small windows.
+  - Sending a request no longer hides that it has unsaved changes.
+  - Switching between HTTP and WebSocket changes the address to match.
+- The waterfall in the session list is drawn again, also when some times were not measured.
+- Mock Server, Webhooks and DNS Override show their column headings as a row again.
 - What you click or type while the UI is still loading is no longer undone.
 - Extreme timings in an imported HAR file no longer break its export.
 - Exchanges of proxied traffic are exported to OpenTelemetry (`otel` feature).

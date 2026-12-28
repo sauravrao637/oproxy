@@ -366,17 +366,17 @@ function OverviewTab({ s, raw }) {
   );
 }
 
-function HeadersTab({ s, raw }) {
+function HeadersTab({ s, raw, view }) {
   const reqHeaders = raw ? (s.reqHeadersRaw || s.reqHeaders) : s.reqHeaders;
   const resHeaders = raw ? (s.resHeadersRaw || s.resHeaders) : s.resHeaders;
   return (
     <>
       <div className="section">
-        <h4>Request Headers <span className="meta">{headerEntries(reqHeaders).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
+        <h4>Request Headers <span className="meta">{headerEntries(reqHeaders).length} entries{view && ` · ${view}`}</span></h4>
         <div className="sec-body"><HeaderList obj={reqHeaders} /></div>
       </div>
       <div className="section">
-        <h4>Response Headers <span className="meta">{headerEntries(resHeaders).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
+        <h4>Response Headers <span className="meta">{headerEntries(resHeaders).length} entries{view && ` · ${view}`}</span></h4>
         <div className="sec-body"><HeaderList obj={resHeaders} /></div>
       </div>
     </>
@@ -424,7 +424,7 @@ function bodyMime(headers) {
   return (headerValues(headers, 'content-type')[0] || 'text/plain').split(';')[0].trim();
 }
 
-function RequestTab({ s, raw }) {
+function RequestTab({ s, raw, view }) {
   if (s.reqBodyEncoding) {
     return <BinaryBody label="Request Body" size={s.reqSize} capture={s.reqCapture} raw={raw} streamed={s.tags.includes('streamed')} />;
   }
@@ -438,13 +438,13 @@ function RequestTab({ s, raw }) {
   const lang = bodyMime(s.reqHeadersRaw);
   return (
     <>
-      {raw && s.reqCapture?.body_encoding && <p style={{ padding: '0 14px' }}><DownloadBody capture={s.reqCapture} /></p>}
-      <CodeBlock title={`Request Body (${raw ? 'raw' : 'redacted'})`} lang={lang} content={body} />
+      {view !== 'redacted' && s.reqCapture?.body_encoding && <p style={{ padding: '0 14px' }}><DownloadBody capture={s.reqCapture} /></p>}
+      <CodeBlock title={view ? `Request Body (${view})` : 'Request Body'} lang={lang} content={body} />
     </>
   );
 }
 
-function ResponseTab({ s, raw }) {
+function ResponseTab({ s, raw, view }) {
   const body = raw ? (s.resBodyRaw || s.resBody) : s.resBody;
   if (s.resBodyEncoding) {
     return <BinaryBody label="Response Body" size={s.resSize} capture={s.resCapture} raw={raw} streamed={s.tags.includes('streamed')} />;
@@ -476,7 +476,7 @@ function ResponseTab({ s, raw }) {
   return (
     <>
       {streamedNotice}
-      <CodeBlock title={`Response Body (${raw ? 'raw' : 'redacted'})`} lang={lang} content={body} />
+      <CodeBlock title={view ? `Response Body (${view})` : 'Response Body'} lang={lang} content={body} />
     </>
   );
 }
@@ -708,6 +708,17 @@ function GrpcMessageTimeline({ messages }) {
 
 const WS_OPCODES = { 0: 'cont', 1: 'text', 2: 'binary', 8: 'close', 9: 'ping', 10: 'pong' };
 
+/** Whether the redacted view leaves out anything of a session. */
+function hidesAnything(s) {
+  const frames = s.wsFrames || [];
+  if (s.reqBodyEncoding || s.resBodyEncoding || frames.some(f => f.payload_text == null)) return true;
+  const hides = (text) => (text || '').includes(REDACTED);
+  return [s.shownUrl, s.reqBody, s.resBody].some(hides)
+    || [s.reqHeaders, s.resHeaders, redactJsonValue(s.inspector), redactJsonValue(s.flow)]
+      .some(part => hides(JSON.stringify(part)))
+    || frames.some(f => hides(redactBodyText(f.payload_text)));
+}
+
 function framePayload(frame, raw) {
   if (frame.payload_text == null) {
     return raw ? frame.payload_hex : 'Binary frame withheld in redacted view, because it cannot be checked for secrets.';
@@ -830,7 +841,7 @@ function CookiesTab({ s, raw }) {
 }
 
 /** The formats that do not get a button of their own. */
-function SnippetMenu({ onCopy }) {
+function SnippetMenu({ secrets, onCopy }) {
   const [menu, setMenu] = React.useState(null);
   const toggle = (event) => {
     const { left, bottom } = event.currentTarget.getBoundingClientRect();
@@ -841,8 +852,10 @@ function SnippetMenu({ onCopy }) {
       items: [
         { id: 'fetch', icon: 'copy', label: 'Fetch', onSelect: () => onCopy('fetch') },
         { id: 'python', icon: 'copy', label: 'Python', onSelect: () => onCopy('python') },
-        { id: 'raw-fetch', icon: 'copy', label: 'Raw Fetch, including secrets', separatorBefore: true, onSelect: () => onCopy('fetch', true) },
-        { id: 'raw-python', icon: 'copy', label: 'Raw Python, including secrets', onSelect: () => onCopy('python', true) },
+        ...(secrets ? [
+          { id: 'raw-fetch', icon: 'copy', label: 'Raw Fetch, including secrets', separatorBefore: true, onSelect: () => onCopy('fetch', true) },
+          { id: 'raw-python', icon: 'copy', label: 'Raw Python, including secrets', onSelect: () => onCopy('python', true) },
+        ] : []),
       ],
     });
   };
@@ -867,6 +880,9 @@ function SnippetMenu({ onCopy }) {
 function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onReplay, onOpenInCompose }) {
   const [tab, setTab] = React.useState('overview');
   const [rawView, setRawView] = React.useState(false);
+  const redactable = React.useMemo(() => !!s && hidesAnything(s), [s]);
+  // Names the view where there are two of them.
+  const view = redactable ? (rawView ? 'raw' : 'redacted') : '';
   React.useEffect(() => { setTab('overview'); }, [s?.id]);
 
   if (!s) {
@@ -932,12 +948,12 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
                 <Icon name="copy" size={11} stroke={1.8} /> {s.commandLabel}
               </button>
             )}
-            {s.rawCommandLabel && (
+            {redactable && s.rawCommandLabel && (
               <button className="copy-btn" onClick={() => onCopyAs?.(s, 'command', true)} title={`Copy ${s.rawCommandLabel} with unredacted local data`}>
                 {s.rawCommandLabel}
               </button>
             )}
-            {s.commandLabel === 'cURL' && s.appBucket !== 'grpc' && <SnippetMenu onCopy={(format, raw) => onCopyAs?.(s, format, raw)} />}
+            {s.commandLabel === 'cURL' && s.appBucket !== 'grpc' && <SnippetMenu secrets={redactable} onCopy={(format, raw) => onCopyAs?.(s, format, raw)} />}
             {s.canReplay !== false && (
               <button className="copy-btn" onClick={() => onReplay?.(s)} title="Replay this request">
                 <Icon name="replay" size={11} stroke={1.8} /> Replay
@@ -969,10 +985,12 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
               {t.count != null && t.count > 0 && <span className="count">{t.count}</span>}
             </button>
           ))}
-          <div className="segctl" style={{ marginLeft: 'auto' }}>
-            <button className={!rawView ? 'on' : ''} onClick={() => setBodyView(false)}>Redacted</button>
-            <button className={rawView ? 'on' : ''} onClick={() => setBodyView(true)}>Raw</button>
-          </div>
+          {redactable && (
+            <div className="segctl" style={{ marginLeft: 'auto' }}>
+              <button className={!rawView ? 'on' : ''} onClick={() => setBodyView(false)}>Redacted</button>
+              <button className={rawView ? 'on' : ''} onClick={() => setBodyView(true)}>Raw</button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -992,9 +1010,9 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
 
       <div className="detail-body">
         {tab === 'overview'  && <OverviewTab s={s} raw={rawView} />}
-        {tab === 'headers'   && <HeadersTab s={s} raw={rawView} />}
-        {tab === 'request'   && <RequestTab s={s} raw={rawView} />}
-        {tab === 'response'  && <ResponseTab s={s} raw={rawView} />}
+        {tab === 'headers'   && <HeadersTab s={s} raw={rawView} view={view} />}
+        {tab === 'request'   && <RequestTab s={s} raw={rawView} view={view} />}
+        {tab === 'response'  && <ResponseTab s={s} raw={rawView} view={view} />}
         {tab === 'timing'    && <TimingTab s={s} />}
         {tab === 'inspector' && <InspectorTab s={s} raw={rawView} />}
         {tab === 'frames'    && <FramesTab s={s} raw={rawView} />}
