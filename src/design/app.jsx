@@ -4,7 +4,7 @@ const {
   Icon, SessionsTable, DetailPanel, RulesSurface, BreakpointsSurface,
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
-  ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
+  SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
@@ -22,10 +22,9 @@ const ACCENT_OPTIONS = [
   { label: 'Magenta',  h: 320 },
 ];
 
-const METHODS = ['GET','POST','PUT','PATCH','DELETE','CONNECT','OPTIONS','HEAD'];
+const METHODS = ['GET','POST','PUT','PATCH','DELETE','CONNECT','OPTIONS','HEAD','OTHER'];
 const STATUS_BUCKETS = ['1','2','3','4','5','-'];
 const WORKSPACE_SURFACES = new Set(['sessions','dashboard','connections','compose','rules','breakpoints','mock','lua','inspector','dns','capture','webhooks','ca','settings']);
-const SESSION_SORT_KEYS = new Set(['idx','method','status','host','path','type','reqSize','total','ts','protocol']);
 const WIRE_BUCKETS = ['h1','h2','h3','socks'];
 const PROTO_FILTERS = [
   { key: 'h1', label: '1.1', title: 'HTTP/1.1' },
@@ -363,7 +362,8 @@ function adaptExchange(exchange, idx) {
     // paused_at is only set by the breakpoint middleware when a rule is actively holding the request.
     // A request with no response but no paused_at is simply in-flight (pending).
     paused: !!exchange.paused_at,
-    pending: !res && !exchange.paused_at && (req.method || 'GET').toUpperCase() !== 'WS',
+    // An imported request without a reply will not get one any more.
+    pending: !res && !exchange.paused_at && exchange.source !== 'imported' && (req.method || 'GET').toUpperCase() !== 'WS',
     note: exchange.note || '',
     // Captured WebSocket frames (empty for non-WS exchanges).
     wsFrames: exchange.ws_frames || [],
@@ -529,31 +529,6 @@ function wsFramesForCompose(s) {
   }));
 }
 
-// Client-side sort that mirrors the backend sort_sessions logic (api/mod.rs).
-// Used after incremental merges so new sessions land in the correct display position
-// without waiting for a full reload.
-function clientSortSessions(sessions, sort) {
-  const { key, dir } = sort;
-  const cmp = (a, b) => {
-    switch (key) {
-      case 'idx': case 'ts': return a.ts - b.ts;
-      case 'method': return a.method.localeCompare(b.method);
-      case 'status': return a.status - b.status;
-      case 'host':   return a.host.localeCompare(b.host);
-      case 'path':   return a.path.localeCompare(b.path);
-      case 'type':   return a.type.localeCompare(b.type);
-      case 'protocol': return a.proto.localeCompare(b.proto);
-      case 'reqSize': return (a.reqSize || 0) - (b.reqSize || 0);
-      case 'total':  return a.total - b.total;
-      default:       return a.ts - b.ts;
-    }
-  };
-  sessions.sort((a, b) => {
-    const result = cmp(a, b);
-    return dir === 'desc' ? -result : result;
-  });
-}
-
 function copyText(text) {
   if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
   else fallbackCopy(text);
@@ -692,38 +667,6 @@ async function loadRuntimePart(label, url, parse) {
   }
 }
 
-// Parse search query into structured terms, mirroring Rust parse_search_query.
-// Supported prefixes: tag:, host:, method:, status:  — else plain text substring.
-function parseSearch(query) {
-  return query.trim().split(/\s+/).filter(Boolean).map(token => {
-    const lower = token.toLowerCase();
-    if (lower.startsWith('tag:'))    return { kind: 'tag',    val: lower.slice(4) };
-    if (lower.startsWith('host:'))   return { kind: 'host',   val: lower.slice(5) };
-    if (lower.startsWith('method:')) return { kind: 'method', val: lower.slice(7) };
-    if (lower.startsWith('status:')) {
-      const n = parseInt(lower.slice(7), 10);
-      return isNaN(n) ? { kind: 'text', val: lower.slice(7) } : { kind: 'status', val: n };
-    }
-    return { kind: 'text', val: lower };
-  });
-}
-
-function sessionMatchesTerms(s, terms) {
-  return terms.every(({ kind, val }) => {
-    switch (kind) {
-      case 'tag':    return s.tags.some(t => t.toLowerCase().includes(val));
-      case 'host':   return s.host.toLowerCase().includes(val);
-      case 'method': return s.method.toLowerCase() === val;
-      case 'status': return s.status === val;
-      case 'text':
-      default: {
-        const hay = (s.url + ' ' + s.method + ' ' + s.host + ' ' + s.type + ' ' + s.tags.join(' ')).toLowerCase();
-        return hay.includes(val);
-      }
-    }
-  });
-}
-
 function normalizeWorkspaceMethods(methods) {
   const allowed = new Set(METHODS);
   const picked = new Set((methods || []).map(m => String(m).toUpperCase()).filter(m => allowed.has(m)));
@@ -741,11 +684,8 @@ function activeSelection(values, allValues) {
 }
 
 function normalizeWorkspaceSort(sort) {
-  // 'idx' is no longer a user-visible sort (SEQ column removed). Treat it as 'ts'.
-  const rawKey = SESSION_SORT_KEYS.has(sort?.key) ? sort.key : 'ts';
-  const key = rawKey === 'idx' ? 'ts' : rawKey;
-  const dir = sort?.dir === 'asc' ? 'asc' : 'desc';
-  return { key, dir };
+  const key = sort?.key === 'reqSize' ? 'size' : sort?.key;
+  return SORT_VALUES[key] ? { key, dir: sort.dir === 'asc' ? 'asc' : 'desc' } : DEFAULT_SORT;
 }
 
 function workspaceViewSnapshot({ activeRail, search, regexMode, methodFilter, statusFilter, wireFilter, appFilter, hostFocus, hostFilter, sort, viewMode, selectedId }) {
@@ -789,6 +729,27 @@ function workspaceSnapshotFromState(workspace) {
   };
 }
 
+/** The request for the sessions that match what the list is filtered by. */
+function sessionListUrl({ search, regexMode, methodFilter, statusFilter, hostFocus, hostFilter }, since) {
+  const params = new URLSearchParams({ limit: String(SESSION_LIST_LIMIT) });
+  if (search.trim()) params.set('q', search);
+  if (regexMode) params.set('regex', 'true');
+  if (methodFilter.size > 0) params.set('methods', [...methodFilter].join(','));
+  if (statusFilter.size > 0) params.set('status_buckets', [...statusFilter].join(','));
+  if (hostFocus.length > 0) params.set('host_focus', hostFocus.join(','));
+  if (hostFilter) params.set('host_filter', hostFilter);
+  if (since) params.set('since', since);
+  return `/api/sessions?${params}`;
+}
+
+/** The parts of `next` that differ from `prev`, which another tab may have changed since. */
+function changedParts(prev, next) {
+  const parts = Object.entries(next).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(prev[key]));
+  return Object.fromEntries(parts);
+}
+
+const NO_SESSIONS = { total: 0, overview: { status_buckets: {}, hosts: {}, bytes: 0 }, queryError: null };
+
 function App() {
   const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
 
@@ -813,7 +774,7 @@ function App() {
   const [sseConnected, setSseConnected] = React.useState(false);
   // proxyDown becomes true ~4 s after SSE goes offline, to avoid flicker on startup/reconnect.
   const [proxyDown, setProxyDown] = React.useState(false);
-  const [sort, setSort] = React.useState({ key: 'ts', dir: 'desc' });
+  const [sort, setSort] = React.useState(DEFAULT_SORT);
   const [activeRail, setActiveRail] = React.useState('sessions');
   const [rulesTab, setRulesTab] = React.useState(null);
   const [assistantOpen, setAssistantOpen] = React.useState(false);
@@ -829,47 +790,36 @@ function App() {
   const [createFromTarget, setCreateFromTarget] = React.useState(null); // { action, prefill }
   const [runtime, setRuntime] = React.useState({ config: null, throttle: null, socks5: null, caBytes: 0, breakpointHeld: 0, errors: {} });
   const [sessionsError, setSessionsError] = React.useState(null);
-  const [sessionMeta, setSessionMeta] = React.useState({ total: 0, filtered_total: 0, facets: null });
+  const [sessionMeta, setSessionMeta] = React.useState(NO_SESSIONS);
   const [renderLimit, setRenderLimit] = React.useState(SESSION_RENDER_PAGE_SIZE);
   const [detailById, setDetailById] = React.useState({});
   const [workspaceHydrated, setWorkspaceHydrated] = React.useState(false);
   const mainRef = React.useRef(null);
   const [splitSize, setSplitSize] = React.useState({ detailW: 560, detailH: 360 });
-  const lastFetchRef = React.useRef(null);    // Date of last full or incremental session fetch
+  const listTimeRef = React.useRef(null);     // the server's time of the last session list
+  const listQueueRef = React.useRef(Promise.resolve()); // one session list request at a time
   const sessionsRef = React.useRef([]);        // always-current sessions array (no stale closure)
   const selectedIdRef = React.useRef(null);    // always-current selectedId
-  const sortRef = React.useRef(sort);          // always-current sort (used inside fetchIncremental callback)
+  const viewRef = React.useRef(null);          // always-current filters
   const renderWindowResetKeyRef = React.useRef(null);
-  const workspaceVersionRef = React.useRef(null);
   const workspaceSnapshotRef = React.useRef(null);
   const [detailVersion, setDetailVersion] = React.useState(0); // bumped to force detail re-fetch
   // Keep refs in sync on every render (standard "latest-value ref" pattern).
   sessionsRef.current = sessions;
-  sortRef.current = sort;
+  viewRef.current = { search, regexMode, methodFilter, statusFilter, hostFocus, hostFilter };
   selectedIdRef.current = selectedId;
 
   const applyWorkspaceState = React.useCallback((workspace) => {
     const snapshot = workspaceSnapshotFromState(workspace);
-    workspaceVersionRef.current = Number.isFinite(workspace?.version) ? workspace.version : null;
-    // Store the snapshot ref using the SERVER's raw sort key so that any client-side
-    // key migration (e.g. idx→ts) produces a diff and triggers a workspace PATCH to
-    // persist the migrated value back to the server.
-    const rawSortKey = workspace?.sessions_view?.sort?.key;
-    const serializedSessionsView = {
-      ...snapshot.sessions_view,
-      methods: snapshot.sessions_view.methods.length === 0 ? METHODS : snapshot.sessions_view.methods,
-      status_buckets: snapshot.sessions_view.status_buckets.length === 0 ? STATUS_BUCKETS : snapshot.sessions_view.status_buckets,
-    };
-    const snapshotForRef = {
+    const { methods, status_buckets } = snapshot.sessions_view;
+    workspaceSnapshotRef.current = {
       ...snapshot,
       sessions_view: {
-        ...serializedSessionsView,
-        sort: rawSortKey && rawSortKey !== snapshot.sessions_view.sort.key
-          ? { key: rawSortKey, dir: workspace.sessions_view.sort.dir }
-          : snapshot.sessions_view.sort,
+        ...snapshot.sessions_view,
+        methods: methods.length === 0 ? METHODS : methods,
+        status_buckets: status_buckets.length === 0 ? STATUS_BUCKETS : status_buckets,
       },
     };
-    workspaceSnapshotRef.current = JSON.stringify(snapshotForRef);
     setActiveRail(snapshot.active_surface);
     const rulesTabHint = workspace?.feature_views?.rules?.tab;
     if (rulesTabHint) setRulesTab(rulesTabHint);
@@ -908,81 +858,63 @@ function App() {
     loadWorkspace();
   }, [loadWorkspace]);
 
-  const loadSessions = React.useCallback(async () => {
-    try {
-      const params = new URLSearchParams({ workspace_view: 'current', limit: String(SESSION_LIST_LIMIT) });
-      const res = await fetch(`/api/sessions?${params}`);
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      const live = (data.sessions || []).map((s, i) => adaptExchange(s, i));
-      lastFetchRef.current = new Date();
-      setSessionsError(null);
-      setSessionMeta({
-        total: data.total ?? live.length,
-        filtered_total: data.filtered_total ?? live.length,
-        facets: data.facets || null,
-      });
-      setSessions(live);
-      setSelectedId(prev => prev && live.some(s => s.id === prev) ? prev : live[0]?.id || null);
-    } catch (err) {
-      console.warn('Failed to load live sessions', err);
-      setSessionsError(err);
-      setSessionMeta({ total: 0, filtered_total: 0, facets: null });
-      setSessions([]);
-      setSelectedId(null);
-    }
+  const listSessions = React.useCallback(async (since) => {
+    const res = await fetch(sessionListUrl(viewRef.current, since));
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    listTimeRef.current = data.as_of;
+    setSessionsError(null);
+    setSessionMeta({ total: data.total, overview: data.overview, queryError: data.query_error || null });
+    return data;
   }, []);
 
-  const fetchIncremental = React.useCallback(async () => {
-    if (!lastFetchRef.current) { loadSessions(); return; }
-    const since = new Date(lastFetchRef.current.getTime() - 2000);
-    try {
-      const params = new URLSearchParams({ workspace_view: 'current', since: since.toISOString(), limit: String(SESSION_LIST_LIMIT) });
-      const res = await fetch(`/api/sessions?${params}`);
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      lastFetchRef.current = new Date();
-      const updated = data.sessions || [];
-      if (updated.length === 0) return;
-      setSessions(prev => {
-        const idxMap = new Map(prev.map((s, i) => [s.id, i]));
-        const next = [...prev];
-        let hadNew = false;
-        for (const ex of updated) {
-          const existingIdx = idxMap.get(ex.id) ?? -1;
-          const adapted = adaptExchange(ex, existingIdx >= 0 ? existingIdx : next.length);
-          if (existingIdx >= 0) {
-            next[existingIdx] = adapted;
-          } else {
-            if (next.length >= SESSION_LIST_LIMIT) next.shift();
-            next.push(adapted);
-            hadNew = true;
-          }
-        }
-        // Re-sort after any insertion so new sessions appear in the correct position
-        // (e.g. newest-first with ts desc) without requiring a full reload.
-        if (hadNew) clientSortSessions(next, sortRef.current);
-        return next;
-      });
-      // Invalidate detail cache for updated sessions so the panel gets fresh data.
-      setDetailById(prev => {
-        const next = { ...prev };
-        for (const ex of updated) delete next[ex.id];
-        return next;
-      });
-      // If the currently-selected session was updated, bump version to re-fetch its detail.
-      if (updated.some(ex => ex.id === selectedIdRef.current)) {
-        setDetailVersion(v => v + 1);
+  const loadSessions = React.useCallback(() => {
+    const load = async () => {
+      try {
+        const live = (await listSessions()).sessions.map(adaptExchange);
+        setSessions(live);
+        setSelectedId(prev => live.some(s => s.id === prev) ? prev : null);
+      } catch (err) {
+        console.warn('Failed to load live sessions', err);
+        setSessionsError(err);
+        setSessionMeta(NO_SESSIONS);
+        setSessions([]);
+        setSelectedId(null);
       }
-    } catch (err) {
+    };
+    return listQueueRef.current = listQueueRef.current.then(load);
+  }, [listSessions]);
+
+  const fetchIncremental = React.useCallback(() => {
+    const update = async () => {
+      // Changes reach the list a moment after they are made.
+      const since = new Date(Date.parse(listTimeRef.current) - 2000).toISOString();
+      const { sessions: updated, not_matching: hidden, total } = await listSessions(since);
+      if (updated.length === 0 && hidden.length === 0) return;
+      const rows = new Map(sessionsRef.current.map(s => [s.id, s]));
+      hidden.forEach(id => rows.delete(id));
+      for (const ex of updated) rows.set(ex.id, adaptExchange(ex, (rows.get(ex.id)?.idx || rows.size + 1) - 1));
+      // The oldest sessions make room for new ones once oproxy holds enough.
+      if (rows.size > total) return void loadSessions();
+      sessionsRef.current = [...rows.values()].slice(-SESSION_LIST_LIMIT);
+      setSessions(sessionsRef.current);
+      const changed = [...hidden, ...updated.map(ex => ex.id)];
+      setDetailById(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => !changed.includes(id))));
+      if (changed.includes(selectedIdRef.current)) setDetailVersion(v => v + 1);
+    };
+    return listQueueRef.current = listQueueRef.current.then(update).catch(err => {
       console.warn('Incremental fetch failed, falling back to full reload', err);
       loadSessions();
-    }
-  }, [loadSessions]);
+    });
+  }, [listSessions, loadSessions]);
 
+  // A new filter needs a new list. Only typing is worth waiting for.
+  const listKey = sessionListUrl(viewRef.current);
   React.useEffect(() => {
-    loadSessions();
-  }, [loadSessions]);
+    if (!workspaceHydrated) return undefined;
+    const timer = setTimeout(loadSessions, listTimeRef.current ? 150 : 0);
+    return () => clearTimeout(timer);
+  }, [workspaceHydrated, listKey, loadSessions]);
 
   React.useEffect(() => {
     if (!workspaceHydrated) return undefined;
@@ -1000,41 +932,30 @@ function App() {
       viewMode,
       selectedId,
     });
-    const signature = JSON.stringify(patch);
-    if (signature === workspaceSnapshotRef.current) return undefined;
+    const saved = workspaceSnapshotRef.current || { sessions_view: {} };
+    const view = changedParts(saved.sessions_view, patch.sessions_view);
+    const changes = {
+      ...(saved.active_surface !== patch.active_surface && { active_surface: patch.active_surface }),
+      ...(Object.keys(view).length > 0 && { sessions_view: view }),
+    };
+    if (Object.keys(changes).length === 0) return undefined;
 
     const timer = setTimeout(async () => {
       try {
-        const body = {
-          base_version: workspaceVersionRef.current,
-          patch,
-        };
-        if (body.base_version == null) delete body.base_version;
         const res = await fetch('/admin/workspace', {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify({ patch: changes }),
         });
-        if (res.status === 409) {
-          await loadWorkspace();
-          return;
-        }
         if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
-        if (data.workspace) {
-          workspaceVersionRef.current = Number.isFinite(data.workspace.version) ? data.workspace.version : workspaceVersionRef.current;
-          workspaceSnapshotRef.current = signature;
-          loadSessions();
-        } else {
-          workspaceSnapshotRef.current = signature;
-        }
+        workspaceSnapshotRef.current = patch;
       } catch (err) {
         console.warn('Failed to patch workspace state', err);
       }
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [workspaceHydrated, activeRail, search, regexMode, methodFilter, statusFilter, wireFilter, appFilter, hostFocus, hostFilter, sort, viewMode, selectedId, loadWorkspace, loadSessions, applyWorkspaceState]);
+  }, [workspaceHydrated, activeRail, search, regexMode, methodFilter, statusFilter, wireFilter, appFilter, hostFocus, hostFilter, sort, viewMode, selectedId]);
 
   React.useEffect(() => {
     if (!selectedId) return;
@@ -1107,7 +1028,11 @@ function App() {
       // Server sends keep-alive pings every 15 s; reconnect if silent for 35 s.
       watchdogTimer = setTimeout(() => { setSseConnected(false); connect(); }, 35000);
 
-      es.onopen = () => setSseConnected(true);
+      es.onopen = () => {
+        setSseConnected(true);
+        // Whatever happened before the stream opened is not in it.
+        if (listTimeRef.current) scheduleIncremental();
+      };
 
       es.onmessage = (e) => {
         setSseConnected(true);
@@ -1120,7 +1045,7 @@ function App() {
             setSessions([]);
             setDetailById({});
             setSelectedId(null);
-            lastFetchRef.current = new Date();
+            setSessionMeta(NO_SESSIONS);
           } else if (ev.kind === 'sessions_imported' || ev.kind === 'reload') {
             clearTimeout(debounceTimer);
             loadSessions();
@@ -1171,36 +1096,22 @@ function App() {
   const toggleStatus = (s) => toggleFacet(s, setStatusFilter);
   const toggleWire = (p) => toggleFacet(p, setWireFilter);
   const toggleApp = (p) => toggleFacet(p, setAppFilter);
-  const DEFAULT_SORT = { key: 'ts', dir: 'desc' };
-  const onSort = (key) => setSort(prev => {
-    if (prev.key !== key) {
-      // Switching to a different column: start in the most useful direction.
-      // For timestamp (the default key) that is desc (newest first); for
-      // every other column ascending is the natural starting direction.
-      return { key, dir: key === DEFAULT_SORT.key ? DEFAULT_SORT.dir : 'asc' };
-    }
-    if (prev.dir === 'asc') return { key, dir: 'desc' };
-    // desc → reset. For the default column wrap back to asc so the user can
-    // cycle; for any other column reset to the default (ts desc).
-    if (key === DEFAULT_SORT.key) return { key, dir: 'asc' };
-    return { ...DEFAULT_SORT };
-  });
+  const onSort = (key) => setSort(prev => nextSort(prev, key));
 
   // host counts (for filter chip)
-  const hostCounts = React.useMemo(() => {
-    const m = new Map();
-    sessions.forEach(s => m.set(s.host, (m.get(s.host) || 0) + 1));
-    return [...m.entries()].sort((a, b) => b[1] - a[1]);
-  }, [sessions]);
+  const hostCounts = React.useMemo(
+    () => Object.entries(sessionMeta.overview.hosts).sort((a, b) => b[1] - a[1]),
+    [sessionMeta],
+  );
 
-  // Backend owns search/method/status filtering and sorting; wire/app facets
-  // are lightweight client-side refinements over the rows already fetched.
+  // The server applies every filter but these two.
   const filtered = React.useMemo(() => {
-    return sessions.filter(s =>
+    const shown = sessions.filter(s =>
       (wireFilter.size === 0 || wireFilter.has(s.wireBucket || wireBucketOf(s.wireProtocol, s)))
       && (appFilter.size === 0 || appFilter.has(s.appBucket || appBucketOf(s.appProtocol, s)))
     );
-  }, [sessions, wireFilter, appFilter]);
+    return sortSessions(shown, sort);
+  }, [sessions, wireFilter, appFilter, sort]);
 
   // Value-based keys, not the Set objects themselves — those get rebuilt with
   // new references on every workspace sync even when unchanged, which used to
@@ -1254,22 +1165,23 @@ function App() {
         title: 'Session API unavailable.',
         hint: 'Check that oproxy is running, then reload this page.',
       }
-    : sessions.length === 0 && hasActiveFilter
-      ? {
-          title: 'No sessions match the current filters.',
-          hint: 'Try clearing search or method filters.',
-        }
-      : sessions.length === 0
+    : sessionMeta.queryError
+      ? { title: 'The search is not a valid regex.', hint: sessionMeta.queryError.split('\n').at(-1) }
+      : hasActiveFilter
         ? {
-            title: 'No sessions captured yet.',
-            hint: 'Send traffic through oproxy to populate this table.',
+            title: 'No sessions match the search and filters.',
+            hint: `${sessionMeta.total.toLocaleString()} captured in all.`,
+            onReset: () => {
+              setSearch('');
+              setHostFilter(null);
+              setHostFocus([]);
+              for (const clear of [setMethodFilter, setStatusFilter, setWireFilter, setAppFilter]) clear(new Set());
+            },
           }
         : {
-            title: 'No sessions match the current filters.',
-            hint: 'Try clearing search or method filters.',
+            title: 'No sessions captured yet.',
+            hint: 'Send traffic through oproxy to populate this table.',
           };
-
-  const RAIL_ORDER_LOCAL = ['sessions','compose','rules','breakpoints','mock','lua','inspector','dns','capture','webhooks','ca','settings'];
 
   // keyboard nav
   React.useEffect(() => {
@@ -1278,7 +1190,7 @@ function App() {
       const mod = e.metaKey || e.ctrlKey;
 
       if (mod && /^[1-9]$/.test(e.key)) {
-        const target = RAIL_ORDER_LOCAL[+e.key - 1];
+        const target = RAIL_ITEMS[+e.key - 1]?.key;
         if (target) { e.preventDefault(); setActiveRail(target); return; }
       }
       if (mod && e.key.toLowerCase() === 'd') {
@@ -1390,26 +1302,6 @@ function App() {
     window.addEventListener('oproxy:create-from-session', handler);
     return () => window.removeEventListener('oproxy:create-from-session', handler);
   }, [openCreateFrom]);
-
-  // Counts for status bar
-  const counts = React.useMemo(() => {
-    const c = { total: sessions.length, ok: 0, redirect: 0, client: 0, server: 0, paused: 0, pending: 0, bytes: 0 };
-    sessions.forEach(s => {
-      const b = statusBucket(s.status);
-      if (b === '2') c.ok++;
-      else if (b === '3') c.redirect++;
-      else if (b === '4') c.client++;
-      else if (b === '5') c.server++;
-      else if (s.paused) c.paused++;
-      else if (s.pending) c.pending++;
-      c.bytes += (s.reqSize || 0) + (s.resSize || 0);
-    });
-    return c;
-  }, [sessions]);
-  const displayCounts = React.useMemo(() => ({
-    ...counts,
-    total: sessionMeta.total ?? counts.total,
-  }), [counts, sessionMeta.total]);
 
   const resume = async (id) => {
     const targetId = id || selectedId;
@@ -1655,7 +1547,7 @@ function App() {
         assistantOpen={assistantOpen}
         onAssistant={() => { setAssistantAttachment(null); setAssistantOpen(true); }}
         liveRefresh={liveRefresh} setLiveRefresh={setLiveRefresh}
-        search={search} setSearch={setSearch}
+        search={search} setSearch={setSearch} searchError={sessionMeta.queryError}
         regexMode={regexMode} setRegexMode={setRegexMode}
         theme={t.theme} setTheme={(v) => setTweak('theme', v)}
         onClear={async () => {
@@ -1664,6 +1556,7 @@ function App() {
           setSessions([]);
           setDetailById({});
           setSelectedId(null);
+          setSessionMeta(NO_SESSIONS);
         }}
         onShortcuts={() => setShowShortcuts(true)}
         setActiveRail={setActiveRail}
@@ -1707,10 +1600,9 @@ function App() {
                   hostFilter={hostFilter} setHostFilter={setHostFilter}
                   hostFocus={hostFocus} setHostFocus={setHostFocus}
                   hostCounts={hostCounts}
-                  counts={displayCounts}
-                  total={sessionMeta.filtered_total ?? filtered.length}
+                  shown={filtered.length} total={sessionMeta.total}
                   viewMode={viewMode} setViewMode={setViewMode}
-                  sort={sort} onResetSort={() => setSort({ key: 'ts', dir: 'desc' })}
+                  sort={sort} onResetSort={() => setSort(DEFAULT_SORT)}
                 />
                 {ticked.length > 0 && (
                   <div className="bulk-bar">
@@ -1809,7 +1701,7 @@ function App() {
         </div>
       </div>
 
-      <StatusBar counts={counts} liveRefresh={liveRefresh} sseConnected={sseConnected} t={t} runtime={runtime} setActiveRail={setActiveRail} />
+      <StatusBar overview={sessionMeta.overview} liveRefresh={liveRefresh} sseConnected={sseConnected} t={t} runtime={runtime} setActiveRail={setActiveRail} />
 
       {assistantOpen && (
         <div className="assistant-drawer-backdrop" onMouseDown={() => setAssistantOpen(false)}>
@@ -1906,7 +1798,7 @@ function App() {
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 window.MOD = MOD;
 
-function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, setRegexMode, theme, setTheme, onClear, onShortcuts, setActiveRail, activeRail, sessions, onImportFile, onSaved, assistantOpen, onAssistant }) {
+function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, searchError, regexMode, setRegexMode, theme, setTheme, onClear, onShortcuts, setActiveRail, activeRail, sessions, onImportFile, onSaved, assistantOpen, onAssistant }) {
   const importInputRef = React.useRef(null);
   return (
     <div className="topbar">
@@ -1962,6 +1854,8 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, set
             aria-label={regexMode ? 'Regex filter requests' : 'Filter requests'}
             placeholder={regexMode ? 'Regex filter' : 'Filter requests by method, host, path, status, or tag'}
             value={search}
+            aria-invalid={!!searchError}
+            title={searchError || 'Words that must all appear. Try host:api, method:post, status:4xx or tag:mock'}
             onChange={e => setSearch(e.target.value)}
           />
           <button className={'regex-toggle' + (regexMode ? ' on' : '')}
@@ -1978,10 +1872,10 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, set
           <Icon name="bolt" size={13} stroke={1.8} />
           <span>Assistant</span>
         </button>
-        <button className="icon-btn" onClick={() => setActiveRail('rules')} title={`Active rules · ${MOD}3`} aria-label="Open active rules">
+        <button className="icon-btn" onClick={() => setActiveRail('rules')} title={`Active rules${railShortcut('rules')}`} aria-label="Open active rules">
           <Icon name="rules" size={14} />
         </button>
-        <button className="icon-btn" onClick={() => setActiveRail('breakpoints')} title={`Breakpoints · ${MOD}4`} aria-label="Open breakpoints">
+        <button className="icon-btn" onClick={() => setActiveRail('breakpoints')} title={`Breakpoints${railShortcut('breakpoints')}`} aria-label="Open breakpoints">
           <Icon name="pauseRail" size={14} />
         </button>
         <button className="icon-btn" onClick={() => setActiveRail('ca')} title={`Root CA · ${MOD}B`} aria-label="Open Root CA">
@@ -2000,10 +1894,9 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, set
 }
 
 /* ===== Left rail ===== */
-function LeftRail({ active, onChange }) {
-  const items = [
+const RAIL_ITEMS = [
     { key: 'sessions',    icon: 'list',       label: 'Sessions' },
-    { key: 'dashboard',   icon: 'record',     label: 'Dashboard' },
+    { key: 'dashboard',   icon: 'chart',     label: 'Dashboard' },
     { key: 'connections', icon: 'layout',     label: 'Connections' },
     { key: 'compose',     icon: 'open',       label: 'Compose' },
     { key: 'rules',       icon: 'rules',      label: 'Rules' },
@@ -2015,14 +1908,21 @@ function LeftRail({ active, onChange }) {
     { key: 'capture',     icon: 'filter',     label: 'Capture Filter' },
     { key: 'webhooks',    icon: 'replay',     label: 'Webhooks' },
     { key: 'ca',          icon: 'cert',       label: 'Root CA' },
-  ];
+];
+
+function railShortcut(key) {
+  const place = RAIL_ITEMS.findIndex(item => item.key === key) + 1;
+  return place > 0 && place < 10 ? ` · ${MOD}${place}` : '';
+}
+
+function LeftRail({ active, onChange }) {
   return (
     <div className="rail">
-      {items.map(it => (
+      {RAIL_ITEMS.map(it => (
         <button key={it.key}
                 className={'rail-btn' + (active === it.key ? ' active' : '')}
                 onClick={() => onChange(it.key)}
-                title={it.label}
+                title={it.label + railShortcut(it.key)}
                 aria-label={it.label}>
           <Icon name={it.icon} size={18} stroke={1.5} />
           <span className="label">{it.label}</span>
@@ -2041,7 +1941,7 @@ function LeftRail({ active, onChange }) {
 }
 
 /* ===== Filter bar ===== */
-function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wireFilter, toggleWire, appFilter, toggleApp, hostFilter, setHostFilter, hostFocus, setHostFocus, hostCounts, counts, total, viewMode, setViewMode, sort, onResetSort }) {
+function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wireFilter, toggleWire, appFilter, toggleApp, hostFilter, setHostFilter, hostFocus, setHostFocus, hostCounts, shown, total, viewMode, setViewMode, sort, onResetSort }) {
   const [hostMenuOpen, setHostMenuOpen] = React.useState(false);
   const [hostMenuPos, setHostMenuPos] = React.useState({ top: 0, left: 0 });
   const hostButtonRef = React.useRef(null);
@@ -2075,18 +1975,18 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
       window.removeEventListener('keydown', onKey);
     };
   }, [hostMenuOpen]);
-  const sortActive = sort && !(sort.key === 'ts' && sort.dir === 'desc');
+  const sortedBy = !isDefaultSort(sort) && SORT_COLUMNS.find(column => column.sortKey === sort.key);
   return (
     <div className="filter-bar">
-      <span className="filter-label">Method</span>
+      <div className="filter-group"><span className="filter-label">Method</span>
       <div className="chip-group">
         {METHODS.map(m => (
           <button key={m} className={'chip' + (methodFilter.has(m) ? ' on' : '')} onClick={() => toggleMethod(m)} aria-pressed={methodFilter.has(m)}>
-            {m}
+            {m === 'OTHER' ? 'Other' : m}
           </button>
         ))}
-      </div>
-      <span className="filter-label" style={{ marginLeft: 8 }}>Status</span>
+      </div></div>
+      <div className="filter-group"><span className="filter-label">Status</span>
       <div className="chip-group">
         <button className={'chip' + (statusFilter.has('1') ? ' on' : '')} data-tone="1xx" onClick={() => toggleStatus('1')} aria-pressed={statusFilter.has('1')}>1xx</button>
         <button className={'chip' + (statusFilter.has('2') ? ' on' : '')} data-tone="2xx" onClick={() => toggleStatus('2')} aria-pressed={statusFilter.has('2')}>2xx</button>
@@ -2094,8 +1994,8 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
         <button className={'chip' + (statusFilter.has('4') ? ' on' : '')} data-tone="4xx" onClick={() => toggleStatus('4')} aria-pressed={statusFilter.has('4')}>4xx</button>
         <button className={'chip' + (statusFilter.has('5') ? ' on' : '')} data-tone="5xx" onClick={() => toggleStatus('5')} aria-pressed={statusFilter.has('5')}>5xx</button>
         <button className={'chip' + (statusFilter.has('-') ? ' on' : '')} onClick={() => toggleStatus('-')} aria-pressed={statusFilter.has('-')}>pending</button>
-      </div>
-      <span className="filter-label" style={{ marginLeft: 8 }}>Wire</span>
+      </div></div>
+      <div className="filter-group"><span className="filter-label">Wire</span>
       <div className="chip-group">
         {PROTO_FILTERS.map(p => (
           <button
@@ -2108,8 +2008,8 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
             {p.label}
           </button>
         ))}
-      </div>
-      <span className="filter-label" style={{ marginLeft: 8 }}>App</span>
+      </div></div>
+      <div className="filter-group"><span className="filter-label">App</span>
       <div className="chip-group">
         {APP_FILTERS.map(p => (
           <button
@@ -2122,9 +2022,9 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
             {p.label}
           </button>
         ))}
-      </div>
+      </div></div>
 
-      <div className="host-filter" style={{ marginLeft: 8 }}>
+      <div className="host-filter">
         <button ref={hostButtonRef} onClick={openHostMenu} aria-expanded={hostMenuOpen} aria-label="Open focus host menu">
           <Icon name="filter" size={11} stroke={1.8} />
           <span>focus host</span>
@@ -2137,7 +2037,7 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
             style={{ top: hostMenuPos.top, left: hostMenuPos.left, width: hostMenuPos.width }}
           >
             <div className="item" onClick={() => { setHostFocus([]); setHostFilter(null); setHostMenuOpen(false); }}>
-              <span className="menu-label">Show all hosts</span><span className="shortcut">{counts.total}</span>
+              <span className="menu-label">Show all hosts</span><span className="shortcut">{total}</span>
             </div>
             {hostCounts.length > 0 && <hr />}
             {hostCounts.length === 0 && (
@@ -2166,12 +2066,12 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
       )}
 
       <div className="spacer" />
-      {sortActive && (
+      {sortedBy && (
         <button onClick={onResetSort}
-                title="Reset sort to chronological"
-                aria-label="Reset sort to chronological"
+                title="Show the newest first again"
+                aria-label="Show the newest first again"
                 style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)', padding: '2px 8px', borderRadius: 4 }}>
-          sort: {sort.key} {sort.dir === 'asc' ? '↑' : '↓'} ✕
+          by {sortedBy.label.toLowerCase()} {sort.dir === 'asc' ? '↑' : '↓'} ✕
         </button>
       )}
       {viewMode && (
@@ -2181,21 +2081,22 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
         </div>
       )}
       <span className="filter-label" style={{ fontFamily: 'var(--font-mono)', textTransform: 'none', letterSpacing: 0, color: 'var(--text-mid)' }}>
-        {total} / {counts.total}
+        {shown} / {total}
       </span>
     </div>
   );
 }
 
 /* ===== Status bar ===== */
-function StatusBar({ counts, liveRefresh, sseConnected, t, runtime, setActiveRail }) {
+function StatusBar({ overview, liveRefresh, sseConnected, t, runtime, setActiveRail }) {
   const cfg = runtime?.config;
   const throttle = runtime?.throttle;
   const runtimeErrors = Object.entries(runtime?.errors || {});
   const bind = cfg ? `${cfg.bind_host || '127.0.0.1'}:${cfg.port || 8080}` : '—';
   const clientProxy = clientProxyAddress(cfg);
   const mitm = cfg ? (cfg.mitm_enabled ? 'on' : 'off') : '—';
-  const ca = runtime?.caBytes ? fmtBytes(runtime.caBytes) : 'unavailable';
+  const ca = runtime?.caBytes ? 'ready' : 'unavailable';
+  const answered = bucket => overview.status_buckets[bucket] || 0;
   const throttleText = throttle?.enabled
     ? `${throttle.latency_ms || 0} ms · ${throttle.bandwidth_limit_kbps || '∞'} kbps`
     : 'off';
@@ -2233,14 +2134,13 @@ function StatusBar({ counts, liveRefresh, sseConnected, t, runtime, setActiveRai
       )}
 
       <div className="right">
-        <div className="group"><span className="k">2xx</span><span className="v" style={{ color: 'var(--c-2xx)' }}>{counts.ok}</span></div>
-        <div className="group"><span className="k">3xx</span><span className="v" style={{ color: 'var(--c-3xx)' }}>{counts.redirect}</span></div>
-        <div className="group"><span className="k">4xx</span><span className="v" style={{ color: 'var(--c-4xx)' }}>{counts.client}</span></div>
-        <div className="group"><span className="k">5xx</span><span className="v" style={{ color: 'var(--c-5xx)' }}>{counts.server}</span></div>
+        <div className="group"><span className="k">2xx</span><span className="v" style={{ color: 'var(--c-2xx)' }}>{answered('2')}</span></div>
+        <div className="group"><span className="k">3xx</span><span className="v" style={{ color: 'var(--c-3xx)' }}>{answered('3')}</span></div>
+        <div className="group"><span className="k">4xx</span><span className="v" style={{ color: 'var(--c-4xx)' }}>{answered('4')}</span></div>
+        <div className="group"><span className="k">5xx</span><span className="v" style={{ color: 'var(--c-5xx)' }}>{answered('5')}</span></div>
         <div className="group"><span className="k">HELD</span><span className="v" style={{ color: 'var(--c-paused)' }}>{runtime?.breakpointHeld || 0}</span></div>
-        {counts.paused > 0 && <div className="group"><span className="k">PAUSED</span><span className="v" style={{ color: 'var(--c-paused)' }}>{counts.paused}</span></div>}
-        {counts.pending > 0 && <div className="group"><span className="k">PENDING</span><span className="v" style={{ color: 'var(--text-low)' }}>{counts.pending}</span></div>}
-        <div className="group"><span className="k">BYTES</span><span className="v">{fmtBytes(counts.bytes)}</span></div>
+        {answered('-') > 0 && <div className="group"><span className="k">PENDING</span><span className="v" style={{ color: 'var(--text-low)' }}>{answered('-')}</span></div>}
+        <div className="group"><span className="k">BYTES</span><span className="v">{fmtBytes(overview.bytes)}</span></div>
       </div>
     </div>
   );

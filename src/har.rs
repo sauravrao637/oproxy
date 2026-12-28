@@ -24,7 +24,9 @@ where
 ///
 /// oproxy-specific extension fields are prefixed with `_oproxy_` and are
 /// preserved on import so sessions roundtrip without data loss.
-use crate::session::{Exchange, InspectionMetrics, SessionSource};
+use crate::core::forward::ProtocolContext;
+use crate::session::{Exchange, InspectionMetrics, SessionSource, WsDirection, WsFrame};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
@@ -130,6 +132,65 @@ pub struct HarEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub oproxy_protocol_context: Option<crate::core::forward::ProtocolContext>,
+    // Extensions of browsers ────────────────────────────────────────────────
+    #[serde(
+        rename = "_webSocketMessages",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_empty_vec"
+    )]
+    pub web_socket_messages: Vec<HarWebSocketMessage>,
+    /// Why there is no response.
+    #[serde(rename = "_error", default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarWebSocketMessage {
+    /// `send` or `receive`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Seconds since 1970.
+    pub time: f64,
+    pub opcode: u8,
+    /// Text, or Base64 for binary messages.
+    pub data: String,
+}
+
+impl HarWebSocketMessage {
+    fn from_frame(frame: &WsFrame) -> Self {
+        let bytes = frame.payload_hex.as_deref().map(from_hex);
+        Self {
+            kind: match frame.direction {
+                WsDirection::ClientToServer => "send",
+                WsDirection::ServerToClient => "receive",
+            }
+            .to_string(),
+            time: frame.timestamp.timestamp_micros() as f64 / 1e6,
+            opcode: frame.opcode,
+            data: match bytes {
+                Some(bytes) => BASE64_STANDARD.encode(bytes),
+                None => frame.payload_text.clone().unwrap_or_default(),
+            },
+        }
+    }
+
+    fn to_frame(&self) -> WsFrame {
+        let is_text = self.opcode == 1;
+        let bytes = BASE64_STANDARD.decode(&self.data).ok().filter(|_| !is_text);
+        WsFrame {
+            timestamp: DateTime::from_timestamp_micros((self.time * 1e6) as i64)
+                .unwrap_or_default(),
+            direction: match self.kind.as_str() {
+                "send" => WsDirection::ClientToServer,
+                _ => WsDirection::ServerToClient,
+            },
+            opcode: self.opcode,
+            payload_len: bytes.as_ref().map_or(self.data.len(), Vec::len),
+            payload_text: bytes.is_none().then(|| self.data.clone()),
+            payload_hex: bytes.map(to_hex),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +314,12 @@ pub fn exchange_to_har_entry(ex: &Exchange) -> HarEntry {
         oproxy_stream_id: ex.stream_id,
         oproxy_downstream_protocol: ex.downstream_protocol.clone(),
         oproxy_protocol_context: ex.protocol_context.clone(),
+        web_socket_messages: ex
+            .ws_frames
+            .iter()
+            .map(HarWebSocketMessage::from_frame)
+            .collect(),
+        error: None,
     }
 }
 
@@ -418,6 +485,17 @@ pub fn har_entry_to_exchange(entry: &HarEntry) -> Exchange {
 
     let response = har_response_to_context(entry, &id);
     let metrics = har_entry_metrics(entry);
+    let ws_frames: Vec<_> = (entry.web_socket_messages.iter())
+        .map(HarWebSocketMessage::to_frame)
+        .collect();
+    let scheme = entry.request.url.split(':').next().unwrap_or_default();
+    let is_web_socket = matches!(scheme, "ws" | "wss") || !ws_frames.is_empty();
+    let protocol_context = entry
+        .oproxy_protocol_context
+        .clone()
+        .or_else(|| is_web_socket.then(|| ProtocolContext::websocket(scheme)));
+    let not_answered = entry.error.as_ref().filter(|_| response.is_none());
+    let not_answered = not_answered.map(|error| format!("Not answered: {error}"));
 
     Exchange {
         id,
@@ -434,17 +512,17 @@ pub fn har_entry_to_exchange(entry: &HarEntry) -> Exchange {
         response,
         metrics,
         source: SessionSource::Imported,
-        ws_frames: vec![],
+        ws_frames,
         events: vec![],
         flow: vec![],
-        note: entry.oproxy_note.clone(),
+        note: entry.oproxy_note.clone().or(not_answered),
         tags: entry.oproxy_tags.clone(),
         inspector_data: None,
         paused_at: None,
         connection_id: entry.connection.clone(),
         stream_id: entry.oproxy_stream_id,
         downstream_protocol: entry.oproxy_downstream_protocol.clone(),
-        protocol_context: entry.oproxy_protocol_context.clone(),
+        protocol_context,
     }
 }
 
@@ -490,6 +568,16 @@ fn har_entry_metrics(entry: &HarEntry) -> Option<InspectionMetrics> {
         tls_ms: entry.timings.ssl.map(|value| value as u64),
         protocol: non_empty_string(&entry.response.http_version),
     })
+}
+
+fn to_hex(bytes: Vec<u8>) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn from_hex(hex: &str) -> Vec<u8> {
+    let (digits, _) = hex.as_bytes().as_chunks::<2>();
+    let byte = |pair: &[u8; 2]| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
+    digits.iter().map_while(byte).collect()
 }
 
 fn non_empty_string(value: &str) -> Option<String> {
@@ -1206,5 +1294,47 @@ mod tests {
         });
         let imported = har_entry_to_exchange(&exchange_to_har_entry(&exchange));
         assert_eq!(imported.metrics.unwrap().dns_ms, Some(u64::MAX));
+    }
+
+    #[test]
+    fn browser_har_keeps_web_sockets_and_blocked_requests() {
+        let entry = |url: &str, status: u16, extra: serde_json::Value| {
+            let mut entry = serde_json::json!({
+                "startedDateTime": "2026-01-01T00:00:00Z", "time": 5.0, "cache": {},
+                "request": {
+                    "method": "GET", "url": url, "httpVersion": "", "headers": [], "cookies": [],
+                    "queryString": [], "headersSize": -1, "bodySize": 0,
+                },
+                "response": {
+                    "status": status, "statusText": "", "httpVersion": "", "headers": [],
+                    "cookies": [], "content": {"size": 0, "mimeType": "x-unknown"},
+                    "redirectURL": "", "headersSize": -1, "bodySize": -1,
+                },
+                "timings": {"send": 0.0, "wait": 5.0, "receive": 0.0},
+            });
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            har_entry_to_exchange(&serde_json::from_value(entry).unwrap())
+        };
+        let messages = serde_json::json!([
+            {"type": "send", "time": 1767225600.5, "opcode": 1, "data": "hi"},
+            {"type": "receive", "time": 1767225601.0, "opcode": 2, "data": "AAH/"},
+        ]);
+        let extra = serde_json::json!({"_webSocketMessages": messages});
+        let socket = entry("wss://a.test/live", 101, extra);
+        assert_eq!(socket.app_label(), "WebSocket");
+        assert_eq!(socket.ws_frames[0].payload_text.as_deref(), Some("hi"));
+        assert_eq!(socket.ws_frames[1].payload_hex.as_deref(), Some("0001ff"));
+        assert_eq!(socket.ws_frames[1].payload_len, 3);
+        let exported = exchange_to_har_entry(&socket).web_socket_messages;
+        assert_eq!(serde_json::to_value(exported).unwrap(), messages);
+
+        let error = serde_json::json!({"_error": "net::ERR_BLOCKED_BY_CLIENT"});
+        let blocked = entry("https://ads.test/", 0, error);
+        assert!(blocked.response.is_none());
+        let note = blocked.note.unwrap();
+        assert!(note.contains("ERR_BLOCKED_BY_CLIENT"), "{note}");
     }
 }

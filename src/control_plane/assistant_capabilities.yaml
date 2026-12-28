@@ -41,14 +41,15 @@ workspace_actions:
           properties:
             query:
               type: string
-              description: Search expression such as host:api.test.com, method:GET, status:500, tag:auth, graphql, grpc, or free text.
+              description: Words that must all appear, such as host:api.test.com, method:GET, status:500, status:4xx, tag:auth, graphql, grpc, or free text.
             regex:
               type: boolean
             methods:
               type: array
               items:
                 type: string
-                enum: [GET, POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, HEAD]
+                enum: [GET, POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, HEAD, OTHER]
+              description: OTHER stands for every method that is not listed.
             status_buckets:
               type: array
               items:
@@ -78,7 +79,7 @@ workspace_actions:
               properties:
                 key:
                   type: string
-                  enum: [idx, method, status, host, path, type, reqSize, total, ts, protocol]
+                  enum: [idx, method, status, host, path, type, reqSize, total, ts, protocol, app, source, tls, size]
                 dir:
                   type: string
                   enum: [asc, desc]

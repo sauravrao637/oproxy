@@ -32,6 +32,18 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   saving fails.
 - The scheme in a rule matches replies and WebSockets, host names match in any case, and a host
   in a rule may include a port.
+- Session list
+  - Every method is listed. The method filter has `Other` for the rare ones.
+  - Rows leave the list when they stop matching a filter, and new ones arrive whatever the
+    browser's clock says. Each browser tab keeps its own filters.
+  - Counts include the Wire and App filters, and the status bar counts all sessions.
+  - The search finds methods, statuses and tags, knows `status:4xx`, ignores case, and says
+    when a regex is not valid. Regexes search everything that words do.
+  - Columns sort by what they show, now also App, Source and TLS. The newest sessions come first.
+  - Closed details stay closed, and the structure view works with the keyboard.
+- Imported HAR files keep WebSocket messages, and requests a browser blocked are no longer
+  shown as pending. HAR exports include WebSocket messages.
+- `Ctrl`+`1`–`9` opens the pages in the order of the menu.
 - With no rule in the way, traffic passes through unchanged:
   - Compressed replies reach the client as the server sent them. Sessions still show them decoded.
   - Bodies of GET and HEAD requests are no longer lost, and uploads keep their `Content-Length`.

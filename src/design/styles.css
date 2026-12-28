@@ -346,6 +346,7 @@ input, select, textarea { font: inherit; color: inherit; }
   outline: none;
   transition: border-color 0.12s, box-shadow 0.12s;
 }
+.tb-search input[aria-invalid="true"] { border-color: var(--c-5xx); }
 .tb-search input::placeholder { color: var(--text-faint); }
 .tb-search input:focus {
   border-color: var(--accent);
@@ -510,10 +511,9 @@ body.resizing-split * {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
-  overflow-x: auto;
-  overflow-y: visible;
+  flex-wrap: wrap;
 }
-.filter-bar::-webkit-scrollbar { display: none; }
+.filter-group { display: inline-flex; align-items: center; gap: 8px; }
 
 .chip-group {
   display: inline-flex;
@@ -1176,6 +1176,7 @@ body.col-resizing .t tbody tr { background: inherit !important; }
   flex: 1;
   display: grid;
   place-items: center;
+  gap: 8px;
   color: var(--text-faint);
   font-size: 12px;
   padding: 40px;
@@ -2882,7 +2883,8 @@ kbd {
   padding: 1px 6px;
   border-radius: 3px;
 }
-.tree-leaf .path { color: var(--text); }
+.tree-node:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.tree-leaf .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
 .tree-leaf .status { font-size: 10.5px; margin-left: 4px; }
 
 /* Regex toggle in search */

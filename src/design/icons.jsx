@@ -23,6 +23,10 @@ const ICONS = {
     <circle cx="11" cy="11" r="6.5" />
     <path d="M16.5 16.5L21 21" />
   </>,
+  chart: <>
+    <path d="M4 4v16h16" />
+    <path d="M9 16v-4M13 16V8M17 16v-6" />
+  </>,
   record: <circle cx="12" cy="12" r="5" fill="currentColor" stroke="none" />,
   pause: <>
     <rect x="7" y="5" width="3.5" height="14" rx="1" fill="currentColor" stroke="none" />

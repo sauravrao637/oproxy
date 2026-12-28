@@ -69,7 +69,7 @@ pub struct InspectionMetrics {
     pub protocol: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionSource {
     #[default]
@@ -311,7 +311,7 @@ impl From<GrpcInfo> for InspectorData {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Exchange {
     pub id: String,
     pub timestamp: DateTime<Utc>,
@@ -1256,9 +1256,58 @@ fn enforce_budget(
     }
 }
 
+impl Exchange {
+    /// WebSockets open with a GET, and are shown as one.
+    pub fn shown_method(&self) -> &str {
+        match self.request.method.as_str() {
+            "WS" => "GET",
+            method => method,
+        }
+    }
+
+    /// How the client reached oproxy, such as `HTTP/2`.
+    pub fn wire_label(&self) -> String {
+        if let Some(context) = &self.protocol_context {
+            return context.downstream.label().to_string();
+        }
+        let recorded = self.downstream_protocol.clone().filter(|p| p != "admin");
+        let sent = || self.metrics.as_ref().and_then(|m| m.protocol.clone());
+        recorded
+            .or_else(sent)
+            .unwrap_or_else(|| "HTTP/1.1".to_string())
+    }
+
+    /// What was spoken on top of it.
+    pub fn app_label(&self) -> &'static str {
+        use crate::core::forward::{ApplicationProtocol, BodyMode, WireProtocol};
+        if let Some(context) = &self.protocol_context {
+            return match (
+                &context.application,
+                &context.downstream,
+                &context.body_mode,
+            ) {
+                (ApplicationProtocol::Grpc, ..) => "gRPC",
+                (_, WireProtocol::WebSocket, _) => "WebSocket",
+                (_, _, BodyMode::Tunnel) => "Tunnel",
+                _ => "HTTP",
+            };
+        }
+        let is_grpc = |data: &InspectorData| data.grpc.is_some();
+        if self.request.method.eq_ignore_ascii_case("WS") {
+            "WebSocket"
+        } else if self.inspector_data.as_ref().is_some_and(is_grpc) {
+            "gRPC"
+        } else if self.downstream_protocol.as_deref() == Some("SOCKS5") {
+            "Tunnel"
+        } else {
+            "HTTP"
+        }
+    }
+}
+
 // ── Search ────────────────────────────────────────────────────────────────────
 pub mod search;
-pub use search::parse_search_query;
+pub use search::Search;
 
 #[cfg(test)]
 mod tests {
@@ -1817,42 +1866,6 @@ mod tests {
         assert_eq!(m.dns_ms, Some(5));
         assert_eq!(m.tcp_connect_ms, Some(10));
         assert_eq!(m.tls_ms, Some(20));
-    }
-
-    #[test]
-    fn parse_search_query_tag_term() {
-        let terms = parse_search_query("tag:auth");
-        assert_eq!(terms.len(), 1);
-        let ex = Exchange {
-            id: "x".to_string(),
-            timestamp: Utc::now(),
-            updated_at: None,
-            request: RequestContext {
-                method: "GET".to_string(),
-                uri: "/x".to_string(),
-                headers: crate::middleware::HeaderMap::new(),
-                body: bytes::Bytes::new(),
-                host: "localhost".to_string(),
-                ..Default::default()
-            },
-            response: None,
-            metrics: None,
-            source: SessionSource::Proxy,
-            ws_frames: vec![],
-            events: vec![],
-            flow: vec![],
-            note: None,
-            tags: vec!["auth".to_string()],
-            inspector_data: None,
-            paused_at: None,
-            connection_id: None,
-            stream_id: None,
-            downstream_protocol: None,
-            protocol_context: None,
-        };
-        assert!(terms[0].matches(&ex));
-        let ex2 = Exchange { tags: vec![], ..ex };
-        assert!(!terms[0].matches(&ex2));
     }
 
     #[tokio::test]

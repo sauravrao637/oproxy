@@ -1,0 +1,152 @@
+// @ts-check
+const { test, expect } = require('@playwright/test');
+const { importSession, resetWorkspace, sampleSession } = require('./helpers');
+
+const rows = page => page.locator('.list-panel tbody tr');
+const total = page => page.locator('.filter-bar .filter-label').last();
+
+test.describe('Session list', () => {
+  test.beforeEach(async ({ request }) => {
+    await request.delete('/admin/sessions');
+    await resetWorkspace(request);
+  });
+  test.afterEach(async ({ request }) => { await resetWorkspace(request); });
+
+  const load = async (request, sessions) => {
+    for (const session of sessions) await importSession(request, sampleSession(session), true);
+  };
+
+  test('lists every method, and Other finds the rare ones', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/a' }, { id: 'b', method: 'PROPFIND', uri: 'http://a.test/b' }]);
+    await page.goto('/');
+    await expect(rows(page)).toHaveCount(2);
+    await page.getByRole('button', { name: 'Other', exact: true }).click();
+    await expect(rows(page)).toHaveCount(1);
+    await expect(rows(page)).toContainText('PROPFIND');
+  });
+
+  test('searches by what a row shows', async ({ page, request }) => {
+    await load(request, [
+      { id: 'a', uri: 'https://api.test/users', host: 'api.test', status: 404 },
+      { id: 'b', method: 'POST', uri: 'http://web.test/login', host: 'web.test' },
+    ]);
+    await page.goto('/');
+    const search = page.getByLabel('Filter requests');
+    for (const [query, path] of [['404', '/users'], ['post', '/login'], ['mitm', '/users'], ['Status:4xx', '/users'], ['HOST:web', '/login']]) {
+      await search.fill(query);
+      await expect(rows(page)).toHaveCount(1);
+      await expect(rows(page)).toContainText(path);
+    }
+    await expect(total(page)).toHaveText('1 / 2');
+    await page.getByRole('button', { name: 'Toggle regex search' }).click();
+    const regex = page.getByLabel('Regex filter requests');
+    await regex.fill('(');
+    await expect(regex).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.locator('.list-panel .empty')).toContainText('not a valid regex');
+    await regex.fill('^post .*login');
+    await expect(rows(page)).toHaveCount(1);
+  });
+
+  test('counts and the empty hint follow every filter, and it can be cleared', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/a', host: 'a.test' }, { id: 'b', uri: 'http://b.test/b', host: 'b.test' }]);
+    await page.goto('/');
+    await expect(total(page)).toHaveText('2 / 2');
+    await page.locator('.filter-bar button[title="gRPC"]').click();
+    await expect(total(page)).toHaveText('0 / 2');
+    await page.getByRole('button', { name: 'Clear filters' }).click();
+    await expect(total(page)).toHaveText('2 / 2');
+
+    await page.getByRole('button', { name: 'Open focus host menu' }).click();
+    await page.locator('.host-menu .item', { hasText: 'a.test' }).click();
+    await expect(rows(page)).toHaveCount(1);
+    await page.getByRole('button', { name: 'Open focus host menu' }).click();
+    await expect(page.locator('.host-menu .item', { hasText: 'b.test' })).toBeVisible();
+    await expect(page.locator('.statusbar')).toContainText('2xx2');
+  });
+
+  test('a session leaves the list when it stops matching', async ({ page, request }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'pending', exact: true }).click();
+    await expect(page.locator('.list-panel .empty')).toBeVisible();
+    const sent = request.post('/admin/forward', { data: { method: 'GET', url: 'http://10.255.255.1/slow', headers: {}, body: '' } }).catch(() => {});
+    await expect(rows(page)).toHaveCount(1);
+    await sent;
+    await expect(rows(page)).toHaveCount(0);
+    await expect(total(page)).toHaveText('0 / 1');
+  });
+
+  test('new sessions show up whatever the clock of the browser says', async ({ page, request }) => {
+    await page.addInitScript(() => {
+      const now = Date.now;
+      Date.now = () => now() + 3600_000;
+      const RealDate = Date;
+      // @ts-ignore
+      window.Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : [RealDate.now()])); } };
+    });
+    await page.goto('/');
+    await expect(page.locator('.list-panel .empty')).toContainText('No sessions captured');
+    await request.post('/admin/forward', { data: { method: 'GET', url: 'http://127.0.0.1:9/late', headers: {}, body: '' } });
+    await expect(rows(page)).toHaveCount(1);
+  });
+
+  test('closed details stay closed', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/a' }]);
+    await page.goto('/');
+    await rows(page).first().click();
+    await expect(page.locator('.detail-tabs')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.detail-tabs')).toBeHidden();
+    await load(request, [{ id: 'b', uri: 'http://a.test/b' }]);
+    await expect(rows(page)).toHaveCount(2);
+    await page.waitForTimeout(600);
+    await expect(page.locator('.detail-tabs')).toBeHidden();
+  });
+
+  test('two tabs keep their own filters', async ({ page, context, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/one' }, { id: 'b', uri: 'http://a.test/two' }]);
+    await page.goto('/');
+    const other = await context.newPage();
+    await other.goto('/');
+    await page.getByLabel('Filter requests').fill('one');
+    await expect(rows(page)).toHaveCount(1);
+    await other.getByLabel('Filter requests').fill('two');
+    await expect(rows(other)).toHaveCount(1);
+    await expect(rows(other)).toContainText('/two');
+    await other.waitForTimeout(500);
+    await expect(rows(page)).toContainText('/one');
+    await expect(other.getByLabel('Filter requests')).toHaveValue('two');
+  });
+
+  test('sorts by the size and content that are shown', async ({ page, request }) => {
+    const metrics = (request_size_bytes, response_size_bytes) => ({ latency_ms: 1, request_size_bytes, response_size_bytes, status_code: 200, ttfb_ms: 1, body_ms: 0 });
+    await load(request, [
+      { id: 'big', uri: 'http://a.test/big', metrics: metrics(1, 900), responseHeaders: { 'content-type': 'text/html' } },
+      { id: 'small', uri: 'http://a.test/small', metrics: metrics(500, 10), responseHeaders: { 'content-type': 'image/png' } },
+      { id: 'middle', uri: 'http://a.test/middle', metrics: metrics(2, 90), responseHeaders: { 'content-type': 'text/css' } },
+    ]);
+    await page.goto('/');
+    const order = async (header, expected) => {
+      await page.locator('thead th', { hasText: header }).click({ position: { x: 5, y: 5 } });
+      await expect(page.locator('tbody .cell-path')).toHaveText(expected);
+    };
+    await order('SIZE', [/small/, /middle/, /big/]);
+    await order('SIZE', [/big/, /middle/, /small/]);
+    await order('CONTENT', [/middle/, /big/, /small/]);
+    await page.getByRole('button', { name: 'Show the newest first again' }).click();
+    await expect(page.locator('thead th[aria-sort="descending"]')).toContainText('WHEN');
+  });
+
+  test('the structure view works with the keyboard', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/' }, { id: 'b', uri: 'http://a.test/api/users' }]);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Structure' }).click();
+    const tree = page.getByRole('tree');
+    await expect(tree.getByRole('treeitem')).toHaveCount(3);
+    await expect(tree).not.toContainText('//');
+    await tree.getByRole('treeitem', { name: /\/api/ }).focus();
+    await page.keyboard.press('ArrowRight');
+    await tree.getByRole('treeitem', { name: /users/ }).focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.detail-tabs')).toBeVisible();
+  });
+});

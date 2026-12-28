@@ -95,23 +95,59 @@ function pct(n, total) { return ((n / total) * 100) + '%'; }
 // align      → text-align for header and cells
 // tooltip    → extra hint shown in th title attribute
 const COLUMN_DEFS = [
-  { key: 'method',    label: 'METHOD',    sortKey: 'method',  defaultWidth: 64,  align: 'left'   },
+  { key: 'method',    label: 'METHOD',    sortKey: 'method',  defaultWidth: 78,  align: 'left'   },
   { key: 'status',    label: 'STATUS',    sortKey: 'status',  defaultWidth: 62,  align: 'left'   },
   { key: 'host',      label: 'HOST',      sortKey: 'host',    defaultWidth: 180, align: 'left'   },
   { key: 'path',      label: 'PATH',      sortKey: 'path',    defaultWidth: null, align: 'left'  }, // flex — gets remaining space
-  { key: 'app',       label: 'APP',       sortKey: null,      defaultWidth: 72,  align: 'center', tooltip: 'Application family' },
+  { key: 'app',       label: 'APP',       sortKey: 'app',     defaultWidth: 72,  align: 'center', tooltip: 'Application family' },
   { key: 'proto',     label: 'WIRE',      sortKey: 'protocol', defaultWidth: 68, align: 'center', tooltip: 'Downstream wire protocol' },
   { key: 'type',      label: 'CONTENT',   sortKey: 'type',    defaultWidth: 72,  align: 'left', tooltip: 'Payload/content shape' },
-  { key: 'source',    label: 'SOURCE',    sortKey: null,      defaultWidth: 76,  align: 'left', tooltip: 'Capture source' },
-  { key: 'tls',       label: 'TLS',       sortKey: null,      defaultWidth: 40,  align: 'center', tooltip: 'Transport security' },
-  { key: 'size',      label: 'SIZE',      sortKey: 'reqSize', defaultWidth: 68,  align: 'right'  },
+  { key: 'source',    label: 'SOURCE',    sortKey: 'source',  defaultWidth: 76,  align: 'left', tooltip: 'Capture source' },
+  { key: 'tls',       label: 'TLS',       sortKey: 'tls',     defaultWidth: 48,  align: 'center', tooltip: 'Transport security' },
+  { key: 'size',      label: 'SIZE',      sortKey: 'size',    defaultWidth: 68,  align: 'right', tooltip: 'Size of the reply, or of the request if there is none' },
   { key: 'time',      label: 'TIME',      sortKey: 'total',   defaultWidth: 72,  align: 'right'  },
   { key: 'waterfall', label: 'WATERFALL', sortKey: null,      defaultWidth: 170, align: 'left'   },
   { key: 'when',      label: 'WHEN',      sortKey: 'ts',      defaultWidth: 90,  align: 'right'  },
 ];
 
-const COL_STORAGE_KEY = 'oproxy_col_widths_v1';
+const COL_STORAGE_KEY = 'oproxy_col_widths_v2';
 const COL_MIN_WIDTH = 36;
+
+/** The newest sessions come first unless a column says otherwise. */
+const DEFAULT_SORT = { key: 'ts', dir: 'desc' };
+const isDefaultSort = ({ key, dir }) => key === DEFAULT_SORT.key && dir === DEFAULT_SORT.dir;
+
+/** The order after a click on the header of `key`: up, down, then the default again. */
+function nextSort(sort, key) {
+  if (sort.key !== key) return { key, dir: 'asc' };
+  if (sort.dir === 'asc') return { key, dir: 'desc' };
+  return key === DEFAULT_SORT.key ? { key, dir: 'asc' } : DEFAULT_SORT;
+}
+
+const shownSize = s => s.resSize || s.reqSize || 0;
+
+/** What each column shows, to sort by. */
+const SORT_VALUES = {
+  method: s => s.displayMethod,
+  status: s => s.status,
+  host: s => s.host,
+  path: s => s.path,
+  app: s => s.appProtocol,
+  protocol: s => s.wireProtocol,
+  type: s => contentLabel(s.type),
+  source: s => s.sourceLabel,
+  tls: s => (s.scheme === 'https' || s.scheme === 'wss' ? 0 : 1),
+  size: shownSize,
+  total: s => s.total,
+  ts: s => s.ts,
+};
+
+function sortSessions(sessions, { key, dir }) {
+  const value = SORT_VALUES[key];
+  const compare = (a, b) => (typeof a === 'string' ? a.localeCompare(b) : a - b);
+  const sign = dir === 'desc' ? -1 : 1;
+  return [...sessions].sort((a, b) => sign * (compare(value(a), value(b)) || a.ts - b.ts));
+}
 const PATH_MIN_WIDTH = 160;
 
 function loadColWidths() {
@@ -201,12 +237,11 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
   const colHead = (colDef) => {
     const { key, label, sortKey, align, tooltip } = colDef;
     const dir = (sortKey && sort.key === sortKey) ? sort.dir : null;
-    const sortHint = sortKey
-      ? (dir === 'asc'  ? ' · click to sort descending'
-       : dir === 'desc' ? ' · click to clear sort'
-       :                  ' · click to sort ascending')
-      : '';
-    const title = [tooltip, label + sortHint].filter(Boolean).join(' — ');
+    const next = sortKey && nextSort(sort, sortKey);
+    const sortHint = next && (next.key !== sortKey
+      ? 'Click to show the newest first again'
+      : `Click to sort ${next.dir === 'asc' ? 'up' : 'down'}`);
+    const title = [tooltip, sortHint].filter(Boolean).join('. ');
     const width = colWidths[key];
 
     return (
@@ -214,6 +249,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
         key={key}
         onClick={sortKey ? () => onSort(sortKey) : undefined}
         title={title}
+        aria-sort={dir ? (dir === 'asc' ? 'ascending' : 'descending') : undefined}
         style={{
           textAlign: align || 'left',
           width: width != null ? width + 'px' : undefined,
@@ -285,6 +321,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                   onClick={() => onSelect(s.id)}
                   onContextMenu={e => openSessionMenu(e, s)}
                   onKeyDown={e => {
+                    if (e.key === 'Enter' && e.target === e.currentTarget) onSelect(s.id);
                     if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) openSessionMenu(e, s, true);
                   }}>
                 {hasBulk && (
@@ -324,7 +361,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                 <td className="cell-type">{contentLabel(s.type)}</td>
                 <td className="cell-type" title={s.sourceLabel}>{s.sourceLabel}</td>
                 <td><span className={'tls-cell ' + tls}>{tls === 'ok' ? '🔒' : tls === 'tunnel' ? '⇿' : '○'}</span></td>
-                <td className="cell-num">{fmtBytes(s.resSize || s.reqSize)}</td>
+                <td className="cell-num">{fmtBytes(shownSize(s))}</td>
                 <td className="cell-num">{(s.paused || s.pending) ? '—' : fmtMs(s.total)}</td>
                 <td>
                   {!s.paused && !s.pending && <MiniWaterfall timing={s.timing} max={maxTotal} />}
@@ -344,31 +381,62 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
 function EmptyList({ state }) {
   return (
     <div className="empty">
-      {state?.title || 'No sessions match the current filters.'}
+      {state?.title}
       <br />
-      <span className="mute">{state?.hint || 'Try clearing search or method filters.'}</span>
+      <span className="mute">{state?.hint}</span>
+      {state?.onReset && <button className="btn sm" onClick={state.onReset}>Clear filters</button>}
+    </div>
+  );
+}
+
+/** One row of the tree. The arrow keys move between rows, and open and close them. */
+function TreeNode({ level, open, onToggle, selected, className = '', children, ...row }) {
+  const onKeyDown = (event) => {
+    const rows = [...event.currentTarget.closest('[role=tree]').querySelectorAll('[role=treeitem]')];
+    const focus = step => rows[rows.indexOf(event.currentTarget) + step]?.focus();
+    const keys = {
+      ArrowDown: () => focus(1),
+      ArrowUp: () => focus(-1),
+      ArrowRight: () => (open === false ? onToggle() : focus(1)),
+      ArrowLeft: () => (open ? onToggle() : focus(-1)),
+      Enter: event.currentTarget.click.bind(event.currentTarget),
+      ' ': event.currentTarget.click.bind(event.currentTarget),
+    };
+    if (!keys[event.key]) return row.onKeyDown?.(event);
+    event.preventDefault();
+    event.stopPropagation();
+    keys[event.key]();
+  };
+  return (
+    <div role="treeitem" tabIndex={0} aria-level={level} aria-expanded={open} aria-selected={!!selected}
+         className={`tree-node ${className}${selected ? ' selected' : ''}`}
+         style={{ paddingLeft: 14 + (level - 1) * 20 }}
+         onClick={onToggle} {...row} onKeyDown={onKeyDown}>
+      {open !== undefined && <span className="twig" aria-hidden="true">{open ? '▾' : '▸'}</span>}
+      {children}
     </div>
   );
 }
 
 /* Structure view — host/path tree */
 function StructureView({ sessions, selectedId, onSelect, emptyState, sessionActions }) {
-  const tree = React.useMemo(() => {
-    const t = {};
-    sessions.forEach(s => {
-      const segs = s.shownPath.split('/').filter(Boolean);
-      const seg = segs[0] || '/';
-      t[s.host] = t[s.host] || {};
-      t[s.host][seg] = t[s.host][seg] || [];
-      t[s.host][seg].push(s);
-    });
-    return t;
+  const hosts = React.useMemo(() => {
+    const hosts = new Map();
+    for (const session of sessions) {
+      const folder = '/' + (session.shownPath.split('/').find(Boolean) || '');
+      const folders = hosts.get(session.host) || new Map();
+      hosts.set(session.host, folders.set(folder, [...(folders.get(folder) || []), session]));
+    }
+    return hosts;
   }, [sessions]);
-  const [openHosts, setOpenHosts] = React.useState(() => new Set(Object.keys(tree)));
-  const [openSegs, setOpenSegs] = React.useState(() => new Set());
+  // Hosts start open, and their folders closed.
+  const [toggled, setToggled] = React.useState(() => new Set());
   const [contextMenu, setContextMenu] = React.useState(null);
-  const toggleHost = h => setOpenHosts(p => { const n = new Set(p); n.has(h) ? n.delete(h) : n.add(h); return n; });
-  const toggleSeg = key => setOpenSegs(p => { const n = new Set(p); n.has(key) ? n.delete(key) : n.add(key); return n; });
+  const toggle = key => setToggled(prev => {
+    const next = new Set(prev);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  });
   const openSessionMenu = (event, session, keyboard = false) => {
     event.preventDefault();
     event.stopPropagation();
@@ -382,49 +450,43 @@ function StructureView({ sessions, selectedId, onSelect, emptyState, sessionActi
 
   return (
     <div className="table-wrap" onClick={() => contextMenu && setContextMenu(null)}>
-      <div className="tree">
-        {Object.keys(tree).length === 0 && (
-          <EmptyList state={emptyState} />
-        )}
-        {Object.entries(tree).map(([host, segs]) => {
-          const hostOpen = openHosts.has(host);
-          const count = Object.values(segs).reduce((a, arr) => a + arr.length, 0);
+      {hosts.size === 0 && <EmptyList state={emptyState} />}
+      <div className="tree" role="tree" aria-label="Sessions by host and path">
+        {[...hosts].map(([host, folders]) => {
+          const hostOpen = !toggled.has(host);
+          const count = [...folders.values()].reduce((sum, leaves) => sum + leaves.length, 0);
           return (
-            <div key={host}>
-              <div className="tree-node" onClick={() => toggleHost(host)}>
-                <span className="twig">{hostOpen ? '▾' : '▸'}</span>
+            <React.Fragment key={host}>
+              <TreeNode level={1} open={hostOpen} onToggle={() => toggle(host)}>
                 <span className="name">{host}</span>
                 <span className="count">{count}</span>
-              </div>
-              {hostOpen && Object.entries(segs).map(([seg, leaves]) => {
-                const key = host + '/' + seg;
-                const segOpen = openSegs.has(key);
+              </TreeNode>
+              {hostOpen && [...folders].map(([folder, leaves]) => {
+                const key = host + folder;
+                const open = toggled.has(key);
                 return (
-                  <div key={key}>
-                    <div className="tree-node" style={{ paddingLeft: 34 }} onClick={() => toggleSeg(key)}>
-                      <span className="twig">{segOpen ? '▾' : '▸'}</span>
-                      <span className="name dim">/{seg}</span>
+                  <React.Fragment key={key}>
+                    <TreeNode level={2} open={open} onToggle={() => toggle(key)}>
+                      <span className="name dim">{folder}</span>
                       <span className="count">{leaves.length}</span>
-                    </div>
-                    {segOpen && leaves.map(s => (
-                      <div key={s.id}
-                           className={'tree-node tree-leaf' + (selectedId === s.id ? ' selected' : '')}
-                           style={{ paddingLeft: 56 }}
-                           tabIndex={0}
-                           onClick={() => onSelect(s.id)}
-                           onContextMenu={e => openSessionMenu(e, s)}
-                           onKeyDown={e => {
-                             if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) openSessionMenu(e, s, true);
-                           }}>
-                        <span className="cell-method" data-m={s.method}>{s.method}</span>
+                    </TreeNode>
+                    {open && leaves.map(s => (
+                      <TreeNode key={s.id} level={3} className="tree-leaf" selected={selectedId === s.id}
+                                title={s.shownPath + s.shownQuery}
+                                onClick={() => onSelect(s.id)}
+                                onContextMenu={e => openSessionMenu(e, s)}
+                                onKeyDown={e => {
+                                  if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) openSessionMenu(e, s, true);
+                                }}>
+                        <span className="cell-method" data-m={s.displayMethod}>{s.displayMethod}</span>
                         <span className="path">{s.shownPath}{s.shownQuery && <span className="dim">{s.shownQuery}</span>}</span>
-                        <span className="status cell-status" data-c={statusBucket(s.status)}>{s.status || '⏸'}</span>
-                      </div>
+                        <span className="status cell-status" data-c={s.paused ? 'bp' : statusBucket(s.status)}>{s.paused ? '⏸' : s.pending ? '···' : (s.status || '—')}</span>
+                      </TreeNode>
                     ))}
-                  </div>
+                  </React.Fragment>
                 );
               })}
-            </div>
+            </React.Fragment>
           );
         })}
       </div>
@@ -435,4 +497,5 @@ function StructureView({ sessions, selectedId, onSelect, emptyState, sessionActi
 
 window.StructureView = StructureView;
 window.SessionsTable = SessionsTable;
+Object.assign(window, { SORT_COLUMNS: COLUMN_DEFS, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, SORT_VALUES });
 window.MiniWaterfall = MiniWaterfall;

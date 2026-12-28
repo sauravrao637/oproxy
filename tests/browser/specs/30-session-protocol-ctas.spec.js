@@ -148,7 +148,7 @@ test.describe('Session protocol CTA parity', () => {
     await page.locator('.filter-bar button[title="gRPC"]').click();
 
     await page.getByTitle(/Downstream wire protocol/).click();
-    await expect(page.getByTitle('Reset sort to chronological')).toBeVisible();
+    await expect(page.getByTitle('Show the newest first again')).toBeVisible();
     await expect(page.locator('tbody tr', { hasText: 'protocol-socks.example' })).toBeVisible();
   });
 

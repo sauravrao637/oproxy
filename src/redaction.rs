@@ -157,6 +157,11 @@ pub(crate) fn redact_exchange(mut ex: Exchange) -> Exchange {
         let body = redact_body_text(&response.body_text());
         response.set_body_text(redact_known_values(&body, &sensitive_values));
     }
+    for frame in &mut ex.ws_frames {
+        frame.payload_text = frame.payload_text.as_deref().map(redact_body_text);
+        // Secrets cannot be found in binary messages.
+        frame.payload_hex = None;
+    }
     ex
 }
 

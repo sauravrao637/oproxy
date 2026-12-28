@@ -2,7 +2,7 @@ use crate::middleware::plugins::breakpoints::{
     BreakpointContext, BreakpointManager, BreakpointResolution, BreakpointRule, BreakpointType,
 };
 use crate::session::SharedSessionManager;
-use crate::session::{Exchange, parse_search_query};
+use crate::session::{Exchange, Search};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,7 +20,24 @@ pub struct SessionListResponse {
     pub filtered_total: usize,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    /// What the sessions that match consist of.
     pub facets: SessionListFacets,
+    /// What all sessions consist of.
+    pub overview: SessionOverview,
+    /// The time this list stands for. Pass it as `since` to get what changed after it.
+    pub as_of: chrono::DateTime<chrono::Utc>,
+    /// Sessions that changed after `since` and do not match the filter.
+    pub not_matching: Vec<String>,
+    /// Why the query is not a valid regex. Nothing matches it then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SessionOverview {
+    pub status_buckets: BTreeMap<String, usize>,
+    pub hosts: BTreeMap<String, usize>,
+    pub bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -115,13 +132,20 @@ impl ApiHandler {
 
     /// List sessions with typed backend filtering, sorting, facets, and pagination.
     pub async fn list_sessions(&self, options: SessionListOptions) -> SessionListResponse {
+        let as_of = chrono::Utc::now();
         let all = self.session_manager.get_all_sessions();
         let total = all.len();
-        let mut sessions: Vec<_> = all
-            .into_iter()
-            .filter(|session| matches_since(session, options.since))
-            .filter(|session| matches_session_filter(session, &options.filter))
-            .collect();
+        let overview = build_overview(&all);
+        let search = Search::parse(&options.filter.query, options.filter.regex);
+        let changed = all.into_iter().filter(|s| matches_since(s, options.since));
+        let (mut sessions, others): (Vec<_>, Vec<_>) = changed.partition(|session| {
+            matches_session_filter(session, &options.filter)
+                && search.as_ref().is_ok_and(|search| search.matches(session))
+        });
+        let not_matching = match options.since {
+            Some(_) => others.into_iter().map(|session| session.id).collect(),
+            None => Vec::new(),
+        };
         let facets = build_facets(&sessions);
         let filtered_total = sessions.len();
         sort_sessions(&mut sessions, &options.filter.sort);
@@ -153,6 +177,10 @@ impl ApiHandler {
             limit: options.limit,
             offset: options.offset,
             facets,
+            overview,
+            as_of,
+            not_matching,
+            query_error: search.err(),
         }
     }
 
@@ -236,11 +264,19 @@ fn matches_since(session: &Exchange, since: Option<chrono::DateTime<chrono::Utc>
     }
 }
 
+/// Methods the list can be filtered by.
+pub const COMMON_METHODS: &[&str] = &[
+    "GET", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "HEAD",
+];
+/// Stands for every method that is not in [`COMMON_METHODS`].
+pub const OTHER_METHODS: &str = "OTHER";
+
 fn matches_session_filter(session: &Exchange, filter: &SessionListFilter) -> bool {
     if let Some(methods) = &filter.methods
-        && !methods
-            .iter()
-            .any(|method| session.request.method.eq_ignore_ascii_case(method))
+        && !methods.iter().any(|method| match method.as_str() {
+            OTHER_METHODS => !COMMON_METHODS.contains(&session.shown_method()),
+            method => session.shown_method().eq_ignore_ascii_case(method),
+        })
     {
         return false;
     }
@@ -271,23 +307,6 @@ fn matches_session_filter(session: &Exchange, filter: &SessionListFilter) -> boo
         return false;
     }
 
-    let query = filter.query.trim();
-    if !query.is_empty() {
-        if filter.regex {
-            let Ok(re) = regex::Regex::new(query) else {
-                return false;
-            };
-            if !re.is_match(&session_filter_haystack(session)) {
-                return false;
-            }
-        } else {
-            let terms = parse_search_query(query);
-            if !terms.iter().all(|term| term.matches(session)) {
-                return false;
-            }
-        }
-    }
-
     true
 }
 
@@ -301,7 +320,11 @@ fn sort_sessions(sessions: &mut [Exchange], sort: &SessionSort) {
         "type" => sessions.sort_by_key(session_kind),
         "reqSize" => sessions.sort_by_key(request_size),
         "total" => sessions.sort_by_key(session_latency),
-        "protocol" => sessions.sort_by_key(session_protocol),
+        "protocol" => sessions.sort_by_key(Exchange::wire_label),
+        "app" => sessions.sort_by_key(Exchange::app_label),
+        "size" => sessions.sort_by_key(shown_size),
+        "source" => sessions.sort_by_key(|session| session.source),
+        "tls" => sessions.sort_by_key(|session| !is_encrypted(session)),
         _ => sessions.sort_by_key(|session| session.timestamp),
     }
 
@@ -327,6 +350,23 @@ fn build_facets(sessions: &[Exchange]) -> SessionListFacets {
             .or_default() += 1;
     }
     facets
+}
+
+fn build_overview(sessions: &[Exchange]) -> SessionOverview {
+    let mut overview = SessionOverview::default();
+    for session in sessions {
+        let bucket = status_bucket(session).to_string();
+        *overview.status_buckets.entry(bucket).or_default() += 1;
+        let host = session.request.host.clone();
+        *overview.hosts.entry(host).or_default() += 1;
+        overview.bytes += request_size(session) + response_size(session);
+    }
+    overview
+}
+
+fn is_encrypted(session: &Exchange) -> bool {
+    let uri = &session.request.uri;
+    uri.starts_with("https:") || uri.starts_with("wss:")
 }
 
 fn status_bucket(session: &Exchange) -> &'static str {
@@ -390,33 +430,28 @@ fn request_size(session: &Exchange) -> usize {
         .unwrap_or_else(|| session.request.body.len())
 }
 
+fn response_size(session: &Exchange) -> usize {
+    match (&session.metrics, &session.response) {
+        (Some(metrics), _) => metrics.response_size_bytes,
+        (None, Some(response)) => response.body.len(),
+        (None, None) => 0,
+    }
+}
+
+/// The list shows the size of the reply, or of the request if there is none.
+fn shown_size(session: &Exchange) -> usize {
+    match response_size(session) {
+        0 => request_size(session),
+        size => size,
+    }
+}
+
 fn session_latency(session: &Exchange) -> u64 {
     session
         .metrics
         .as_ref()
         .map(|metrics| metrics.latency_ms)
         .unwrap_or(0)
-}
-
-/// Sort key for the negotiated protocol column (e.g. "HTTP/1.1" < "HTTP/2").
-/// Sessions with no captured protocol sort together at the end of an ascending sort.
-fn session_protocol(session: &Exchange) -> String {
-    session
-        .metrics
-        .as_ref()
-        .and_then(|metrics| metrics.protocol.clone())
-        .unwrap_or_default()
-}
-
-fn session_filter_haystack(session: &Exchange) -> String {
-    format!(
-        "{} {} {} {} {}",
-        session.request.uri,
-        session.request.method,
-        session.request.host,
-        session_kind(session),
-        session.tags.join(" ")
-    )
 }
 
 /// Pretty-print a body string based on its content-type.
@@ -909,5 +944,49 @@ mod tests {
             out, raw,
             "vendor +json types are not pretty-printed by current impl"
         );
+    }
+
+    #[tokio::test]
+    async fn changes_since_the_last_list_include_what_left_the_filter() {
+        let h = make_handler();
+        let sessions = &h.session_manager;
+        sessions.record_request("a".to_string(), req_with("GET", "a.test", "/a"));
+        sessions.record_request("b".to_string(), req_with("PROPFIND", "b.test", "/b"));
+        sessions.flush().await;
+        let mut options = SessionListOptions {
+            filter: SessionListFilter {
+                status_buckets: Some(vec!["-".to_string()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first = h.list_sessions(options.clone()).await;
+        assert_eq!((first.sessions.len(), first.not_matching.len()), (2, 0));
+
+        let reply = ResponseContext {
+            status: 200,
+            ..Default::default()
+        };
+        sessions.record_response("a".to_string(), reply, Default::default());
+        sessions.flush().await;
+        options.since = Some(first.as_of);
+        let next = h.list_sessions(options).await;
+        assert_eq!(next.not_matching, ["a"]);
+        assert_eq!(next.sessions[0].id, "b");
+        assert_eq!(next.overview.hosts.len(), 2);
+
+        let only = |methods: &[&str], query: &str| SessionListOptions {
+            filter: SessionListFilter {
+                methods: Some(methods.iter().map(|m| m.to_string()).collect()),
+                query: query.to_string(),
+                regex: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let other = h.list_sessions(only(&[OTHER_METHODS], "")).await;
+        assert_eq!(other.sessions[0].id, "b");
+        let invalid = h.list_sessions(only(&["GET"], "(")).await;
+        assert!(invalid.query_error.is_some() && invalid.sessions.is_empty());
     }
 }
