@@ -49,16 +49,13 @@ test.describe('Throttle', () => {
     await expect(toggle).toHaveAttribute('aria-pressed', 'true');
     await page.getByRole('button', { name: 'Apply throttling' }).click();
 
-    let state = await (await request.get('/admin/throttling')).json();
-    expect(state.enabled).toBe(true);
-    expect(state.latency_ms).toBe(2);
-    expect(state.bandwidth_limit_kbps).toBe(30000);
+    const saved = async () => (await request.get('/admin/throttling')).json();
+    await expect.poll(saved).toMatchObject({ enabled: true, latency_ms: 2, bandwidth_limit_kbps: 30000 });
 
     await toggle.click();
     await expect(toggle).toHaveAttribute('aria-pressed', 'false');
     await page.getByRole('button', { name: 'Apply throttling' }).click();
 
-    state = await (await request.get('/admin/throttling')).json();
-    expect(state.enabled).toBe(false);
+    await expect.poll(saved).toMatchObject({ enabled: false });
   });
 });

@@ -305,7 +305,6 @@ pub(super) async fn forward_http_exchange(
         },
         ..Default::default()
     };
-    let request_size_bytes = req_ctx.body.len();
     state
         .api_handler
         .session_manager
@@ -353,24 +352,18 @@ pub(super) async fn forward_http_exchange(
                 state,
                 &session_id,
                 display_uri,
-                request_size_bytes,
+                req_ctx.body.len(),
                 *response,
             )
             .await);
         }
     }
 
-    // Resolve the actual upstream target. DNS override/Map Remote may have
-    // rewritten req_ctx.destination during the chain above; fall back to the
-    // literal request URL when apply_proxy_rules is off (or nothing matched).
-    let (send_url, send_headers) = if req.apply_proxy_rules {
-        let axum_uri: axum::http::Uri = req.url.parse().map_err(|e| {
-            ForwardFailure::BadRequest(format!("Invalid URL for routing resolution: {e}"))
-        })?;
-        match state
-            .proxy_engine
-            .prepare_upstream(&mut req_ctx, &axum_uri, &req.url)
-        {
+    // Send what the chain above left in req_ctx: rules, scripts and breakpoints
+    // may have changed any part of it. Without them, send the request as given.
+    let request_size_bytes = req_ctx.body.len();
+    let (method, send_url, send_headers) = if req.apply_proxy_rules {
+        match state.proxy_engine.prepare_upstream(&mut req_ctx) {
             Ok(upstream) => {
                 // Re-check the admin egress policy against the *resolved*
                 // destination, not just the original URL - otherwise a DNS
@@ -389,7 +382,7 @@ pub(super) async fn forward_http_exchange(
                 {
                     return Err(ForwardFailure::EgressBlocked(e));
                 }
-                (upstream.url, Some(upstream.headers))
+                (upstream.method, upstream.url, Some(upstream.headers))
             }
             Err(resp) => {
                 return Ok(short_circuit_to_forward_resp(
@@ -403,15 +396,15 @@ pub(super) async fn forward_http_exchange(
             }
         }
     } else {
-        (req.url.clone(), None)
+        let method = if is_grpc {
+            reqwest::Method::POST
+        } else {
+            method
+        };
+        (method, req.url.clone(), None)
     };
 
     // Build and send request using the proxy engine's http client
-    let method = if is_grpc {
-        reqwest::Method::POST
-    } else {
-        method
-    };
     let mut builder = state
         .proxy_engine
         .http_client()
@@ -436,8 +429,8 @@ pub(super) async fn forward_http_exchange(
         // Servers reject calls from clients that do not announce this.
         builder = builder.header("te", "trailers");
     }
-    if is_grpc || !body_bytes.is_empty() {
-        builder = builder.body(body_bytes.clone());
+    if is_grpc || !req_ctx.body.is_empty() {
+        builder = builder.body(req_ctx.body.clone());
     }
 
     let t0 = std::time::Instant::now();

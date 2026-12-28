@@ -81,7 +81,12 @@ impl Middleware for InspectionMiddleware {
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
-        if ctx.session_id.is_some() {
+        if let Some(id) = &ctx.session_id {
+            // Already recorded, by Compose or when a breakpoint held it.
+            if !ctx.inspector.is_empty() {
+                let inspector = std::mem::take(&mut ctx.inspector);
+                self.session_manager.update_inspector_data(id, inspector);
+            }
             return MiddlewareAction::Continue;
         }
 
@@ -102,7 +107,7 @@ impl Middleware for InspectionMiddleware {
         self.session_manager.record_request(id.clone(), recorded);
         let _ = ctx.take_flow();
 
-        if inspector.jwt.is_some() || inspector.graphql.is_some() || inspector.grpc.is_some() {
+        if !inspector.is_empty() {
             self.session_manager.update_inspector_data(&id, inspector);
         }
 
@@ -299,7 +304,7 @@ const INTERNAL_HEADERS: &[&str] = &[
     "x-oproxy-admin-token",
 ];
 
-fn strip_internal_headers(headers: &mut crate::middleware::HeaderMap) {
+pub(crate) fn strip_internal_headers(headers: &mut crate::middleware::HeaderMap) {
     headers.retain(|name, _| {
         let name = name.trim().to_ascii_lowercase();
         !INTERNAL_HEADERS.contains(&name.as_str())

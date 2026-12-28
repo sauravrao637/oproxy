@@ -513,6 +513,11 @@ body.resizing-split * {
   overflow: auto;
   position: relative;
 }
+/* Stay in view when the table is wider than its panel. */
+.table-wrap > .empty {
+  position: sticky;
+  left: 0;
+}
 .t {
   min-width: 980px;
   width: 100%;

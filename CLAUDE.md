@@ -86,7 +86,8 @@ pub trait Middleware: Send + Sync {
 12. Lua (custom request/response logic)
 13. Inspection response-pass (record response)
 
-Plugins running before step 9 record the original request. Steps 10–12 can short-circuit with `StopAndReturn`, preventing upstream forwarding.
+Whatever step changes a request, the session shows it as it is sent: the engine compares
+the request before and after the chain and updates the recording. Steps 10–12 can short-circuit with `StopAndReturn`, preventing upstream forwarding.
 
 ### Internal middleware ↔ engine side-channel
 
@@ -175,7 +176,7 @@ Key env vars: `OPROXY_PORT`, `OPROXY_BIND_HOST`, `OPROXY_MITM_ENABLED`, `OPROXY_
 
 ### Lua scripting
 
-`middleware/plugins/lua_engine.rs` creates a fresh sandboxed `Lua` state per request. Globals `io`, `os`, `package`, `require`, `load`, `loadfile`, `dofile`, and `debug` are removed. Scripts interact through the `request` and `response` tables. `abort(status, body)` sets a typed mock response and returns `StopAndReturn`. The `vendored` feature bundles Lua 5.4.
+`middleware/plugins/lua_engine.rs` creates a fresh sandboxed `Lua` state per request. Globals `io`, `os`, `package`, `require`, `load`, `loadfile`, `dofile`, and `debug` are removed. Scripts interact through the `request` (`method`, `uri`, `headers`, `body`) and `response` (`status`, `headers`, `body`) tables; set a header to `nil` to remove it. `abort(status, body)` sets a typed mock response and returns `StopAndReturn`. The `vendored` feature bundles Lua 5.4.
 
 ### Map Local (file mocking)
 

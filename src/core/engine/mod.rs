@@ -3,6 +3,7 @@ mod dependency_tests;
 
 use crate::core::forward::{ProtocolContext, WireProtocol};
 use crate::middleware::chain::MiddlewareChain;
+use crate::middleware::plugins::inspection::strip_internal_headers;
 use crate::middleware::{
     MiddlewareAction, RequestContext, ResponseContext, StreamEnd, header_value, remove_header,
 };
@@ -697,7 +698,12 @@ impl ProxyEngine {
         metadata: RequestMetadata<'_>,
     ) -> MiddlewareOutcome {
         let chain = self.middleware_chain.read().await.clone();
-        match chain.execute_request(request).await {
+        let received = request.clone();
+        let action = chain.execute_request(request).await;
+        if !request.same_message(&received) {
+            self.record_changed_request(request).await;
+        }
+        match action {
             MiddlewareAction::Continue => MiddlewareOutcome::Continue,
             MiddlewareAction::StopAndReturn => {
                 if let Some(intercepted) = request.mock_response.take() {
@@ -719,6 +725,17 @@ impl ProxyEngine {
                     (StatusCode::FORBIDDEN, "Request stopped by middleware").into_response(),
                 ))
             }
+        }
+    }
+
+    /// Makes the session show the request as it is sent, whatever changed it and
+    /// whenever it was first recorded.
+    async fn record_changed_request(&self, request: &RequestContext) {
+        let sessions = self.short_circuit_session_manager.read().await.clone();
+        if let (Some(sessions), Some(id)) = (sessions, &request.session_id) {
+            let mut request = request.clone();
+            strip_internal_headers(&mut request.headers);
+            sessions.record_changed_request(id, request);
         }
     }
 
@@ -754,12 +771,10 @@ impl ProxyEngine {
     pub(crate) fn prepare_upstream(
         &self,
         request: &mut RequestContext,
-        uri: &axum::http::Uri,
-        fallback_uri: &str,
     ) -> Result<PreparedUpstream, Box<Response>> {
         let destination = request.destination.take();
         sanitize_forwarded_request_headers(&mut request.headers);
-        let path = upstream_path(uri, fallback_uri);
+        let path = upstream_path(&request.uri);
         let url = target_url(
             destination.as_deref(),
             &request.host,
@@ -1225,7 +1240,7 @@ impl ProxyEngine {
             )
             .await;
 
-        let upstream = match self.prepare_upstream(&mut req_ctx, &uri, &req_uri) {
+        let upstream = match self.prepare_upstream(&mut req_ctx) {
             Ok(upstream) => upstream,
             Err(response) => {
                 if let Some(guard) = terminal_guard.as_mut() {
@@ -1621,7 +1636,7 @@ impl ProxyEngine {
             )
             .await;
 
-        let upstream = match self.prepare_upstream(&mut req_ctx, &uri, &req_uri) {
+        let upstream = match self.prepare_upstream(&mut req_ctx) {
             Ok(upstream) => upstream,
             Err(response) => {
                 if let Some(guard) = terminal_guard.as_mut() {
@@ -2224,6 +2239,20 @@ mod tests {
             display_request_uri(&uri, Some("https://example.com"), "example.com"),
             "https://example.com/"
         );
+    }
+
+    #[test]
+    fn upstream_path_is_what_follows_the_host() {
+        for (uri, path) in [
+            ("http://h/a?b=1", "/a?b=1"),
+            ("http://h", "/"),
+            ("http://h?b=1", "/?b=1"),
+            ("https://h:1/a?u=http://x/y", "/a?u=http://x/y"),
+            ("/a?u=http://x/y", "/a?u=http://x/y"),
+            ("http://h/a#part", "/a"),
+        ] {
+            assert_eq!(super::wire::upstream_path(uri), path, "{uri}");
+        }
     }
 
     #[test]

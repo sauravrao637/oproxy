@@ -983,6 +983,44 @@ mod tests {
     }
 
     #[test]
+    fn editing_the_address_moves_the_request() {
+        for (uri, host, expected_uri, expected_route) in [
+            ("/new?a=1", "a.example", "https://a.example/new?a=1", None),
+            (
+                "https://b.example/new",
+                "a.example",
+                "https://b.example/new",
+                Some("https://b.example"),
+            ),
+            (
+                "http://a.example/",
+                "a.example",
+                "http://a.example/",
+                Some("http://a.example"),
+            ),
+            (
+                "https://a.example/old",
+                "b.example",
+                "https://b.example/old",
+                Some("https://b.example"),
+            ),
+        ] {
+            let mut ctx = req("https://a.example/old", "");
+            ctx.host = "a.example".into();
+            ctx.destination = Some("https://staging.example".into());
+            let edited = edited(&ctx, |json| {
+                json["uri"] = uri.into();
+                json["host"] = host.into();
+            });
+            ctx.apply_edits(edited);
+            assert_eq!(ctx.uri, expected_uri);
+            // Only a new address overrides where a rule already sends it.
+            let route = expected_route.unwrap_or("https://staging.example");
+            assert_eq!(ctx.destination.as_deref(), Some(route), "{uri}");
+        }
+    }
+
+    #[test]
     fn editing_a_response_keeps_repeated_headers_and_corrects_the_length() {
         let mut ctx = res("/modify", "short");
         ctx.headers.insert("content-length", "5");
