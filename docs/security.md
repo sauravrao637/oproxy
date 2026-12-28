@@ -99,6 +99,8 @@ Lua scripts are stored in `lua_scripts.json` and run for each request/response w
 
 The Lua environment removes selected globals such as `io`, `os`, `package`, `require`, `load`, `loadfile`, `dofile`, `debug`, and `coroutine`. Scripts still can modify traffic and abort requests, so only enable scripts you trust.
 
+For each message, a script may run for 500 ms and use 64 MB of memory, plus room for copies of the body. Change this with `lua_timeout_ms` and `lua_memory_limit_mb`, or set either to `0` for no limit.
+
 Bodies reach scripts as Lua strings holding the exact bytes, so binary traffic is safe to inspect and passes through unchanged.
 
 ## Webhooks

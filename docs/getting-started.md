@@ -14,12 +14,15 @@ docker run --rm \
   -p 127.0.0.1:1080:1080 \
   -e OPROXY_BIND_HOST=0.0.0.0 \
   -e OPROXY_MITM_ENABLED=true \
+  -e OPROXY_ALLOW_REMOTE_ADMIN=true \
+  -e OPROXY_ADMIN_TOKEN=change-me-to-a-strong-secret \
   -v oproxy-certs:/app/certs \
   -v oproxy-storage:/app/storage \
   oproxy:latest
 ```
 
-Open `http://127.0.0.1:8080`.
+Open `http://127.0.0.1:8080` and sign in with the token. [Docker](docker.md) explains the
+settings.
 
 ### Source
 

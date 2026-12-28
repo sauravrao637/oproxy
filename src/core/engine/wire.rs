@@ -222,18 +222,9 @@ pub(super) fn target_url(
 pub(super) fn upstream_headers(
     headers: &crate::middleware::HeaderMap,
 ) -> reqwest::header::HeaderMap {
-    let mut upstream = reqwest::header::HeaderMap::new();
-    for (name, value) in headers {
-        if name == "host" || name == "content-length" {
-            continue;
-        }
-        if let (Ok(name), Ok(value)) = (
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
-        ) {
-            upstream.append(name, value);
-        }
-    }
+    let mut upstream = headers.to_http();
+    upstream.remove(reqwest::header::HOST);
+    upstream.remove(reqwest::header::CONTENT_LENGTH);
     upstream
 }
 

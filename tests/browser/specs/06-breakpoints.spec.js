@@ -159,15 +159,30 @@ test.describe('Breakpoints', () => {
     await dialog.getByPlaceholder('api.example.com').fill('ui-frame-break.example.com');
     await page.getByRole('button', { name: 'Save', exact: true }).click();
 
-    const rules = await (await request.get('/admin/breakpoints')).json();
-    const saved = rules.find(r => r.location?.host === 'ui-frame-break.example.com');
-    expect(saved).toBeTruthy();
+    let saved;
+    await expect.poll(async () => {
+      const rules = await (await request.get('/admin/breakpoints')).json();
+      saved = rules.find(r => r.location?.host === 'ui-frame-break.example.com');
+      return saved;
+    }).toBeTruthy();
     expect(saved.tier).toBe('frame');
     expect(saved.location).toMatchObject({
       wire_protocol: 'websocket',
       body_mode: 'frames',
     });
     expect(saved.location.methods || []).not.toContain('WS');
+  });
+
+  test('the list says which requests a breakpoint stops', async ({ page, request }) => {
+    await request.post('/admin/breakpoints', {
+      data: { id: '', location: location({ path: '/only-here' }), bp_type: 'Request', enabled: true },
+    });
+    await gotoRail(page, 'Breakpoints');
+    const row = page.locator('.rule-row', { hasText: '/only-here' });
+    await expect(row.locator('.rule-pattern')).toHaveText('/only-here');
+    await expect(row).not.toContainText('all requests');
+    const left = cell => cell.evaluate(el => el.getBoundingClientRect().left);
+    expect(await left(page.locator('.rule-head-rich > div').nth(2))).toBeCloseTo(await left(row.locator('.col-action-rich')), 0);
   });
 
   test('an edited request is sent and listed as edited', async ({ page, request }) => {

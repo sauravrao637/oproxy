@@ -110,7 +110,7 @@ def https_fault(fault):
             origin.server.server_close()
         if fault == "suppressed-capture":
             proxy.client.post(proxy.url + "/admin/capture-filter", timeout=2,
-                              json={"mode": "denylist", "hosts": ["127.0.0.1"]}).raise_for_status()
+                              json={"mode": "denylist", "hosts": ["localhost"]}).raise_for_status()
         ca_path = origin.ca_path if fault == "client-trust" else None
         if fault == "missing-ca":
             ca_path = proxy.root / 'absent-ca.pem'

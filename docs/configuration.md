@@ -21,6 +21,7 @@ Configuration precedence is:
 | `timeout_secs` | none | `30` | `30` |
 | `connect_timeout_secs` | `OPROXY_CONNECT_TIMEOUT_SECS` | `10` | `10` |
 | `handshake_timeout_secs` | `OPROXY_HANDSHAKE_TIMEOUT_SECS` | `10` | `10` |
+| `idle_timeout_secs` | `OPROXY_IDLE_TIMEOUT_SECS` | `0` (never) | `0` |
 | `shutdown_grace_secs` | `OPROXY_SHUTDOWN_GRACE_SECS` | `10` | `10` |
 | `max_body_bytes` | `OPROXY_MAX_BODY_BYTES` | `10485760` | `10485760` |
 | `stream_threshold_bytes` | `OPROXY_STREAM_THRESHOLD_BYTES` | `524288` | `524288` |
@@ -29,6 +30,8 @@ Configuration precedence is:
 | `max_sessions` | `OPROXY_MAX_SESSIONS` | `10000` | `10000` |
 | `max_retained_body_bytes` | `OPROXY_MAX_RETAINED_BODY_BYTES` | `67108864` | `67108864` |
 | `max_connections` | `OPROXY_MAX_CONNECTIONS` | `1024` | `1024` |
+| `lua_timeout_ms` | `OPROXY_LUA_TIMEOUT_MS` | `500` | `500` |
+| `lua_memory_limit_mb` | `OPROXY_LUA_MEMORY_LIMIT_MB` | `64` | `64` |
 | `https_port` | `OPROXY_HTTPS_PORT` | unset | unset |
 | `inspect_ws_frames` | `OPROXY_INSPECT_WS_FRAMES` | `true` | `true` by default |
 | `allow_remote_admin` | `OPROXY_ALLOW_REMOTE_ADMIN` | `false` | `false` |
@@ -98,6 +101,21 @@ settings are deliberate test exceptions, not production defaults.
 feature (the Docker image is built with `--all-features`, so both are
 available there).
 
+### Timeouts and shutdown
+
+- `timeout_secs` limits requests that oproxy makes for you, such as Compose and replays,
+  from start to finish. Proxied traffic has no total limit, so long downloads and streams work.
+- `connect_timeout_secs` and `handshake_timeout_secs` limit setting up connections.
+- `idle_timeout_secs` closes a client connection once no data has moved in either direction
+  for that long. It is off by default: how long to wait is up to the client and the server.
+  When you set it, it also applies to tunnels, WebSockets, event streams and requests held at
+  a breakpoint. HTTP/3 has its own idle limit.
+- When all `max_connections` are in use, the connection that has waited longest for a request
+  makes room for a new client. Requests in progress are never closed for this, so set
+  `idle_timeout_secs` if you share oproxy with clients that may get stuck in the middle of one.
+- On shutdown, requests in progress get `shutdown_grace_secs` to finish. Live streams and
+  tunnels that oproxy does not decrypt close at once. A second Ctrl+C stops without waiting.
+
 ### `max_body_bytes` and large request/response bodies
 
 `max_body_bytes` caps how much of a single request or response body is
@@ -127,6 +145,9 @@ Two kinds of response are never held, so body rules do not apply to them:
 
 - those larger than `max_body_bytes`. Raise it to change them;
 - live streams such as `text/event-stream` and newline-delimited JSON, which may never end.
+
+A compressed response counts by its unpacked size, and is passed on still compressed when
+that is over the limit.
 
 They reach the client unchanged, and their session is tagged `body-rules-skipped`. Header
 and status changes apply to every response.
@@ -182,12 +203,15 @@ log:
 timeout_secs: 30
 connect_timeout_secs: 10
 handshake_timeout_secs: 10
+idle_timeout_secs: 0
 shutdown_grace_secs: 10
 max_body_bytes: 10485760
 stream_threshold_bytes: 524288
 pool_max_idle_per_host: 10
 pool_idle_timeout_secs: 30
 max_connections: 1024
+lua_timeout_ms: 500
+lua_memory_limit_mb: 64
 https_port:
 inspect_ws_frames: true
 socks5_port: 1080

@@ -48,6 +48,14 @@ fn default_max_connections() -> usize {
     1024
 }
 
+fn default_lua_timeout_ms() -> u64 {
+    500
+}
+
+fn default_lua_memory_limit_mb() -> usize {
+    64
+}
+
 fn default_bind_host() -> String {
     "127.0.0.1".to_string()
 }
@@ -139,6 +147,10 @@ pub struct Config {
     /// Timeout for client-side SOCKS5 and TLS handshake phases.
     #[serde(default = "default_handshake_timeout_secs")]
     pub handshake_timeout_secs: u64,
+    /// Close a client connection after this long without a byte in either
+    /// direction (seconds). 0, the default, never does.
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
     /// Time to wait for listener tasks and accepted connections after shutdown signal.
     #[serde(default = "default_shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
@@ -169,6 +181,13 @@ pub struct Config {
     /// Maximum concurrent accepted downstream connections across all listeners.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Time one Lua script may run per message (milliseconds). 0 means no limit.
+    #[serde(default = "default_lua_timeout_ms")]
+    pub lua_timeout_ms: u64,
+    /// Memory one Lua script may use (MB), on top of room for copies of the
+    /// message body. 0 means no limit.
+    #[serde(default = "default_lua_memory_limit_mb")]
+    pub lua_memory_limit_mb: usize,
     /// Optional second listener port that accepts TLS connections (HTTPS proxy).
     /// When set, the proxy accepts CONNECT and plain requests over TLS on this port.
     /// Requires the CA cert to be trusted by the client. Disabled by default.
@@ -255,6 +274,7 @@ impl Default for Config {
             timeout_secs: default_timeout_secs(),
             connect_timeout_secs: default_connect_timeout_secs(),
             handshake_timeout_secs: default_handshake_timeout_secs(),
+            idle_timeout_secs: 0,
             shutdown_grace_secs: default_shutdown_grace_secs(),
             max_body_bytes: default_max_body_bytes(),
             stream_threshold_bytes: default_stream_threshold_bytes(),
@@ -263,6 +283,8 @@ impl Default for Config {
             max_sessions: default_max_sessions(),
             max_retained_body_bytes: default_max_retained_body_bytes(),
             max_connections: default_max_connections(),
+            lua_timeout_ms: default_lua_timeout_ms(),
+            lua_memory_limit_mb: default_lua_memory_limit_mb(),
             log: LogConfig::default(),
             https_port: None,
             inspect_ws_frames: default_inspect_ws_frames(),
@@ -431,11 +453,20 @@ impl Config {
         if let Some(value) = env_value("OPROXY_MAX_CONNECTIONS") {
             self.max_connections = parse_env("OPROXY_MAX_CONNECTIONS", &value);
         }
+        if let Some(value) = env_value("OPROXY_LUA_TIMEOUT_MS") {
+            self.lua_timeout_ms = parse_env("OPROXY_LUA_TIMEOUT_MS", &value);
+        }
+        if let Some(value) = env_value("OPROXY_LUA_MEMORY_LIMIT_MB") {
+            self.lua_memory_limit_mb = parse_env("OPROXY_LUA_MEMORY_LIMIT_MB", &value);
+        }
         if let Some(value) = env_value("OPROXY_CONNECT_TIMEOUT_SECS") {
             self.connect_timeout_secs = parse_env("OPROXY_CONNECT_TIMEOUT_SECS", &value);
         }
         if let Some(value) = env_value("OPROXY_HANDSHAKE_TIMEOUT_SECS") {
             self.handshake_timeout_secs = parse_env("OPROXY_HANDSHAKE_TIMEOUT_SECS", &value);
+        }
+        if let Some(value) = env_value("OPROXY_IDLE_TIMEOUT_SECS") {
+            self.idle_timeout_secs = parse_env("OPROXY_IDLE_TIMEOUT_SECS", &value);
         }
         if let Some(value) = env_value("OPROXY_SHUTDOWN_GRACE_SECS") {
             self.shutdown_grace_secs = parse_env("OPROXY_SHUTDOWN_GRACE_SECS", &value);
@@ -532,6 +563,13 @@ impl Config {
                  effect on any response"
                     .to_string(),
             );
+        }
+        if self.lua_timeout_ms == 0 {
+            warnings
+                .push("lua_timeout_ms is 0 - a script that never ends holds its request".into());
+        }
+        if self.lua_memory_limit_mb == 0 {
+            warnings.push("lua_memory_limit_mb is 0 - a script can use all memory".into());
         }
         if self.max_connections == 0 {
             warnings.push(

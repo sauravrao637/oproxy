@@ -30,6 +30,9 @@ curl -X POST http://127.0.0.1:8080/admin/forward \
   }'
 ```
 
+To send a header several times, give it a list of values: `"x-tag": ["a", "b"]`. Recorded
+sessions and breakpoints show repeated headers, such as `set-cookie`, the same way.
+
 ## Proxy Rules
 
 With **Apply proxy rules** on, which is the default, a request is treated like proxied

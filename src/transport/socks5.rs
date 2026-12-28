@@ -10,7 +10,7 @@
 ///   - Plain TCP: `tokio::io::copy_bidirectional`
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tracing::debug;
@@ -23,7 +23,13 @@ use crate::core::engine::ProxyEngine;
 use crate::middleware::plugins::dns_override::{SharedDnsOverrides, overridden};
 use crate::middleware::plugins::mock::{MockBehavior, SharedMockRules, TunnelDecision};
 use crate::transport::lifecycle::wait_for_shutdown;
-use crate::transport::tls::{is_tls_port, mitm_intercept};
+use crate::transport::slots::ConnectionSlot;
+use crate::transport::tls::{InterceptedClient, is_tls_port, mitm_intercept};
+
+/// A connection to a client, whatever watches over it.
+pub trait ClientStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ClientStream for S {}
 
 #[derive(Clone)]
 pub struct ProxySocks5Service {
@@ -37,7 +43,9 @@ pub struct ProxySocks5Service {
 impl ProxySocks5Service {
     pub async fn serve_connection(
         self,
-        mut stream: tokio::net::TcpStream,
+        mut stream: impl ClientStream,
+        peer: Option<std::net::SocketAddr>,
+        slot: ConnectionSlot,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let Some(target) = self.accept_target(&mut stream).await else {
@@ -47,13 +55,19 @@ impl ProxySocks5Service {
             return;
         }
         if self.should_intercept(&target) {
-            self.serve_mitm(stream, target).await;
+            let client = InterceptedClient {
+                transport: None,
+                peer,
+                slot: Some(Arc::new(slot)),
+                shutdown,
+            };
+            self.serve_mitm(stream, target, client).await;
             return;
         }
         self.serve_tunnel(stream, target, &mut shutdown).await;
     }
 
-    async fn accept_target(&self, stream: &mut TcpStream) -> Option<Socks5Target> {
+    async fn accept_target(&self, stream: &mut impl ClientStream) -> Option<Socks5Target> {
         match timeout(self.handshake_timeout, handshake(stream)).await {
             Ok(Ok(target)) => Some(target),
             Ok(Err(e)) => {
@@ -67,7 +81,11 @@ impl ProxySocks5Service {
         }
     }
 
-    async fn apply_tunnel_policy(&self, stream: &mut TcpStream, target: &Socks5Target) -> bool {
+    async fn apply_tunnel_policy(
+        &self,
+        stream: &mut impl ClientStream,
+        target: &Socks5Target,
+    ) -> bool {
         if let Some((rule_id, decision)) = self.tunnel_decision_for(target).await {
             if decision.delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(decision.delay_ms)).await;
@@ -92,7 +110,12 @@ impl ProxySocks5Service {
         self.engine.mitm_enabled && is_tls_port(target.port) && self.engine.ca.is_some()
     }
 
-    async fn serve_mitm(&self, mut stream: TcpStream, target: Socks5Target) {
+    async fn serve_mitm(
+        &self,
+        mut stream: impl ClientStream,
+        target: Socks5Target,
+        client: InterceptedClient,
+    ) {
         if let Some(ca) = self.engine.ca.clone() {
             if let Err(e) = timeout(self.handshake_timeout, send_success_reply(&mut stream))
                 .await
@@ -101,8 +124,6 @@ impl ProxySocks5Service {
                 tracing::debug!(error=%e, "SOCKS5 success reply failed");
                 return;
             }
-            // SOCKS5 does not provide the full `TransportContext`, so MITM'd
-            // WebSocket upgrades on this path still use buffered forwarding.
             mitm_intercept(
                 stream,
                 target.host.clone(),
@@ -110,7 +131,7 @@ impl ProxySocks5Service {
                 self.engine.clone(),
                 ca,
                 self.handshake_timeout,
-                None,
+                client,
             )
             .await;
         }
@@ -118,7 +139,7 @@ impl ProxySocks5Service {
 
     async fn serve_tunnel(
         &self,
-        stream: TcpStream,
+        stream: impl ClientStream,
         target: Socks5Target,
         shutdown: &mut watch::Receiver<bool>,
     ) {
@@ -215,7 +236,7 @@ pub struct Socks5Target {
 
 /// Perform the SOCKS5 handshake and parse the CONNECT command.
 /// Returns the target host:port on success.
-pub async fn handshake(stream: &mut TcpStream) -> Result<Socks5Target, Socks5Error> {
+pub async fn handshake(stream: &mut impl ClientStream) -> Result<Socks5Target, Socks5Error> {
     // ── Greeting ────────────────────────────────────────────────────────────
     // Client → Server: [0x05][n_methods][method1..methodN]
     let mut buf = [0u8; 2];
@@ -338,7 +359,7 @@ fn connect_addr(target: &Socks5Target) -> String {
     }
 }
 
-pub async fn send_success_reply(stream: &mut TcpStream) -> Result<(), Socks5Error> {
+pub async fn send_success_reply(stream: &mut impl ClientStream) -> Result<(), Socks5Error> {
     // Server → Client: success reply [0x05][0x00][0x00][0x01][0.0.0.0][0][0]
     stream
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -346,7 +367,7 @@ pub async fn send_success_reply(stream: &mut TcpStream) -> Result<(), Socks5Erro
         .map_err(|_| Socks5Error::Io)
 }
 
-async fn send_failure_reply(stream: &mut TcpStream, code: u8) -> Result<(), Socks5Error> {
+async fn send_failure_reply(stream: &mut impl ClientStream, code: u8) -> Result<(), Socks5Error> {
     stream
         .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await
@@ -355,7 +376,7 @@ async fn send_failure_reply(stream: &mut TcpStream, code: u8) -> Result<(), Sock
 
 /// Forward a SOCKS5 stream with an explicit timeout for the upstream TCP dial.
 pub async fn tunnel_with_connect_timeout(
-    mut client: TcpStream,
+    mut client: impl ClientStream,
     target: &Socks5Target,
     connect_timeout: Duration,
 ) -> Result<(u64, u64), Socks5Error> {

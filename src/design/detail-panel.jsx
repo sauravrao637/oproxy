@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue } = window;
+const { Icon, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues } = window;
 /* Detail panel — tabs: Overview, Headers, Request, Response, Timing, Inspector, Cookies */
 
 const STATUS_TEXT = {
@@ -145,14 +145,14 @@ function downloadText(text, filename, type = 'text/plain') {
 }
 
 function HeaderList({ obj }) {
-  const entries = Object.entries(obj || {});
+  const entries = headerEntries(obj);
   if (entries.length === 0) return <div className="mute" style={{ fontSize: 11.5, padding: '6px 0' }}>(no headers)</div>;
   return (
     <div className="kv">
-      {entries.map(([k, v]) => (
-        <React.Fragment key={k}>
+      {entries.map(([k, v], i) => (
+        <React.Fragment key={i}>
           <div className="k">{k}</div>
-          <div className="v">{String(v)}</div>
+          <div className="v">{v}</div>
         </React.Fragment>
       ))}
     </div>
@@ -346,7 +346,6 @@ function OverviewTab({ s, raw }) {
             <div className="k">Capture Source</div><div className="v">{s.sourceLabel || 'Proxy'}</div>
             <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusBucket(s.status)}>{s.status || '—'}</span> {STATUS_TEXT[s.status]}</div>
             <div className="k">Remote Address</div><div className="v">{s.remote}</div>
-            <div className="k">TLS</div><div className="v">{s.cipher || '—'}</div>
             <div className="k">Started</div><div className="v">{new Date(s.ts).toISOString()}</div>
             {s.note && <><div className="k">Note</div><div className="v" style={{ color: 'var(--c-paused)' }}>{s.note}</div></>}
             {s.rewriteApplied && <><div className="k">Rewrite</div><div className="v" style={{ color: 'var(--c-4xx)' }}>{s.rewriteApplied}</div></>}
@@ -373,11 +372,11 @@ function HeadersTab({ s, raw }) {
   return (
     <>
       <div className="section">
-        <h4>Request Headers <span className="meta">{Object.keys(reqHeaders || {}).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
+        <h4>Request Headers <span className="meta">{headerEntries(reqHeaders).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
         <div className="sec-body"><HeaderList obj={reqHeaders} /></div>
       </div>
       <div className="section">
-        <h4>Response Headers <span className="meta">{Object.keys(resHeaders || {}).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
+        <h4>Response Headers <span className="meta">{headerEntries(resHeaders).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
         <div className="sec-body"><HeaderList obj={resHeaders} /></div>
       </div>
     </>
@@ -421,6 +420,10 @@ function BinaryBody({ label, size, capture, raw, streamed }) {
   );
 }
 
+function bodyMime(headers) {
+  return (headerValues(headers, 'content-type')[0] || 'text/plain').split(';')[0].trim();
+}
+
 function RequestTab({ s, raw }) {
   if (s.reqBodyEncoding) {
     return <BinaryBody label="Request Body" size={s.reqSize} capture={s.reqCapture} raw={raw} streamed={s.tags.includes('streamed')} />;
@@ -432,7 +435,7 @@ function RequestTab({ s, raw }) {
     }
     return <div className="mute" style={{ padding: 14 }}>(no request body)</div>;
   }
-  const lang = typeof body === 'object' ? 'application/json' : 'text/plain';
+  const lang = bodyMime(s.reqHeadersRaw);
   return (
     <>
       {raw && s.reqCapture?.body_encoding && <p style={{ padding: '0 14px' }}><DownloadBody capture={s.reqCapture} /></p>}
@@ -459,7 +462,7 @@ function ResponseTab({ s, raw }) {
       </div>
     );
   }
-  const lang = typeof body === 'object' ? 'application/json' : (s.type === 'sse' ? 'text/event-stream' : 'text/plain');
+  const lang = bodyMime(s.resHeadersRaw);
   const streamedNotice = s.tags.includes('streamed') && (
     <div className="mute" style={{ padding: '6px 14px 0' }}>
       streamed past the proxy — body shown may be truncated at the configured capture limit, not the full transfer
@@ -480,7 +483,7 @@ function ResponseTab({ s, raw }) {
 
 function TimingTab({ s }) {
   const t = s.timing;
-  const total = t.dns + t.tcp + t.tls + t.ttfb + t.body || 1;
+  const total = (t.dns || 0) + (t.tcp || 0) + (t.tls || 0) + t.ttfb + t.body || 1;
   const max = total;
   const rows = [
     ['DNS lookup',       t.dns, 'dns',  'oklch(0.7 0.12 270)'],
@@ -498,15 +501,15 @@ function TimingTab({ s }) {
           <div className="timing">
             {rows.map(([label, ms, _, color]) => {
               const left = offset / max * 100;
-              const w = Math.max(1, ms / max * 100);
-              offset += ms;
+              const w = ms ? Math.max(1, ms / max * 100) : 0;
+              offset += ms || 0;
               return (
                 <div className="timing-row" key={label}>
                   <div className="label">{label}</div>
                   <div className="bar">
                     <span className="fill" style={{ left: left + '%', width: w + '%', background: color }} />
                   </div>
-                  <div className="val">{ms ? ms + ' ms' : '—'}</div>
+                  <div className="val">{ms == null ? '—' : ms + ' ms'}</div>
                 </div>
               );
             })}
@@ -520,12 +523,10 @@ function TimingTab({ s }) {
       </div>
 
       <div className="section">
-        <h4>Connection Reuse</h4>
+        <h4>Connection</h4>
         <div className="sec-body">
           <div className="kv">
-            <div className="k">Connection</div><div className="v">{(t.dns + t.tcp + t.tls) === 0 ? 'reused (keep-alive)' : 'new'}</div>
             <div className="k">Protocol</div><div className="v">{s.wireProtocol || '—'}</div>
-            <div className="k">Cipher</div><div className="v">{s.cipher}</div>
             <div className="k">ALPN</div><div className="v">{s.wireBucket === 'h3' ? 'h3' : s.wireBucket === 'h2' ? 'h2' : s.wireBucket === 'socks' ? 'socks5' : 'http/1.1'}</div>
           </div>
         </div>
@@ -759,10 +760,6 @@ function FramesTab({ s, raw }) {
 }
 
 function CookiesTab({ s, raw }) {
-  const headerValue = (headers, name) => {
-    const entry = Object.entries(headers || {}).find(([k]) => k.toLowerCase() === name);
-    return entry ? String(entry[1]) : '';
-  };
   const splitCookiePair = (value) => {
     const text = String(value || '').trim();
     if (!text) return null;
@@ -776,13 +773,12 @@ function CookiesTab({ s, raw }) {
   };
   const headers = raw ? (s.reqHeadersRaw || s.reqHeaders) : s.reqHeaders;
   const resHeaders = raw ? (s.resHeadersRaw || s.resHeaders) : s.resHeaders;
-  const cookieHeader = headerValue(headers, 'cookie');
-  const rawSetCookie = headerValue(resHeaders, 'set-cookie');
-  const setCookies = rawSetCookie
-    ? (Array.isArray(rawSetCookie) ? rawSetCookie : String(rawSetCookie).split(/,(?=\s*[^;,]+=)/))
-    : [];
-  const redactedCookie = cookieHeader === '••••••';
-  const redactedSetCookie = rawSetCookie === '••••••';
+  // HTTP/2 clients may send one header per cookie.
+  const requestCookies = headerValues(headers, 'cookie');
+  const cookieHeader = requestCookies.join('; ');
+  const setCookies = headerValues(resHeaders, 'set-cookie');
+  const redactedCookie = requestCookies.includes(REDACTED);
+  const redactedSetCookie = setCookies.includes(REDACTED);
   return (
     <>
       <div className="section">
@@ -880,7 +876,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
           Select a session to inspect headers, body, timing, and decoded payloads.
           <br /><br />
           <span className="mute">
-            Keys: <span className="key">↑↓</span> navigate · <span className="key">⌘F</span> / <span className="key">⌘K</span> search
+            Keys: <span className="key">↑↓</span> navigate · <span className="key">{window.MOD}F</span> / <span className="key">{window.MOD}K</span> search
           </span>
         </div>
       </div>
@@ -902,7 +898,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
   const wsFrames = s.wsFrames || [];
   const tabs = [
     { key: 'overview',  label: 'Overview' },
-    { key: 'headers',   label: 'Headers',   count: Object.keys(s.reqHeaders || {}).length + Object.keys(s.resHeaders || {}).length },
+    { key: 'headers',   label: 'Headers',   count: headerEntries(s.reqHeaders).length + headerEntries(s.resHeaders).length },
     { key: 'request',   label: 'Request',   count: s.reqBody || s.reqBodyEncoding ? 1 : null },
     { key: 'response',  label: 'Response',  count: s.resBody || s.resBodyEncoding ? 1 : null },
     { key: 'timing',    label: 'Timing' },

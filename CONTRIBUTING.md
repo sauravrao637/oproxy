@@ -293,7 +293,7 @@ Closes #123
 
 ## Pull Request Process
 
-1. **Fork** the repository and create a feature branch from `master`
+1. **Fork** the repository and create a feature branch from the current development branch, such as `v0.1.12-dev`, or from `master` if there is none
 2. **Make your changes** following the code style guidelines
 3. **Add tests** for new functionality
 4. **Run all checks**: `make check`
@@ -365,7 +365,7 @@ Update relevant docs when adding features or changing behavior.
 
 ## Security
 
-**Do not open issues for security vulnerabilities.** See [SECURITY.md](docs/security.md) for responsible disclosure guidelines.
+**Do not open issues for security vulnerabilities.** Contact the maintainer, [sauravrao637](https://github.com/sauravrao637), privately instead. [Security](docs/security.md) describes what oproxy protects.
 
 ## Questions?
 

@@ -1,5 +1,6 @@
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -121,6 +122,7 @@ impl CertificateAuthority {
     fn root_params() -> CertificateParams {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.use_authority_key_identifier_extension = true;
         params.distinguished_name = DistinguishedName::new();
         params
@@ -167,6 +169,8 @@ impl CertificateAuthority {
 
     fn issue_domain_certificate(&self, domain: &str) -> CertResult<(Vec<u8>, Vec<u8>)> {
         let mut params = CertificateParams::new(vec![domain.to_string()])?;
+        // Strict clients, such as Python 3.13+, need this and the root's key usage.
+        params.use_authority_key_identifier_extension = true;
         params.distinguished_name = DistinguishedName::new();
         params.distinguished_name.push(DnType::CommonName, domain);
 
@@ -293,6 +297,24 @@ mod tests {
             .expect("cert gen failed");
         assert!(!cert_der.is_empty(), "cert DER must not be empty");
         assert!(!key_der.is_empty(), "key DER must not be empty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn certificates_have_what_strict_clients_require() {
+        /// The DER encodings of object identifiers 2.5.29.35 and 2.5.29.15.
+        const AUTHORITY_KEY_IDENTIFIER: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x23];
+        const KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0f];
+        let has = |der: &[u8], extension: &[u8]| der.windows(5).any(|part| part == extension);
+
+        let dir = temp_ca_dir();
+        let ca = CertificateAuthority::new(&dir).await.unwrap();
+        let (leaf, _) = ca.get_certificate_for_domain("strict.test").await.unwrap();
+        assert!(has(&leaf, AUTHORITY_KEY_IDENTIFIER));
+        let root = CertificateAuthority::root_params()
+            .self_signed(&ca.root_key)
+            .unwrap();
+        assert!(has(root.der(), KEY_USAGE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

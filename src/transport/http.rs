@@ -1,17 +1,25 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use hyper::body::Incoming;
 use hyper::{Request, Response};
+use hyper_util::rt::TokioExecutor;
+use hyper_util::server::conn::auto;
 use tokio::sync::watch;
 use tower::ServiceExt as _;
 
 use crate::transport::TransportContext;
 use crate::transport::connect::handle_connect;
-use crate::transport::lifecycle::wait_for_shutdown;
+use crate::transport::lifecycle::drive_connection;
+use crate::transport::slots::ConnectionSlot;
 use crate::transport::websocket::{handle_websocket, is_websocket_upgrade};
+
+/// Lets replies that never end by themselves stop when the proxy does.
+#[derive(Clone, Debug)]
+pub struct ShutdownSignal(pub watch::Receiver<bool>);
 
 #[derive(Clone, Copy, Debug)]
 pub struct DownstreamPeer(pub SocketAddr);
@@ -84,53 +92,59 @@ impl ProxyHttpService {
 pub async fn serve_http_connection<IO>(
     io: IO,
     service: ProxyHttpService,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     listener: &'static str,
     peer: Option<SocketAddr>,
+    slot: ConnectionSlot,
 ) where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let request_shutdown = shutdown.clone();
     // One identity per accepted connection; cloned into every request on it.
     let conn = DownstreamConn::new();
+    let slot = Arc::new(slot);
+    let request_slot = slot.clone();
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         if let Some(peer) = peer {
             req.extensions_mut().insert(DownstreamPeer(peer));
         }
         req.extensions_mut().insert(conn.clone());
+        req.extensions_mut()
+            .insert(ShutdownSignal(request_shutdown.clone()));
         let service = service.clone();
         let shutdown = request_shutdown.clone();
-        async move { service.handle(req, shutdown).await }
+        request_slot.track(service.handle(req, shutdown))
     });
 
-    let builder =
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-    let connection = builder.serve_connection_with_upgrades(io, svc);
-    tokio::pin!(connection);
-    tokio::select! {
-        result = &mut connection => {
-            if let Err(e) = result {
-                tracing::debug!(error=%e, listener, "HTTP connection closed");
-            }
+    let builder = auto::Builder::new(TokioExecutor::new());
+    let connection = drive_connection(
+        builder.serve_connection_with_upgrades(io, svc),
+        |connection| connection.graceful_shutdown(),
+        shutdown,
+    );
+    slot.serve(async {
+        if let Err(e) = connection.await {
+            tracing::debug!(error=%e, listener, "HTTP connection closed");
         }
-        _ = wait_for_shutdown(&mut shutdown) => {
-            tracing::debug!(listener, "HTTP connection stopped by shutdown");
-        }
-    }
+    })
+    .await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::routing::get;
-    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::RwLock;
 
     use crate::core::engine::{ProxyEngine, ProxyEngineConfig};
+    use crate::transport::idle_timeout::IdleTimeout;
     use crate::transport::lifecycle::ConnectionSupervisor;
+    use crate::transport::slots::ConnectionSlots;
+
+    const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
     fn test_service() -> ProxyHttpService {
         let app = Router::new().route("/ok", get(|| async { "transport-ok" }));
@@ -160,6 +174,10 @@ mod tests {
         ProxyHttpService::new(app, context)
     }
 
+    async fn test_slot() -> ConnectionSlot {
+        ConnectionSlots::new(1).take().await.unwrap()
+    }
+
     async fn serve_once(service: ProxyHttpService) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -168,7 +186,7 @@ mod tests {
             let _shutdown_tx = shutdown_tx;
             let (stream, _) = listener.accept().await.unwrap();
             let io = hyper_util::rt::TokioIo::new(stream);
-            serve_http_connection(io, service, shutdown_rx, "test", None).await;
+            serve_http_connection(io, service, shutdown_rx, "test", None, test_slot().await).await;
         });
         addr
     }
@@ -239,5 +257,98 @@ mod tests {
         }
         let response = String::from_utf8_lossy(&response);
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    }
+
+    /// Serves one connection over a pipe, so the paused clock can jump ahead.
+    async fn serve_pipe(
+        app: Router,
+        idle_limit: Option<Duration>,
+    ) -> (
+        tokio::io::DuplexStream,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client, server) = tokio::io::duplex(1024);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let mut service = test_service();
+        service.app = app;
+        let io = hyper_util::rt::TokioIo::new(IdleTimeout::new(server, idle_limit));
+        let task = tokio::spawn(serve_http_connection(
+            io,
+            service,
+            shutdown_rx,
+            "test",
+            None,
+            test_slot().await,
+        ));
+        (client, shutdown, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_idle_limit_disconnects_silent_clients() {
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }).post(|_: String| async {}))
+            .route("/held", get(std::future::pending::<()>));
+        for sent in [
+            "",
+            "GET / HTTP/1.1\r\nHost: x\r\nX-Half: ",
+            "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /held HTTP/1.1\r\nHost: x\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nabc",
+        ] {
+            for limit in [None, Some(IDLE_LIMIT)] {
+                let (mut client, _shutdown, task) = serve_pipe(app.clone(), limit).await;
+                client.write_all(sent.as_bytes()).await.unwrap();
+                let ended = tokio::time::timeout(IDLE_LIMIT * 3, task).await.is_ok();
+                assert_eq!(ended, limit.is_some(), "{sent:?} with {limit:?}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_but_steady_clients_stay_connected() {
+        let app = Router::new().route("/", axum::routing::post(|body: String| async { body }));
+        let (mut client, _shutdown, _task) = serve_pipe(app, Some(IDLE_LIMIT)).await;
+        client
+            .write_all(
+                b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 5\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        for byte in b"hello" {
+            tokio::time::sleep(IDLE_LIMIT / 2).await;
+            client.write_all(&[*byte]).await.unwrap();
+        }
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.ends_with("hello"), "{reply}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_finishes_the_request_in_progress_and_drops_idle_clients() {
+        let slow = || async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            "finished"
+        };
+        let app = Router::new().route("/", get(slow));
+
+        let (mut client, shutdown, _task) = serve_pipe(app.clone(), None).await;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        shutdown.send(true).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.ends_with("finished"), "{reply}");
+
+        let (_client, shutdown, task) = serve_pipe(app, None).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("an idle connection must not delay shutdown")
+            .unwrap();
     }
 }

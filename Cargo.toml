@@ -1,6 +1,6 @@
 [package]
 name = "oproxy"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 rust-version = "1.98"
 build = "build.rs"
@@ -102,3 +102,6 @@ split-debuginfo = "unpacked"
 
 [profile.test.package."*"]
 debug = false
+
+[dev-dependencies]
+tokio = { version = "1.53.5", features = ["test-util"] }

@@ -105,14 +105,8 @@ impl PlaybackEngine {
 
     fn build_request(&self, replay: &PreparedReplay) -> reqwest::RequestBuilder {
         let mut request = self.http_client.request(replay.method.clone(), &replay.uri);
-        for (name, value) in &replay.exchange.request.headers {
-            if is_hop_by_hop_header(name) {
-                continue;
-            }
-            if let (Ok(name), Ok(value)) = (
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
-            ) {
+        for (name, value) in &replay.exchange.request.headers.to_http() {
+            if !is_hop_by_hop_header(name.as_str()) {
                 request = request.header(name, value);
             }
         }

@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, SurfaceShell, notifyError, Toggle } = window;
+const { Icon, SurfaceShell, notifyError, Toggle, headerEntries, headerValues, headersFromEntries } = window;
 /* Compose workspace — Postman-like, multi-tab, collections + variables. */
 
 const COMPOSE_INITIAL = {
@@ -192,17 +192,16 @@ function isCurlCommand(text) {
 }
 
 function headerRowsFromObject(headers) {
-  return Object.entries(headers || {}).map(([key, value], idx) => ({
+  return headerEntries(headers).map(([key, value], idx) => ({
     id: `h${Date.now()}_${idx}`,
     on: true,
     key,
-    value: String(value),
+    value,
   }));
 }
 
 function contentTypeFromHeaders(headers) {
-  const entry = Object.entries(headers || {}).find(([key]) => key.toLowerCase() === 'content-type');
-  return entry?.[1] || 'application/json';
+  return headerValues(headers, 'content-type')[0] || 'application/json';
 }
 
 async function importCurlCommand(curl) {
@@ -434,8 +433,7 @@ function ComposeSurface({ incomingRequest }) {
       });
       return;
     }
-    const headers = {};
-    enabledPairs(active.headers).forEach(h => { headers[h.key] = resolveVars(h.value || ''); });
+    const headers = headersFromEntries(enabledPairs(active.headers).map(h => [h.key, resolveVars(h.value || '')]));
     const authHeader = authHeaderValue(active, resolveVars);
     if (authHeader && !Object.keys(headers).some(k => k.toLowerCase() === 'authorization')) {
       headers.Authorization = authHeader;
@@ -976,7 +974,7 @@ function FrameList({ frames }) {
 }
 
 function HeaderList({ obj }) {
-  const entries = Object.entries(obj || {});
+  const entries = headerEntries(obj);
   if (entries.length === 0) {
     return <div className="empty">No headers</div>;
   }

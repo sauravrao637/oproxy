@@ -6,6 +6,57 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-28
+
+### Upgrading
+- Building from source needs Node.js 22.12+ with npm. Yarn is no longer used.
+- In the API and saved sessions, a header sent several times is now a list of values, and a
+  binary body is base64 with `body_encoding`. Files saved by older versions still load, but
+  0.1.11 cannot read files that contain such lists.
+- On shutdown, requests in progress now get `shutdown_grace_secs` (10 by default) to finish.
+- Python 3.13+ and other strict clients accept oproxy's certificates only with a newly created
+  root CA. See `docs/troubleshooting.md`. Other clients can keep the one they trust.
+
+### Added
+- Compare two sessions, manage saved sessions, and copy a request as Fetch or Python from the UI.
+- Raw exports, next to the default ones that hide secrets.
+- gRPC results: how a call ended, and each message as it passes.
+- `idle_timeout_secs` closes client connections that carry no data. It is off by default.
+- `lua_timeout_ms` and `lua_memory_limit_mb` change or lift the limits of Lua scripts.
+- `OPROXY_INSECURE_UPSTREAM` guidance for local servers with self-signed certificates.
+
+### Security
+- Crafted gRPC frames and compressed replies can no longer crash oproxy or exhaust memory,
+  and Lua scripts have a memory limit, 64 MB unless you change it.
+- Requests made for a remote admin can no longer reach private addresses written as IPv6.
+- Copied cURL, Fetch and Python commands quote everything that came from traffic.
+- Secrets are hidden in more places: addresses, WebSocket frames, GraphQL variables, JWT
+  claims, XML, private keys, login codes and signed URLs. The log leaves out query strings.
+- Sessions can no longer be saved over oproxy's own settings files.
+- Vulnerable Rust and UI build dependencies are updated.
+
+### Fixed
+- Traffic
+  - Binary bodies, repeated headers such as `Set-Cookie`, header values that are not UTF-8,
+    and gRPC trailers pass through rules, scripts, breakpoints and replays unchanged.
+  - Rules that change the method, path, query or body reach the server, also from Compose
+    and for chunked and large replies.
+  - A server that breaks off mid-reply is reported instead of passed on as complete.
+  - DNS overrides keep the host name for TLS and the `Host` header.
+- Connections
+  - Idle clients can no longer use up all connections and lock everyone else out.
+  - Strict clients such as Python 3.13+ accept HTTPS sites opened through oproxy.
+  - Slow TLS handshakes no longer hold up other clients of the HTTPS listener.
+- Recording
+  - Sessions show requests as they were sent, and keep metrics and tags of fast replies.
+  - HTTPS sessions show the client address.
+- UI
+  - Text is readable in both themes, multi-line fields keep their height, and the app fits
+    a 1024px window.
+  - Timing shows only what was measured, breakpoints show what they match, and the
+    Assistant button no longer covers content.
+  - The UI opens when Docker publishes it on another port.
+
 ## [0.1.11] - 2026-09-17
 
 ### Added
@@ -75,7 +126,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Dead `MiddlewareAction::Pause` variant, the redundant `forward_class`/
   `select_class` helpers, and an unused WebSocket-over-h2 stub.
 
-[Unreleased]: https://github.com/sauravrao637/oproxy/compare/v0.1.11...HEAD
+[Unreleased]: https://github.com/sauravrao637/oproxy/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/sauravrao637/oproxy/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/sauravrao637/oproxy/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/sauravrao637/oproxy/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/sauravrao637/oproxy/compare/v0.1.8...v0.1.9

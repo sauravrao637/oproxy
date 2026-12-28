@@ -92,6 +92,10 @@ services:
       # OPROXY_MAX_RETAINED_BODY_BYTES: "67108864"
       # Max concurrent downstream connections across all listeners. (default: 1024)
       # OPROXY_MAX_CONNECTIONS: "1024"
+      # Time one Lua script may run per message, milliseconds; 0 = no limit. (default: 500)
+      # OPROXY_LUA_TIMEOUT_MS: "500"
+      # Memory one Lua script may use, MB; 0 = no limit. (default: 64)
+      # OPROXY_LUA_MEMORY_LIMIT_MB: "64"
       # Parse and record individual WebSocket frames. (default: true)
       # OPROXY_INSPECT_WS_FRAMES: "true"
 
@@ -100,6 +104,8 @@ services:
       # OPROXY_CONNECT_TIMEOUT_SECS: "10"
       # SOCKS5/TLS handshake phase timeout, seconds. (default: 10)
       # OPROXY_HANDSHAKE_TIMEOUT_SECS: "10"
+      # Close client connections idle this long, seconds; 0 = never. (default: 0)
+      # OPROXY_IDLE_TIMEOUT_SECS: "0"
       # Graceful shutdown: time to drain active connections, seconds. (default: 10)
       # OPROXY_SHUTDOWN_GRACE_SECS: "10"
       # Per-request upstream read timeout has no env var; set timeout_secs in YAML.

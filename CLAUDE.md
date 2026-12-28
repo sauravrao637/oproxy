@@ -167,6 +167,8 @@ Key env vars: `OPROXY_PORT`, `OPROXY_BIND_HOST`, `OPROXY_MITM_ENABLED`, `OPROXY_
 - `inspector_data: Option<InspectorData>` — JWT, GraphQL, gRPC parsed data (populated by inspector middlewares via InspectionMiddleware)
 - `tags`, `note` — user annotations
 
+`HeaderMap` keeps repeated headers and the exact bytes of values that are not UTF-8. In JSON a header is a string, or a list if it is repeated.
+
 `SessionManager` is an `RwLock<IndexMap<String, Exchange>>` with a cap-based eviction (oldest dropped when `max_sessions` is reached) and a `broadcast::Sender<()>` that fires on every change (SSE + webhook dispatcher).
 
 ### SOCKS5 listener
@@ -175,7 +177,7 @@ Key env vars: `OPROXY_PORT`, `OPROXY_BIND_HOST`, `OPROXY_MITM_ENABLED`, `OPROXY_
 
 ### Lua scripting
 
-`middleware/plugins/lua_engine.rs` creates a fresh sandboxed `Lua` state per request. Globals `io`, `os`, `package`, `require`, `load`, `loadfile`, `dofile`, and `debug` are removed. Scripts interact through the `request` (`method`, `uri`, `headers`, `body`) and `response` (`status`, `headers`, `body`) tables; set a header to `nil` to remove it. `abort(status, body)` sets a typed mock response and returns `StopAndReturn`. The `vendored` feature bundles Lua 5.4.
+`middleware/plugins/lua_engine.rs` creates a fresh sandboxed `Lua` state per request. Globals `io`, `os`, `package`, `require`, `load`, `loadfile`, `dofile`, and `debug` are removed, memory is capped, and scripts see one value (the last) of a repeated header. Scripts interact through the `request` (`method`, `uri`, `headers`, `body`) and `response` (`status`, `headers`, `body`) tables; set a header to `nil` to remove it. `abort(status, body)` sets a typed mock response and returns `StopAndReturn`. The `vendored` feature bundles Lua 5.4.
 
 ### Map Local (file mocking)
 
@@ -207,11 +209,7 @@ Key env vars: `OPROXY_PORT`, `OPROXY_BIND_HOST`, `OPROXY_MITM_ENABLED`, `OPROXY_
 
 The current app shell is built from `src/design` with Vite. `src/control_plane/assets.rs` serves assets embedded from `src/design/dist`; `build.rs` builds missing assets and copies them into Cargo’s output directory. Docker and GitHub workflows build the UI explicitly before compiling Rust.
 
-The legacy static files under `src/index.html`, `src/app.css`, and `src/js/` are still present for older surfaces and compatibility, but `/` serves the built design app. The design app includes Sessions, Compose, Rules, Breakpoints, Mock, Lua, Inspectors, DNS, Capture Filter, Webhooks, Root CA, Map Local, and Settings surfaces.
-
-The current app shell is built from `src/design` with Vite. `management.rs` serves the built files from `src/design/dist` via `include_str!`, so clean Rust builds need those assets. `build.rs` generates them automatically when missing; Docker and GitHub workflows build the UI explicitly before compiling Rust.
-
-The legacy static files under `src/index.html`, `src/app.css`, and `src/js/` are still present for older surfaces and compatibility, but `/` serves the built design app. The design app includes Sessions, Compose, Rules, Breakpoints, Mock, Lua, Inspectors, DNS, Capture Filter, Webhooks, Root CA, and Settings surfaces.
+The app includes Sessions, Dashboard, Connections, Compose, Rules, Breakpoints, Mock, Lua, Inspectors, DNS, Capture Filter, Webhooks, Root CA and Settings surfaces.
 
 ## Web browsing & QA
 

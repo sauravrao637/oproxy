@@ -8,8 +8,8 @@ const REDACTED = '••••••';
 // too much but not too little. Key lengths are capped to keep backtracking cheap.
 const SENSITIVE_PAIR = new RegExp([
   String.raw`\b(`,
-  String.raw`[\w.%\[\]-]{0,64}(?:password|passwd|secret|api[_-]?key)[\w.%\[\]-]{0,64}`,
-  String.raw`|[\w.%\[\]-]{0,64}token(?:%5D|\])?`,
+  String.raw`[\w.%\[\]-]{0,64}(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key)[\w.%\[\]-]{0,64}`,
+  String.raw`|[\w.%\[\]-]{0,64}(?:token|pwd)(?:%5D|\])?`,
   String.raw`|[\w-]{0,64}authorization|(?:set-)?cookie`,
   String.raw`)`,
   String.raw`(\\?["']?[ \t]*[:=][ \t]*)`,
@@ -19,9 +19,19 @@ const SENSITIVE_PAIR = new RegExp([
 // `scheme://user:password@host`
 const URL_PASSWORD = /(\b[a-z][a-z0-9+.-]{0,20}:\/\/[^\s:/?#@]{0,256}:)[^\s/?#]+@/gi;
 
+// Login codes and signatures in a query string. These names are too common
+// elsewhere, such as `code` in JSON errors.
+const URL_SECRET = /([?&](?:code|code_verifier|sig|[\w-]{0,64}signature)=)[^&#\s"'<>\\]+/gi;
+
+// A signed or encrypted JSON web token.
+const JWT = /\beyJ[\w-]{8,}(?:\.[\w-]*){2,4}/g;
+
+// `<name attribute="…">value</`
+const XML_ELEMENT = /(<(?:[\w.-]+:)?([\w.-]+)(?:\s[^<>]*)?>)(?:<!\[CDATA\[[^\]]*\]\]>|[^<]+)<\//g;
+
 function isSensitiveKey(key) {
   const name = String(key || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  return /^(set)?cookie$|(authorization|token)$|password|passwd|secret|apikey/.test(name);
+  return /^(set)?cookie$|(authorization|token|pwd)$|password|passwd|passphrase|secret|apikey|privatekey/.test(name);
 }
 
 // Multipart forms put a field's name and value on separate lines.
@@ -41,6 +51,10 @@ function redactMultipart(text) {
 function redactText(text) {
   return redactMultipart(text)
     .replace(URL_PASSWORD, `$1${REDACTED}@`)
+    .replace(URL_SECRET, `$1${REDACTED}`)
+    .replace(JWT, REDACTED)
+    .replace(XML_ELEMENT, (element, open, name) =>
+      isSensitiveKey(name) ? `${open}${REDACTED}</` : element)
     .replace(SENSITIVE_PAIR, (_, key, separator, value) =>
       key + separator + /^(\\"|"|')?/.exec(value)[0] + REDACTED);
 }
@@ -50,7 +64,25 @@ function redactValueByKey(key, value) {
 }
 
 function redactHeaders(headers) {
-  return Object.fromEntries(Object.entries(headers || {}).map(([k, v]) => [k, redactValueByKey(k, redactText(String(v)))]));
+  return headersFromEntries(headerEntries(headers).map(([k, v]) => [k, redactValueByKey(k, redactText(v))]));
+}
+
+// A header sent several times, such as Set-Cookie, holds a list of values.
+function headerEntries(headers) {
+  return Object.entries(headers || {}).flatMap(([name, value]) =>
+    [].concat(value).map(one => [name, String(one)]));
+}
+
+function headersFromEntries(entries) {
+  const headers = {};
+  for (const [name, value] of entries) {
+    headers[name] = Object.hasOwn(headers, name) ? [].concat(headers[name], value) : value;
+  }
+  return headers;
+}
+
+function headerValues(headers, name) {
+  return headerEntries(headers).filter(([key]) => key.toLowerCase() === name).map(([, value]) => value);
 }
 
 function redactJsonValue(value, key = '') {
@@ -76,6 +108,9 @@ function redactBodyText(body, contentType = '') {
 
 Object.assign(window, {
   REDACTED,
+  headerEntries,
+  headerValues,
+  headersFromEntries,
   isSensitiveKey,
   redactHeaders,
   redactBodyText,

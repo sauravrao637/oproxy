@@ -26,7 +26,8 @@ pub async fn enforce_admin_egress_policy(
         return Err("admin egress URL must include a host".to_string());
     };
 
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    // URLs write IPv6 addresses in brackets.
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         if is_protected_admin_egress_ip(ip) {
             return Err(format!(
                 "admin egress to protected address {ip} is blocked while remote admin is enabled"
@@ -72,7 +73,16 @@ pub fn is_protected_admin_egress_ip(ip: IpAddr) -> bool {
                 || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         }
         IpAddr::V6(ip) => {
-            ip.is_loopback()
+            // `::ffff:a.b.c.d`, `::a.b.c.d` and NAT64 `64:ff9b::a.b.c.d` all
+            // reach the IPv4 host.
+            let embedded = match ip.octets() {
+                [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] => {
+                    Some([a, b, c, d].into())
+                }
+                _ => ip.to_ipv4(),
+            };
+            embedded.is_some_and(|ip| is_protected_admin_egress_ip(IpAddr::V4(ip)))
+                || ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unique_local()
                 || ip.is_unicast_link_local()
@@ -103,6 +113,26 @@ mod tests {
         assert!(!is_protected_admin_egress_ip(IpAddr::V4(Ipv4Addr::new(
             93, 184, 216, 34
         ))));
+    }
+
+    #[tokio::test]
+    async fn ipv6_spellings_of_private_ipv4_addresses_are_blocked() {
+        let policy = AdminEgressPolicy {
+            block_private_targets: true,
+        };
+        for (host, allowed) in [
+            ("[::1]", false),
+            ("[::ffff:127.0.0.1]", false),
+            ("[::ffff:a9fe:a9fe]", false),
+            ("[::10.0.0.1]", false),
+            ("[64:ff9b::192.168.0.1]", false),
+            ("[::ffff:93.184.216.34]", true),
+            ("[2606:4700::1111]", true),
+        ] {
+            let url = reqwest::Url::parse(&format!("http://{host}/")).unwrap();
+            let result = enforce_admin_egress_policy(&url, policy).await;
+            assert_eq!(result.is_ok(), allowed, "{host}: {result:?}");
+        }
     }
 
     #[tokio::test]

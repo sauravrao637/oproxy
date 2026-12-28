@@ -283,7 +283,10 @@ fn sanitize_fixture_name(name: &str) -> Option<String> {
     }
     let mut components = std::path::Path::new(trimmed).components();
     match (components.next(), components.next()) {
-        (Some(std::path::Component::Normal(c)), None) => c.to_str().map(|s| s.to_string()),
+        (Some(std::path::Component::Normal(c)), None) => c
+            .to_str()
+            .filter(|name| super::storage_paths::is_portable_file_name(name))
+            .map(|s| s.to_string()),
         _ => None,
     }
 }

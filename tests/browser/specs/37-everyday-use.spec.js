@@ -137,9 +137,16 @@ test.describe('Everyday use', () => {
   });
 
   test('the Root CA page says where the QR code leads', async ({ page, request }) => {
-    const { ca_url } = await (await request.get('/admin/setup/network-info')).json();
-    await gotoRail(page, 'Root CA');
-    await expect(page.getByText(ca_url, { exact: true })).toBeVisible();
+    const info = await (await request.get('/admin/setup/network-info')).json();
+    for (const lan_listening of [true, false]) {
+      await page.route('**/admin/setup/network-info', route => route.fulfill({ json: { ...info, lan_listening } }));
+      await page.reload();
+      await gotoRail(page, 'Root CA');
+      const qr = page.getByAltText('QR code linking to the oproxy Root CA download');
+      await expect(page.getByText('so a phone cannot reach it')).toHaveCount(lan_listening ? 0 : 1);
+      await expect(qr).toHaveCount(lan_listening ? 1 : 0);
+      await expect(page.getByText(info.ca_url, { exact: true })).toHaveCount(lan_listening ? 1 : 0);
+    }
   });
 
   test('details show only what was captured', async ({ page }) => {
