@@ -1,16 +1,21 @@
+mod clients;
 #[cfg(test)]
 mod dependency_tests;
 
 use crate::core::forward::{ProtocolContext, WireProtocol};
 use crate::middleware::chain::MiddlewareChain;
+use crate::middleware::plugins::dns_override::{SharedDnsOverrides, overridden};
 use crate::middleware::plugins::inspection::strip_internal_headers;
 use crate::middleware::{
     MiddlewareAction, RequestContext, ResponseContext, StreamEnd, header_value, remove_header,
 };
 use crate::session::{FlowStage, FlowTargetSource, InspectionMetrics, RequestFlowEvent};
 use bytes::Bytes;
+pub(crate) use clients::ClientPair;
+use clients::{ClientSettings, UpstreamClients};
 use futures_util::StreamExt;
 use reqwest::Client;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::RwLock;
@@ -35,10 +40,10 @@ pub fn insecure_upstream_enabled() -> bool {
         .unwrap_or(false)
 }
 
-fn tag_rewritten(response: &mut ResponseContext, request: &RequestContext) {
-    if request.rewritten {
-        response.tags.push("rewrite".to_string());
-    }
+/// The host in a URL, as an override would name it.
+fn host_of(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    Some(url.host_str()?.trim_matches(['[', ']']).to_string())
 }
 
 use axum::{
@@ -217,6 +222,8 @@ pub(crate) struct PreparedUpstream {
     pub(crate) url: String,
     pub(crate) headers: reqwest::header::HeaderMap,
     pub(crate) method: reqwest::Method,
+    /// Where to connect for the URL's host, if a DNS override says so.
+    pub(crate) address: Option<IpAddr>,
     pub(crate) session_id: Option<String>,
     pub(crate) protocol_context: Option<ProtocolContext>,
 }
@@ -250,8 +257,8 @@ use wire::{
 pub use wire::{is_binary_content_type, protocol_label};
 
 pub struct ProxyEngine {
-    /// (http_client, streaming_client) — pair wrapped for upstream proxy hot-reload.
-    clients: tokio::sync::RwLock<(Client, Client)>,
+    clients: RwLock<UpstreamClients>,
+    dns_overrides: SharedDnsOverrides,
     pub middleware_chain: Arc<RwLock<MiddlewareChain>>,
     pub ca: Option<Arc<crate::certs::CertificateAuthority>>,
     pub mitm_enabled: bool,
@@ -261,10 +268,6 @@ pub struct ProxyEngine {
     /// larger ones are streamed straight through instead. Not currently
     /// hot-reloadable (config/env-only), unlike `max_body_bytes`.
     stream_threshold_bytes: u64,
-    /// Retained so hot-reload can rebuild clients with same base settings.
-    timeout_secs: u64,
-    pool_max_idle_per_host: usize,
-    pool_idle_timeout_secs: u64,
     pub(crate) bind_port: u16,
     pub(crate) bind_host: String,
     /// LAN/host IPs of this proxy, resolved once at construction. Used for
@@ -303,6 +306,7 @@ pub struct ProxyEngine {
 ///     pool_max_idle_per_host: 10,
 ///     pool_idle_timeout_secs: 30,
 ///     upstream_proxy: None,
+///     dns_overrides: Default::default(),
 /// });
 /// assert_eq!(engine.max_body_bytes(), 10 * 1024 * 1024);
 /// ```
@@ -320,6 +324,7 @@ pub struct ProxyEngineConfig {
     pub pool_max_idle_per_host: usize,
     pub pool_idle_timeout_secs: u64,
     pub upstream_proxy: Option<String>,
+    pub dns_overrides: SharedDnsOverrides,
 }
 
 #[cfg(test)]
@@ -339,68 +344,12 @@ impl Default for ProxyEngineConfig {
             pool_max_idle_per_host: 10,
             pool_idle_timeout_secs: 30,
             upstream_proxy: None,
+            dns_overrides: Default::default(),
         }
     }
 }
 
 impl ProxyEngine {
-    fn build_clients(
-        timeout_secs: u64,
-        pool_max_idle: usize,
-        pool_idle: std::time::Duration,
-        upstream_proxy: Option<&str>,
-    ) -> (Client, Client) {
-        let mut http = Client::builder()
-            .pool_max_idle_per_host(pool_max_idle)
-            .pool_idle_timeout(pool_idle)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .no_gzip()
-            .no_deflate()
-            .no_brotli()
-            .no_zstd();
-        let mut streaming = Client::builder()
-            .pool_max_idle_per_host(pool_max_idle)
-            .pool_idle_timeout(pool_idle)
-            .no_gzip()
-            .no_deflate()
-            .no_brotli()
-            .no_zstd()
-            .redirect(reqwest::redirect::Policy::none());
-        // Optionally skip upstream TLS verification (e.g. forwarding to origins
-        // with self-signed certs while debugging, like mitmproxy's --ssl-insecure).
-        // Off by default; enabled via OPROXY_INSECURE_UPSTREAM=1. Read here (rather
-        // than threaded through the constructor) so every existing call site and
-        // the hot-reload path pick it up without signature churn.
-        let insecure_upstream = insecure_upstream_enabled();
-        if insecure_upstream {
-            tracing::warn!(
-                "OPROXY_INSECURE_UPSTREAM is set: upstream TLS certificate verification is DISABLED"
-            );
-            http = http.danger_accept_invalid_certs(true);
-            streaming = streaming.danger_accept_invalid_certs(true);
-        }
-        if let Some(url) = upstream_proxy {
-            if let Ok(p) = reqwest::Proxy::all(url) {
-                http = http.proxy(p);
-            }
-            if let Ok(p) = reqwest::Proxy::all(url) {
-                streaming = streaming.proxy(p);
-            }
-        }
-        let http = http.build().unwrap_or_else(|e| {
-            tracing::error!(error = %e, "failed to build HTTP client with configured settings; \
-                falling back to default client — timeout, pool, and upstream-proxy settings are NOT applied");
-            Client::new()
-        });
-        let streaming = streaming.build().unwrap_or_else(|e| {
-            tracing::error!(error = %e, "failed to build streaming HTTP client with configured settings; \
-                falling back to default client — timeout, pool, and upstream-proxy settings are NOT applied");
-            Client::new()
-        });
-        (http, streaming)
-    }
-
     pub fn new(config: ProxyEngineConfig) -> Self {
         let ProxyEngineConfig {
             middleware_chain,
@@ -414,25 +363,22 @@ impl ProxyEngine {
             pool_max_idle_per_host,
             pool_idle_timeout_secs,
             upstream_proxy,
+            dns_overrides,
         } = config;
-        let pool_idle = std::time::Duration::from_secs(pool_idle_timeout_secs);
-        let clients = Self::build_clients(
-            timeout_secs,
-            pool_max_idle_per_host,
-            pool_idle,
-            upstream_proxy.as_deref(),
-        );
+        let settings = ClientSettings {
+            timeout: std::time::Duration::from_secs(timeout_secs),
+            max_idle_per_host: pool_max_idle_per_host,
+            idle_timeout: std::time::Duration::from_secs(pool_idle_timeout_secs),
+        };
         Self {
-            clients: tokio::sync::RwLock::new(clients),
+            clients: RwLock::new(UpstreamClients::new(settings, upstream_proxy)),
+            dns_overrides,
             middleware_chain,
             ca,
             mitm_enabled,
             short_circuit_session_manager: Arc::new(RwLock::new(None)),
             max_body_bytes: Arc::new(AtomicUsize::new(max_body_bytes)),
             stream_threshold_bytes,
-            timeout_secs,
-            pool_max_idle_per_host,
-            pool_idle_timeout_secs,
             bind_port,
             bind_host,
             self_lan_hosts: crate::setup::public_lan_ip_for_setup()
@@ -455,19 +401,43 @@ impl ProxyEngine {
 
     /// Returns a clone of the HTTP client (cheap — reqwest::Client is Arc-wrapped internally).
     pub async fn http_client(&self) -> Client {
-        self.clients.read().await.0.clone()
+        self.clients.read().await.default.timed.clone()
+    }
+
+    /// The clients to send a prepared request with.
+    pub(crate) async fn clients_for(&self, upstream: &PreparedUpstream) -> ClientPair {
+        let host = host_of(&upstream.url);
+        let (Some(address), Some(host)) = (upstream.address, host) else {
+            return self.clients.read().await.default.clone();
+        };
+        let known = self.clients.read().await.known(&host, address);
+        match known {
+            Some(pair) => pair,
+            None => self.clients.write().await.connecting_to(&host, address),
+        }
+    }
+
+    /// The address that a DNS override gives for `host`.
+    async fn overridden_address(&self, host: &str) -> Result<Option<IpAddr>, String> {
+        let Some(value) = overridden(&self.dns_overrides, host).await else {
+            return Ok(None);
+        };
+        if let Ok(address) = value.parse() {
+            return Ok(Some(address));
+        }
+        let mut found = tokio::net::lookup_host((value.as_str(), 0)).await.ok();
+        match found.as_mut().and_then(Iterator::next) {
+            Some(found) => Ok(Some(found.ip())),
+            None => Err(format!(
+                "Proxy error: the DNS override for {host} is '{value}', which is not an address"
+            )),
+        }
     }
 
     /// Rebuilds both clients with a new upstream proxy URL. Pass None to disable proxy.
     pub async fn set_upstream_proxy(&self, proxy_url: Option<&str>) {
-        let pool_idle = std::time::Duration::from_secs(self.pool_idle_timeout_secs);
-        let new_clients = Self::build_clients(
-            self.timeout_secs,
-            self.pool_max_idle_per_host,
-            pool_idle,
-            proxy_url,
-        );
-        *self.clients.write().await = new_clients;
+        let proxy_url = proxy_url.map(str::to_string);
+        self.clients.write().await.set_upstream_proxy(proxy_url);
     }
 
     /// Returns the current max body buffer size.
@@ -496,14 +466,14 @@ impl ProxyEngine {
         }
     }
 
-    fn is_self_proxy(&self, target_url: &str) -> bool {
+    fn is_self_proxy(&self, target_url: &str, address: Option<IpAddr>) -> bool {
         let Ok(url) = reqwest::Url::parse(target_url) else {
             return false;
         };
         let Some(host) = url.host_str() else {
             return false;
         };
-        let host_clean = host.to_ascii_lowercase();
+        let host_clean = address.map_or_else(|| host.to_ascii_lowercase(), |ip| ip.to_string());
 
         let target_port = url
             .port()
@@ -755,6 +725,18 @@ impl ProxyEngine {
         }
     }
 
+    /// Runs the response middleware on the reply to `request`.
+    pub(crate) async fn finish_response(
+        &self,
+        response: &mut ResponseContext,
+        request: &RequestContext,
+    ) -> MiddlewareOutcome {
+        if request.rewritten {
+            response.tags.push("rewrite".to_string());
+        }
+        self.execute_response_middleware(response).await
+    }
+
     fn response_builder(&self, response: &ResponseContext) -> axum::http::response::Builder {
         let status =
             StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -768,35 +750,56 @@ impl ProxyEngine {
         builder
     }
 
-    pub(crate) fn prepare_upstream(
+    pub(crate) async fn prepare_upstream(
         &self,
         request: &mut RequestContext,
     ) -> Result<PreparedUpstream, Box<Response>> {
         let destination = request.destination.take();
         sanitize_forwarded_request_headers(&mut request.headers);
         let path = upstream_path(&request.uri);
-        let url = target_url(
+        let mut url = target_url(
             destination.as_deref(),
             &request.host,
             &path,
             &mut request.headers,
         );
-        if destination.is_none() {
+        let mut headers = upstream_headers(&request.headers);
+        let bad_gateway =
+            |message: String| Box::new((StatusCode::BAD_GATEWAY, message).into_response());
+        let mut address = match host_of(&url) {
+            Some(host) => self.overridden_address(&host).await.map_err(bad_gateway)?,
+            None => None,
+        };
+        let selected = match address {
+            Some(address) => Some((FlowTargetSource::DnsOverride, address.to_string())),
+            None if destination.is_none() => Some((FlowTargetSource::OriginalHost, url.clone())),
+            None => None,
+        };
+        if let Some((source, target)) = selected {
             request.push_flow(RequestFlowEvent::TargetSelected {
-                source: FlowTargetSource::OriginalHost,
-                target: url.clone(),
+                source,
+                target,
                 rule_id: None,
                 rule_name: None,
             });
         }
-        if self.is_self_proxy(&url) {
+        // Clients do not look up a host that is an address already.
+        if let Some(ip) = address
+            && let Ok(mut parsed) = reqwest::Url::parse(&url)
+            && parsed.domain().is_none()
+        {
+            if let Ok(host) = parsed.authority().parse() {
+                headers.insert(reqwest::header::HOST, host);
+            }
+            if parsed.set_ip_host(ip).is_ok() {
+                url = parsed.into();
+                address = None;
+            }
+        }
+        if self.is_self_proxy(&url, address) {
             tracing::warn!(%url, "Proxy loop detected");
-            return Err(Box::new(
-                (
-                    StatusCode::BAD_GATEWAY,
-                    "Proxy error: Proxy loop detected (request forwarded to the proxy itself)",
-                )
-                    .into_response(),
+            return Err(bad_gateway(
+                "Proxy error: Proxy loop detected (request forwarded to the proxy itself)".into(),
             ));
         }
         let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|error| {
@@ -805,8 +808,9 @@ impl ProxyEngine {
         })?;
         Ok(PreparedUpstream {
             url,
-            headers: upstream_headers(&request.headers),
+            headers,
             method,
+            address,
             session_id: request.session_id.clone(),
             protocol_context: request.protocol_context.clone(),
         })
@@ -1240,7 +1244,7 @@ impl ProxyEngine {
             )
             .await;
 
-        let upstream = match self.prepare_upstream(&mut req_ctx) {
+        let upstream = match self.prepare_upstream(&mut req_ctx).await {
             Ok(upstream) => upstream,
             Err(response) => {
                 if let Some(guard) = terminal_guard.as_mut() {
@@ -1265,7 +1269,7 @@ impl ProxyEngine {
         // Use the no-timeout streaming client for all proxied requests.
         // Proxied traffic can be arbitrarily long (SSE, large downloads); the timeout
         // client (pool.0) is reserved for control-plane outbound calls via http_client().
-        let client = self.clients.read().await.1.clone();
+        let client = self.clients_for(&upstream).await.streaming;
 
         let mut request_builder = client
             .request(upstream.method, &upstream.url)
@@ -1344,22 +1348,18 @@ impl ProxyEngine {
                     // it silently has no effect on streamed responses. Tag the
                     // session so that's visible instead of a silent no-op.
                     res_ctx.tags.push("streamed".to_string());
-                    tag_rewritten(&mut res_ctx, &req_ctx);
+                    if let MiddlewareOutcome::ShortCircuit(response) =
+                        self.finish_response(&mut res_ctx, &req_ctx).await
                     {
-                        let chain = self.middleware_chain.read().await.clone();
-                        let action = chain.execute_response(&mut res_ctx).await;
-                        if action != MiddlewareAction::Continue {
-                            if let Some(guard) = terminal_guard.as_mut() {
-                                guard.update_from_response(&res_ctx);
-                                guard.record_failure(
-                                    StatusCode::FORBIDDEN.as_u16(),
-                                    FlowStage::ResponseMiddleware,
-                                    "Response middleware stopped the streamed response before terminal recording.",
-                                );
-                            }
-                            return (StatusCode::FORBIDDEN, "Response stopped by middleware")
-                                .into_response();
+                        if let Some(guard) = terminal_guard.as_mut() {
+                            guard.update_from_response(&res_ctx);
+                            guard.record_failure(
+                                response.status().as_u16(),
+                                FlowStage::ResponseMiddleware,
+                                "Response middleware stopped the streamed response before terminal recording.",
+                            );
                         }
+                        return *response;
                     }
                     let status_code = StatusCode::from_u16(res_ctx.status)
                         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1507,11 +1507,10 @@ impl ProxyEngine {
                     // that's visible, same as the response-streaming case.
                     res_ctx.tags.push("streamed".to_string());
                 }
-                tag_rewritten(&mut res_ctx, &req_ctx);
 
                 debug!("Executing response middleware chain");
                 if let MiddlewareOutcome::ShortCircuit(response) =
-                    self.execute_response_middleware(&mut res_ctx).await
+                    self.finish_response(&mut res_ctx, &req_ctx).await
                 {
                     if let Some(guard) = terminal_guard.as_mut() {
                         guard.update_from_response(&res_ctx);
@@ -1636,7 +1635,7 @@ impl ProxyEngine {
             )
             .await;
 
-        let upstream = match self.prepare_upstream(&mut req_ctx) {
+        let upstream = match self.prepare_upstream(&mut req_ctx).await {
             Ok(upstream) => upstream,
             Err(response) => {
                 if let Some(guard) = terminal_guard.as_mut() {
@@ -1657,7 +1656,7 @@ impl ProxyEngine {
             guard.update_flow(&req_ctx.flow);
         }
 
-        let client = self.clients.read().await.1.clone();
+        let client = self.clients_for(&upstream).await.streaming;
 
         // Collect stream observers now — after the request chain has set session_id
         // and other side-channel fields — so observers can capture that state.
@@ -1730,10 +1729,9 @@ impl ProxyEngine {
                 if let Some(guard) = terminal_guard.as_mut() {
                     guard.update_from_response(&res_ctx);
                 }
-                tag_rewritten(&mut res_ctx, &req_ctx);
 
                 if let MiddlewareOutcome::ShortCircuit(response) =
-                    self.execute_response_middleware(&mut res_ctx).await
+                    self.finish_response(&mut res_ctx, &req_ctx).await
                 {
                     if let Some(guard) = terminal_guard.as_mut() {
                         guard.update_from_response(&res_ctx);

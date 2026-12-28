@@ -2,15 +2,18 @@ use axum::body::Body;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::Incoming;
 use hyper::{Request, Response};
-use tokio::sync::watch;
+use tokio::net::TcpStream;
+use tokio::sync::{RwLock, watch};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{
+        self,
         handshake::client::generate_key,
         protocol::{CloseFrame, Message, Role},
     },
 };
 
+use crate::middleware::plugins::dns_override::{DnsOverrides, overridden};
 use crate::middleware::plugins::mock::{MockBehavior, SharedMockRules, WsFrameAction};
 use crate::session::SharedSessionManager;
 use crate::transport::TransportContext;
@@ -35,7 +38,7 @@ struct MockWebSocketContext {
     shutdown: watch::Receiver<bool>,
 }
 
-type UpstreamWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type UpstreamWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Resolves the (host, port, scheme) triple a WS upgrade should dial upstream.
 ///
@@ -177,16 +180,27 @@ fn is_websocket_handshake_header(name: &str) -> bool {
     )
 }
 
+/// Opens a WebSocket, at the address that a DNS override gives if there is one.
+pub(crate) async fn open_websocket(
+    request: Request<()>,
+    overrides: &RwLock<DnsOverrides>,
+) -> tungstenite::Result<(UpstreamWebSocket, tungstenite::handshake::client::Response)> {
+    let uri = request.uri();
+    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+    let secure = uri.scheme_str() == Some("wss");
+    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let address = overridden(overrides, host).await;
+    let address = address.as_deref().unwrap_or(host);
+    let stream = TcpStream::connect((address, port)).await?;
+    client_async_tls_with_config(request, stream, None, None).await
+}
+
 async fn connect_upstream(
-    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    request: Request<()>,
+    overrides: &RwLock<DnsOverrides>,
     timeout: std::time::Duration,
 ) -> Result<(UpstreamWebSocket, Option<String>), Box<Response<Body>>> {
-    match tokio::time::timeout(
-        timeout,
-        connect_async_tls_with_config(request, None, false, None),
-    )
-    .await
-    {
+    match tokio::time::timeout(timeout, open_websocket(request, overrides)).await {
         Ok(Ok((socket, response))) => {
             let subprotocol = response
                 .headers()
@@ -294,11 +308,16 @@ pub async fn handle_websocket(
     };
 
     // Connect to the upstream WebSocket server (with TLS if required).
-    let (upstream_ws, negotiated_subprotocol) =
-        match connect_upstream(ws_req, connect_timeout + handshake_timeout).await {
-            Ok(connection) => connection,
-            Err(response) => return *response,
-        };
+    let (upstream_ws, negotiated_subprotocol) = match connect_upstream(
+        ws_req,
+        &context.dns_overrides,
+        connect_timeout + handshake_timeout,
+    )
+    .await
+    {
+        Ok(connection) => connection,
+        Err(response) => return *response,
+    };
 
     // Record the session request head.
     sm.record_request(session_id.clone(), request_context);

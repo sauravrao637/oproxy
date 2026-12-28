@@ -17,5 +17,6 @@ pub async fn create_test_engine() -> ProxyEngine {
         pool_max_idle_per_host: 10,
         pool_idle_timeout_secs: 30,
         upstream_proxy: None,
+        dns_overrides: Default::default(),
     })
 }

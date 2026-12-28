@@ -9,7 +9,7 @@ use crate::middleware::chain::MiddlewareChain;
 use crate::middleware::plugins::access_control::{AccessControlMiddleware, SharedAccessRules};
 use crate::middleware::plugins::breakpoints::{BreakpointManager, BreakpointMiddleware};
 use crate::middleware::plugins::capture_filter::{CaptureFilterConfig, CaptureFilterMiddleware};
-use crate::middleware::plugins::dns_override::DnsOverrideMiddleware;
+use crate::middleware::plugins::dns_override::SharedDnsOverrides;
 use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
 use crate::middleware::plugins::grpc_inspector::GrpcInspectorMiddleware;
 use crate::middleware::plugins::inspection::InspectionMiddleware;
@@ -32,7 +32,7 @@ pub(crate) struct AppState {
     pub(crate) proxy_engine: Arc<ProxyEngine>,
     pub(crate) middleware_chain: Arc<RwLock<MiddlewareChain>>,
     pub(crate) throttling_config: Arc<RwLock<ThrottlingConfig>>,
-    pub(crate) dns_overrides: Arc<RwLock<crate::middleware::plugins::dns_override::DnsOverrides>>,
+    pub(crate) dns_overrides: SharedDnsOverrides,
     pub(crate) capture_filter: Arc<RwLock<CaptureFilterConfig>>,
     pub(crate) session_manager: crate::session::SharedSessionManager,
     pub(crate) breakpoint_manager: Arc<BreakpointManager>,
@@ -61,7 +61,7 @@ pub(super) struct RuntimeServices {
 
 struct RuntimeComponents {
     throttling: Arc<RwLock<ThrottlingConfig>>,
-    dns: Arc<RwLock<crate::middleware::plugins::dns_override::DnsOverrides>>,
+    dns: SharedDnsOverrides,
     capture_filter: Arc<RwLock<CaptureFilterConfig>>,
     access_rules: SharedAccessRules,
     rule_sets: SharedRuleSets,
@@ -102,10 +102,6 @@ impl RuntimeComponents {
         chain.add_middleware(Arc::new(CaptureFilterMiddleware::new(
             self.capture_filter.clone(),
         )));
-        chain.add_middleware(Arc::new(DnsOverrideMiddleware {
-            overrides: self.dns.clone(),
-        }));
-
         let mut map_remote = MapRemoteMiddleware::new(vec![]);
         map_remote.rules = self.map_remote_rules.clone();
         chain.add_middleware(Arc::new(map_remote));
@@ -160,6 +156,7 @@ async fn build_proxy_engine(
     middleware_chain: Arc<RwLock<MiddlewareChain>>,
     ca: Arc<crate::certs::CertificateAuthority>,
     session_manager: crate::session::SharedSessionManager,
+    dns_overrides: SharedDnsOverrides,
 ) -> Arc<ProxyEngine> {
     let hot_config = storage::load_hot_config(storage_path);
     let max_body_bytes = hot_config.max_body_bytes.unwrap_or(config.max_body_bytes);
@@ -176,6 +173,7 @@ async fn build_proxy_engine(
         pool_max_idle_per_host: config.pool_max_idle_per_host,
         pool_idle_timeout_secs: config.pool_idle_timeout_secs,
         upstream_proxy: stored_proxy.or_else(|| config.upstream_proxy.clone()),
+        dns_overrides,
     }));
     engine
         .set_short_circuit_session_manager(session_manager)
@@ -243,6 +241,7 @@ pub(super) async fn build_runtime_services(
         middleware_chain.clone(),
         ca.clone(),
         session_manager.clone(),
+        components.dns.clone(),
     )
     .await;
 

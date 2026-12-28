@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
+use crate::middleware::plugins::dns_override::overridden;
 use crate::transport::TransportContext;
 use crate::transport::lifecycle::wait_for_shutdown;
 use crate::transport::tls::{WebSocketUpgradeContext, mitm_intercept};
@@ -43,13 +44,9 @@ impl ConnectTarget {
         let (hostname, port) = raw_address.split_once(':').unwrap_or((&raw_address, "443"));
         let hostname = hostname.to_string();
         let port = port.to_string();
-        let address = context
-            .dns_overrides
-            .read()
+        let address = overridden(&context.dns_overrides, &hostname)
             .await
-            .get(&hostname)
-            .filter(|entry| entry.enabled)
-            .map_or(raw_address, |entry| format!("{}:{port}", entry.ip));
+            .map_or(raw_address, |address| format!("{address}:{port}"));
         Self {
             hostname,
             authority,

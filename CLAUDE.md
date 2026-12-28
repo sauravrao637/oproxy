@@ -74,20 +74,19 @@ pub trait Middleware: Send + Sync {
 **Middleware chain insertion order** (`runtime/state.rs`):
 1. AccessControl (block/allow rules)
 2. CaptureFilter (skip recording for filtered hosts)
-3. DnsOverride (rewrite upstream host)
-4. MapRemote (routing table)
-5. Throttling (latency/bandwidth)
-6. Rewrite (request/response mutations)
-7. Breakpoint (pause on match)
-8. JwtInspector / GraphQLInspector / GrpcInspector (payload inspection)
-9. Inspection (record session)
-10. MapLocal (serve local files) ← short-circuits to file instead of forwarding
-11. Mock (return canned responses)
-12. Lua (custom request/response logic)
-13. Inspection response-pass (record response)
+3. MapRemote (routing table)
+4. Throttling (latency/bandwidth)
+5. Rewrite (request/response mutations)
+6. Breakpoint (pause on match)
+7. JwtInspector / GraphQLInspector / GrpcInspector (payload inspection)
+8. Inspection (record session)
+9. MapLocal (serve local files) ← short-circuits to file instead of forwarding
+10. Mock (return canned responses)
+11. Lua (custom request/response logic)
+12. Inspection response-pass (record response)
 
 Whatever step changes a request, the session shows it as it is sent: the engine compares
-the request before and after the chain and updates the recording. Steps 10–12 can short-circuit with `StopAndReturn`, preventing upstream forwarding.
+the request before and after the chain and updates the recording. Steps 9–11 can short-circuit with `StopAndReturn`, preventing upstream forwarding.
 
 ### Internal middleware ↔ engine side-channel
 
@@ -103,7 +102,7 @@ any client-supplied `x-oproxy-*` request header before forwarding).
 |---|---|---|---|
 | `RequestContext.skip_recording: bool` | CaptureFilterMiddleware | InspectionMiddleware | Skip session recording for filtered hosts |
 | `RequestContext.session_id: Option<String>` | InspectionMiddleware | engine.rs | Correlate response to exact request session |
-| `RequestContext.destination: Option<String>` | RoutingMiddleware / DnsOverride / MITM | engine.rs | Override upstream target URL |
+| `RequestContext.destination: Option<String>` | RoutingMiddleware / Rewrite (SetHost) / MITM | engine.rs | Override upstream target URL |
 | `RequestContext.inspector: InspectorData` | JWT / GraphQL / gRPC inspectors | InspectionMiddleware | Parsed inspector data → `Exchange.inspector_data` |
 | `RequestContext.mock_response: Option<InterceptedResponse>` | Mock / Rewrite / Lua abort / Breakpoint timeout | engine.rs on StopAndReturn | Short-circuit response returned instead of forwarding |
 
@@ -135,7 +134,7 @@ routing_table       Arc<RwLock<HashMap<...>>>
 ...                 (throttling, dns_overrides, map_local, capture_filter)
 ```
 
-`ProxyEngine` uses `tokio::sync::RwLock<(Client, Client)>` internally for hot-reload of the upstream proxy config. Call `engine.http_client().await` to get a clone; call `engine.set_upstream_proxy(url).await` to rebuild clients.
+`ProxyEngine` keeps its reqwest clients in `core/engine/clients.rs`. Hosts with a DNS override get their own clients, which connect to the override's address and keep the URL, `Host` and TLS name; `engine.clients_for(&upstream).await` picks the right ones. Call `engine.http_client().await` for a request without overrides; call `engine.set_upstream_proxy(url).await` to rebuild clients.
 
 ### Persistence
 

@@ -1,14 +1,15 @@
-//! Every way to change a request, through every way to send one.
+//! Every way to change traffic, through every way to send it.
 //!
-//! The server must receive the change, and the session must show what the
-//! server received. Both are compared as a whole, so a change that is lost or
-//! that spoils another part of the request fails.
+//! The other side must receive the change, and the session must show what it
+//! received. Messages are compared as a whole, so a change that is lost or that
+//! spoils another part fails.
 
 #[path = "common/application.rs"]
 mod application;
 
 use application::Application;
 use axum::{Router, extract::Request, serve::Listener};
+use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Method, Url};
 use serde_json::{Value, json};
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -24,6 +25,14 @@ struct Message {
     method: String,
     host: String,
     target: String,
+    mark: Option<String>,
+    body: String,
+}
+
+/// The parts of a reply that a user can change.
+#[derive(Clone, Debug, PartialEq)]
+struct Reply {
+    status: u64,
     mark: Option<String>,
     body: String,
 }
@@ -57,7 +66,7 @@ impl Origin {
                 let body = axum::body::to_bytes(body, 1024).await;
                 message.body = String::from_utf8(body.unwrap().to_vec()).unwrap();
                 report.send(message).unwrap();
-                "ok"
+                ([("x-mark", "old")], "old reply")
             }
         });
         if tls {
@@ -111,11 +120,21 @@ impl Listener for TlsListener {
     }
 }
 
-/// Something that changes requests to `/api/*`, and how.
-struct Change {
+/// Something that changes traffic to `/api/*`, and how.
+struct Change<T> {
     name: &'static str,
     by: By,
-    expect: fn(&mut Message, other_host: &str),
+    expect: T,
+}
+
+/// Makes the expected request, given the address of the second server.
+type EditRequest = fn(&mut Message, &str);
+
+/// Which half of an exchange a change applies to.
+#[derive(Clone, Copy)]
+enum Side {
+    Request,
+    Response,
 }
 
 enum By {
@@ -123,12 +142,12 @@ enum By {
     Rule(Value),
     /// A Lua script.
     Script(&'static str),
-    /// A user, while a breakpoint holds the request.
+    /// A user, while a breakpoint holds the message.
     Hand(fn(&mut Value)),
 }
 
-fn changes() -> Vec<Change> {
-    let change = |name, by, expect| Change { name, by, expect };
+fn request_changes() -> Vec<Change<EditRequest>> {
+    let change = |name, by, expect: EditRequest| Change { name, by, expect };
     vec![
         change(
             "rule sets a header",
@@ -209,6 +228,60 @@ fn changes() -> Vec<Change> {
     ]
 }
 
+fn reply_changes() -> Vec<Change<fn(&mut Reply)>> {
+    let change = |name, by, expect: fn(&mut Reply)| Change { name, by, expect };
+    vec![
+        change(
+            "rule sets the status",
+            By::Rule(json!({"type": "set_status", "code": 418})),
+            |r| r.status = 418,
+        ),
+        change(
+            "rule sets a header",
+            By::Rule(json!({"type": "set_header", "name": "x-mark", "value": "new"})),
+            |r| r.mark = Some("new".into()),
+        ),
+        change(
+            "rule removes a header",
+            By::Rule(json!({"type": "remove_header", "name": "x-mark"})),
+            |r| r.mark = None,
+        ),
+        change(
+            "rule replaces body text",
+            By::Rule(json!({"type": "replace_body", "pattern": "old", "replacement": "newer"})),
+            |r| r.body = "newer reply".into(),
+        ),
+        change(
+            "script changes everything",
+            By::Script(
+                r#"if response then
+                    response.status = 418
+                    response.headers["x-mark"] = nil
+                    response.body = "from a script"
+                end"#,
+            ),
+            |r| {
+                r.status = 418;
+                r.mark = None;
+                r.body = "from a script".into();
+            },
+        ),
+        change(
+            "user changes everything",
+            By::Hand(|reply| {
+                reply["status"] = 418.into();
+                reply["headers"]["x-mark"] = "new".into();
+                reply["body"] = "typed by hand".into();
+            }),
+            |r| {
+                r.status = 418;
+                r.mark = Some("new".into());
+                r.body = "typed by hand".into();
+            },
+        ),
+    ]
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Sender {
     Client,
@@ -263,14 +336,18 @@ impl Proxy {
     }
 
     /// Sets up a change and returns the list it was added to.
-    async fn add(&self, by: &By, other: &str) -> &'static str {
+    async fn add(&self, side: Side, by: &By, other: &str) -> &'static str {
+        let (applies_to, holds) = match side {
+            Side::Request => ("request", "Request"),
+            Side::Response => ("response", "Response"),
+        };
         let location = json!({"path": "/api/*", "mode": "glob", "methods": []});
         let (list, item) = match by {
             By::Rule(action) => {
                 let action = action.to_string().replace("OTHER", other);
                 let action: Value = serde_json::from_str(&action).unwrap();
                 let rule = json!({
-                    "name": "change", "applies_to": "request",
+                    "name": "change", "applies_to": applies_to,
                     "location": location, "actions": [action],
                 });
                 ("/admin/rule-sets", rule)
@@ -281,7 +358,7 @@ impl Proxy {
             ),
             By::Hand(_) => (
                 "/admin/breakpoints",
-                json!({"location": location, "bp_type": "Request", "enabled": true}),
+                json!({"location": location, "bp_type": holds, "enabled": true}),
             ),
         };
         self.admin(Method::POST, list, item).await;
@@ -298,12 +375,17 @@ impl Proxy {
             .await;
     }
 
-    async fn send(&self, sender: Sender, url: &str) {
+    async fn send(&self, sender: Sender, url: &str) -> Reply {
         match sender {
             Sender::Client => {
                 let request = self.client.post(url).header("x-mark", "old");
                 let response = request.body("old body").send().await.unwrap();
-                assert_eq!(response.text().await.unwrap(), "ok");
+                let mark = response.headers().get("x-mark");
+                Reply {
+                    status: response.status().as_u16().into(),
+                    mark: mark.map(|value| value.to_str().unwrap().to_string()),
+                    body: response.text().await.unwrap(),
+                }
             }
             Sender::Compose => {
                 let request = json!({
@@ -311,12 +393,12 @@ impl Proxy {
                     "headers": {"x-mark": "old"}, "body": "old body",
                 });
                 let reply = self.admin(Method::POST, "/admin/forward", request).await;
-                assert_eq!(reply["body"], "ok");
+                reply_in(&reply)
             }
         }
     }
 
-    /// Waits for the breakpoint to hold a request, then releases it edited.
+    /// Waits for the breakpoint to hold a message, then releases it edited.
     async fn release(&self, edit: fn(&mut Value)) {
         let pending = "/admin/breakpoints/pending";
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -328,7 +410,8 @@ impl Proxy {
             assert!(tokio::time::Instant::now() < deadline, "nothing was held");
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        edit(&mut held["context"]["Request"]);
+        let side = held["bp_type"].as_str().unwrap().to_string();
+        edit(&mut held["context"][side]);
         self.admin(
             Method::POST,
             &format!("{pending}/{}/resolve", held["id"].as_str().unwrap()),
@@ -337,12 +420,19 @@ impl Proxy {
         .await;
     }
 
-    /// The only session, as the API returns it.
+    /// The only session, as the API returns it once it is complete. Recording
+    /// happens in the background, so it can finish after the reply arrives.
     async fn session(&self) -> Value {
         let list = "/admin/sessions?include_bodies=true";
-        let mut sessions = self.admin(Method::GET, list, Value::Null).await;
-        assert_eq!(sessions["total"], 1, "{sessions:#}");
-        sessions["sessions"][0].take()
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut sessions = self.admin(Method::GET, list, Value::Null).await;
+            if sessions["total"] == 1 && sessions["sessions"][0]["response"].is_object() {
+                return sessions["sessions"][0].take();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{sessions:#}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -351,6 +441,15 @@ impl Drop for Proxy {
         let _ = self.app.child.kill();
         let _ = self.app.child.wait();
         let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// The reply in an API response.
+fn reply_in(json: &Value) -> Reply {
+    Reply {
+        status: json["status"].as_u64().unwrap(),
+        mark: json["headers"]["x-mark"].as_str().map(str::to_string),
+        body: json["body"].as_str().unwrap().to_string(),
     }
 }
 
@@ -375,9 +474,9 @@ async fn changed_requests_are_sent_and_recorded_as_changed() {
         let mut origin = Origin::start(scheme == "https").await;
         let mut other = Origin::start(scheme == "https").await;
         let url = format!("{scheme}://{}/api/old?a=1&b=", origin.address);
-        for change in changes() {
+        for change in request_changes() {
             for sender in [Sender::Client, Sender::Compose] {
-                let list = proxy.add(&change.by, &other.address).await;
+                let list = proxy.add(Side::Request, &change.by, &other.address).await;
                 if let By::Hand(edit) = change.by {
                     tokio::join!(proxy.send(sender, &url), proxy.release(edit));
                 } else {
@@ -418,13 +517,120 @@ async fn changed_requests_are_sent_and_recorded_as_changed() {
 }
 
 #[tokio::test]
+async fn changed_replies_are_received_and_recorded_as_changed() {
+    let proxy = Proxy::start().await;
+    let mut failures = Vec::new();
+    for scheme in ["http", "https"] {
+        let origin = Origin::start(scheme == "https").await;
+        let url = format!("{scheme}://{}/api/old", origin.address);
+        for change in reply_changes() {
+            for sender in [Sender::Client, Sender::Compose] {
+                let list = proxy.add(Side::Response, &change.by, "").await;
+                let received = if let By::Hand(edit) = change.by {
+                    tokio::join!(proxy.send(sender, &url), proxy.release(edit)).0
+                } else {
+                    proxy.send(sender, &url).await
+                };
+                let mut expected = Reply {
+                    status: 200,
+                    mark: Some("old".into()),
+                    body: "old reply".into(),
+                };
+                (change.expect)(&mut expected);
+                let recorded = reply_in(&proxy.session().await["response"]);
+                for (what, actual) in [("received", received), ("recorded", recorded)] {
+                    if actual != expected {
+                        let name = change.name;
+                        failures.push(format!(
+                            "{name}, {scheme} to {sender:?}, {what}:\n  {actual:?}\n  expected\n  {expected:?}"
+                        ));
+                    }
+                }
+                proxy.clear(list).await;
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} problems\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// An override replaces the address and nothing else: the server still sees
+/// the name that it serves.
+#[tokio::test]
+async fn dns_overrides_change_only_the_address() {
+    let proxy = Proxy::start().await;
+    let set = |address: &str| {
+        let entry = json!({"host": "Shop.Test", "ip": address});
+        proxy.admin(Method::POST, "/admin/dns", entry)
+    };
+    for scheme in ["http", "https"] {
+        let mut origin = Origin::start(scheme == "https").await;
+        let host = origin.address.replace("127.0.0.1", "shop.test");
+        let url = format!("{scheme}://{host}/api/old?a=1");
+        for sender in [Sender::Client, Sender::Compose] {
+            set("127.0.0.1").await;
+            assert_eq!(proxy.send(sender, &url).await.body, "old reply");
+            let received = origin.received.recv().await.unwrap();
+            assert_eq!(received.host, host, "{scheme} from {sender:?}");
+            let session = proxy.session().await;
+            assert_eq!(recorded(&session), received);
+            let mut flow = session["flow"].as_array().unwrap().iter();
+            assert!(
+                flow.any(|step| step["source"] == "dns_override"),
+                "{sender:?}"
+            );
+            proxy.clear("/admin/breakpoints").await;
+
+            // The open connection to the old address must not be used again.
+            set("not an address").await;
+            assert_eq!(proxy.send(sender, &url).await.status, 502);
+            assert!(origin.received.try_recv().is_err());
+            proxy.clear("/admin/breakpoints").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn dns_overrides_apply_to_websockets() {
+    let proxy = Proxy::start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; 1024];
+        let length = stream.peek(&mut request).await.unwrap();
+        let request = String::from_utf8_lossy(&request[..length]).to_lowercase();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        socket.send("hello".into()).await.unwrap();
+        while socket.next().await.is_some_and(|message| message.is_ok()) {}
+        request
+    });
+    let entry = json!({"host": "shop.test", "ip": "127.0.0.1"});
+    proxy.admin(Method::POST, "/admin/dns", entry).await;
+    let request = json!({"url": format!("ws://shop.test:{port}/"), "headers": {}, "frames": []});
+    let reply = proxy
+        .admin(Method::POST, "/admin/forward/websocket", request)
+        .await;
+    assert_eq!(reply["frames"][0]["payload"], "hello", "{reply:#}");
+    let request = server.await.unwrap();
+    assert!(
+        request.contains(&format!("host: shop.test:{port}\r\n")),
+        "{request}"
+    );
+}
+
+#[tokio::test]
 async fn held_and_composed_requests_are_inspected() {
     let proxy = Proxy::start().await;
     let origin = Origin::start(false).await;
     let url = format!("http://{}/api/me", origin.address);
     // {"alg":"HS256"} . {"sub":"dev"} . signature
     let token = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZXYifQ.c2ln";
-    let list = proxy.add(&By::Hand(|_| {}), "").await;
+    let list = proxy.add(Side::Request, &By::Hand(|_| {}), "").await;
 
     let held = proxy.client.get(&url).header("authorization", token);
     let (reply, ()) = tokio::join!(held.send(), proxy.release(|_| {}));

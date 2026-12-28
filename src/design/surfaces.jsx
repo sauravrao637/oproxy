@@ -1838,7 +1838,6 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
 const PLUGIN_META = {
   AccessControlMiddleware: { icon: 'shield', label: 'Access Control', desc: 'Blocks or allows requests based on Location rules (host, path, method). Block rules 403 on match; Allow rules create an allowlist.', config: '/rules' },
   CaptureFilterMiddleware: { icon: 'filter', label: 'Capture Filter', desc: 'Controls which hosts are recorded into the session log. Configure in the Capture Filter surface.', config: '/capture-filter' },
-  DnsOverrideMiddleware: { icon: 'globe', label: 'DNS Override', desc: 'Resolves specific hostnames to fixed IPs before forwarding. Configure in the DNS Override surface.', config: '/dns' },
   MapRemoteMiddleware: { icon: 'route', label: 'Map Remote', desc: 'Routes matching requests to a different upstream origin. Path and query string are preserved. Configure in Rules → Map Remote.', config: '/rules' },
   ThrottlingMiddleware: { icon: 'activity', label: 'Throttle', desc: 'Injects latency and clamps bandwidth on proxied responses. Configure in Rules → Throttling.', config: '/rules' },
   UnifiedRewriteMiddleware: { icon: 'edit', label: 'Rewrite Rules', desc: 'Applies Location-matched rule sets: set/remove headers, redirect, block, rewrite host/path/query, and more.', config: '/rules' },
