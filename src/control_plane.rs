@@ -359,6 +359,7 @@ async fn get_network_info(State(state): State<Arc<AppState>>) -> impl IntoRespon
         "ca_url": ca_url,
         "ca_local_url": format!("http://127.0.0.1:{port}/admin/ca"),
         "lan_ip_available": lan_ip_available,
+        "lan_listening": !crate::runtime::app::is_loopback_host(&state.config.bind_host),
         "mitm_enabled": state.proxy_engine.mitm_enabled,
     }))
 }

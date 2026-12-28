@@ -81,6 +81,17 @@ points at an unreachable responder. Other MITM tools (mitmproxy,
 Charles) rely on the same absence-based default and document the same
 client-side workarounds above rather than adding cert extensions.
 
+## HTTPS Fails With `Missing Authority Key Identifier` Or `does not include key usage`
+
+Strict clients, such as Python 3.13 and later, need fields that oproxy 0.1.11 and older left
+out of their certificates. oproxy keeps using the root CA it finds, so create a new one:
+
+1. Stop oproxy, then move `root.crt` and `root.key` out of the `mitm.root_ca_path` folder.
+2. Start oproxy. It creates a new root CA.
+3. Install the new certificate wherever you trusted the old one, and remove the old one.
+
+Other clients accept the old root CA, so you can skip this if you don't use strict ones.
+
 ## Docker UI Is Unreachable
 
 When using `docker run` with port publishing, the process inside the container must bind to `0.0.0.0`:
@@ -89,8 +100,13 @@ When using `docker run` with port publishing, the process inside the container m
 docker run --rm \
   -p 127.0.0.1:8080:8080 \
   -e OPROXY_BIND_HOST=0.0.0.0 \
+  -e OPROXY_ALLOW_REMOTE_ADMIN=true \
+  -e OPROXY_ADMIN_TOKEN=change-me-to-a-strong-secret \
   oproxy:latest
 ```
+
+The last two settings let the UI open through a published port. Sign in with the token;
+[Docker](docker.md) explains why they are needed.
 
 The checked-in Compose file uses host networking and sets `OPROXY_BIND_HOST=0.0.0.0`.
 

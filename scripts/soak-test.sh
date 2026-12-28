@@ -269,11 +269,13 @@ done
 
 deadline=$(( $(date +%s) + SOAK_SECONDS ))
 first_rss=""
+# An idle proxy has yet to fill its pools and caches, so growth counts from here.
+warm_at=$(( $(date +%s) + SOAK_SECONDS / 4 ))
 while (( $(date +%s) < deadline )); do
   rss="$(sample_rss_kb)"
   if [[ -n "$rss" ]]; then
     echo "$(date +%s) $rss" >> "$RSS_LOG"
-    [[ -z "$first_rss" ]] && first_rss="$rss"
+    (( $(date +%s) >= warm_at )) && first_rss="${first_rss:-$rss}"
   fi
   sleep "$SAMPLE_INTERVAL"
 done

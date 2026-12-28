@@ -358,7 +358,7 @@ function adaptExchange(exchange, idx) {
     resSize: metrics.response_size_bytes || res?.body_bytes || (res?.body ? String(res.body).length : 0),
     total: metrics.latency_ms || 0,
     ttfb,
-    timing: { dns: 0, tcp: 0, tls: 0, ttfb, body },
+    timing: { dns: metrics.dns_ms, tcp: metrics.tcp_connect_ms, tls: metrics.tls_ms, ttfb, body },
     tags,
     // paused_at is only set by the breakpoint middleware when a rule is actively holding the request.
     // A request with no response but no paused_at is simply in-flight (pending).
@@ -381,7 +381,6 @@ function adaptExchange(exchange, idx) {
     commandLabel: protocol.appBucket === 'ws' ? 'websocat' : protocol.appBucket === 'tunnel' ? null : 'cURL',
     rawCommandLabel: protocol.appBucket === 'ws' ? 'raw websocat' : protocol.appBucket === 'tunnel' ? null : 'raw cURL',
     remote: req.remote_addr || '',
-    cipher: parts.scheme === 'https' ? 'TLS' : '',
     reqHeadersRaw,
     resHeadersRaw,
     // The bodies exactly as recorded, for replaying and saving. The fields after
@@ -1060,6 +1059,7 @@ function App() {
     return () => { cancelled = true; };
   }, [selectedId, detailVersion]);
 
+  const pausedCount = sessions.filter(s => s.paused).length;
   const loadRuntime = React.useCallback(async () => {
     const [config, throttle, socks5, caText, pendingBreakpoints] = await Promise.all([
       loadRuntimePart('config', '/admin/config'),
@@ -1086,7 +1086,7 @@ function App() {
     loadRuntime();
     const id = setInterval(loadRuntime, 5000);
     return () => clearInterval(id);
-  }, [loadRuntime]);
+  }, [loadRuntime, pausedCount]);
 
   React.useEffect(() => {
     if (!liveRefresh) return;
@@ -1651,6 +1651,8 @@ function App() {
   return (
     <div className="app">
       <TopBar
+        assistantOpen={assistantOpen}
+        onAssistant={() => { setAssistantAttachment(null); setAssistantOpen(true); }}
         liveRefresh={liveRefresh} setLiveRefresh={setLiveRefresh}
         search={search} setSearch={setSearch}
         regexMode={regexMode} setRegexMode={setRegexMode}
@@ -1808,17 +1810,6 @@ function App() {
 
       <StatusBar counts={counts} liveRefresh={liveRefresh} sseConnected={sseConnected} t={t} runtime={runtime} setActiveRail={setActiveRail} />
 
-      <button
-        className="assistant-fab"
-        type="button"
-        aria-label="Open assistant"
-        aria-expanded={assistantOpen}
-        onClick={() => { setAssistantAttachment(null); setAssistantOpen(true); }}
-      >
-        <Icon name="bolt" size={18} stroke={1.8} />
-        <span>Assistant</span>
-      </button>
-
       {assistantOpen && (
         <div className="assistant-drawer-backdrop" onMouseDown={() => setAssistantOpen(false)}>
           <div className="assistant-drawer" role="dialog" aria-label="Assistant" onMouseDown={e => e.stopPropagation()}>
@@ -1911,7 +1902,10 @@ function App() {
 }
 
 /* ===== Top bar ===== */
-function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, setRegexMode, theme, setTheme, onClear, onShortcuts, setActiveRail, activeRail, sessions, onImportFile, onSaved }) {
+const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+window.MOD = MOD;
+
+function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, setRegexMode, theme, setTheme, onClear, onShortcuts, setActiveRail, activeRail, sessions, onImportFile, onSaved, assistantOpen, onAssistant }) {
   const importInputRef = React.useRef(null);
   return (
     <div className="topbar">
@@ -1971,28 +1965,32 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, set
           />
           <button className={'regex-toggle' + (regexMode ? ' on' : '')}
                   onClick={() => setRegexMode(v => !v)}
-                  title="Toggle regex search · ⌘/"
+                  title={`Toggle regex search · ${MOD}/`}
                   aria-label="Toggle regex search"
                   aria-pressed={regexMode}>.*</button>
-          <span className="ico-right">⌘F</span>
+          <span className="ico-right">{MOD}F</span>
         </div>
       )}
 
       <div className="tb-right">
-        <button className="icon-btn" onClick={() => setActiveRail('rules')} title="Active rules · ⌘3" aria-label="Open active rules">
+        <button className="assistant-open" type="button" aria-label="Open assistant" aria-expanded={assistantOpen} onClick={onAssistant}>
+          <Icon name="bolt" size={13} stroke={1.8} />
+          <span>Assistant</span>
+        </button>
+        <button className="icon-btn" onClick={() => setActiveRail('rules')} title={`Active rules · ${MOD}3`} aria-label="Open active rules">
           <Icon name="rules" size={14} />
         </button>
-        <button className="icon-btn" onClick={() => setActiveRail('breakpoints')} title="Breakpoints · ⌘4" aria-label="Open breakpoints">
+        <button className="icon-btn" onClick={() => setActiveRail('breakpoints')} title={`Breakpoints · ${MOD}4`} aria-label="Open breakpoints">
           <Icon name="pauseRail" size={14} />
         </button>
-        <button className="icon-btn" onClick={() => setActiveRail('ca')} title="Root CA · ⌘B" aria-label="Open Root CA">
+        <button className="icon-btn" onClick={() => setActiveRail('ca')} title={`Root CA · ${MOD}B`} aria-label="Open Root CA">
           <Icon name="cert" size={14} />
         </button>
         <div className="sep" />
         <button className="icon-btn" onClick={onShortcuts} title="Keyboard shortcuts · ?" aria-label="Open keyboard shortcuts">
           <Icon name="layout" size={14} />
         </button>
-        <button className="icon-btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Toggle theme · ⌘D" aria-label="Toggle theme">
+        <button className="icon-btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title={`Toggle theme · ${MOD}D`} aria-label="Toggle theme">
           {theme === 'dark' ? <Icon name="sun" size={14} /> : <Icon name="moon" size={14} />}
         </button>
       </div>

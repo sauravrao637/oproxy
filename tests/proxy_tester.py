@@ -37,6 +37,8 @@ import argparse
 # Dependencies must be provisioned before execution; never install at runtime.
 # Retain --run-tests for compatibility with existing invocations.
 RUN_TESTS_FLAG = '--run-tests'
+# Windows would otherwise fail to print emoji to a file.
+sys.stdout.reconfigure(encoding='utf-8')
 import importlib
 for module in ('requests', 'httpx', 'h2', 'websockets', 'grpc', 'grpc_tools',
                'socks', 'hypercorn', 'brotli', 'zstandard', 'certifi', 'trustme',

@@ -50,23 +50,7 @@ pub(super) async fn admin_auth_layer(
     req: axum::extract::Request,
     next: Next,
 ) -> axum::response::Response {
-    let peer_ip = downstream_peer_ip(&req);
-    let remote_admin_token_configured = configured_admin_token(&state.config).is_some();
-    let is_admin_target = req
-        .headers()
-        .get("host")
-        .and_then(|h| h.to_str().ok())
-        .map(|h| {
-            is_management_host(
-                h,
-                &state.config.bind_host,
-                state.config.allow_remote_admin,
-                remote_admin_token_configured,
-                peer_ip,
-                state.config.port,
-            )
-        })
-        .unwrap_or_else(|| peer_ip.is_some_and(|ip| ip.is_loopback()));
+    let is_admin_target = is_management_request(&req, &state.config);
 
     // Public paths that don't require authentication even on admin hosts.
     // /api/* is intentionally excluded: those routes expose session data and must
@@ -251,15 +235,7 @@ fn csrf_origin_allowed(req: &axum::extract::Request, config: &crate::config::Con
     if !same_authority(&origin_authority, request_host) {
         return false;
     }
-    let peer_ip = downstream_peer_ip(req);
-    is_management_host(
-        request_host,
-        &config.bind_host,
-        config.allow_remote_admin,
-        configured_admin_token(config).is_some(),
-        peer_ip,
-        config.port,
-    )
+    is_management_request(req, config)
 }
 
 fn request_origin_authority(req: &axum::extract::Request) -> Option<String> {
@@ -326,23 +302,7 @@ pub async fn proxy_dispatch_layer(
     req: axum::extract::Request,
     next: Next,
 ) -> axum::response::Response {
-    let peer_ip = downstream_peer_ip(&req);
-    let remote_admin_token_configured = configured_admin_token(&state.config).is_some();
-    let is_admin_host = req
-        .headers()
-        .get("host")
-        .and_then(|h| h.to_str().ok())
-        .map(|h| {
-            is_management_host(
-                h,
-                &state.config.bind_host,
-                state.config.allow_remote_admin,
-                remote_admin_token_configured,
-                peer_ip,
-                state.config.port,
-            )
-        })
-        .unwrap_or_else(|| peer_ip.is_some_and(|ip| ip.is_loopback()));
+    let is_admin_host = is_management_request(&req, &state.config);
 
     if is_admin_host || is_public_setup_endpoint(&req) {
         next.run(req).await
@@ -368,6 +328,37 @@ fn is_public_setup_endpoint(req: &axum::extract::Request) -> bool {
             req.uri().path(),
             "/admin/ca" | "/setup" | "/setup/mobile" | "/admin/setup/network-info"
         )
+}
+
+/// Whether a request is for oproxy itself rather than for a server behind it.
+fn is_management_request(req: &axum::extract::Request, config: &crate::config::Config) -> bool {
+    let peer_ip = downstream_peer_ip(req);
+    let host = req.headers().get(header::HOST);
+    match host.and_then(|host| host.to_str().ok()) {
+        Some(host) => is_management_host(
+            host,
+            &config.bind_host,
+            config.allow_remote_admin,
+            configured_admin_token(config).is_some(),
+            peer_ip,
+            management_port(req, host, config),
+        ),
+        None => peer_ip.is_some_and(|ip| ip.is_loopback()),
+    }
+}
+
+/// The port that identifies oproxy in a `Host` header. Proxy clients send a full
+/// URL, so a bare path is for oproxy itself, on whichever port a container
+/// runtime publishes it.
+fn management_port(
+    req: &axum::extract::Request,
+    host: &str,
+    config: &crate::config::Config,
+) -> u16 {
+    match req.uri().authority() {
+        None => authority_port(host).unwrap_or(80),
+        Some(_) => config.port,
+    }
 }
 
 fn is_management_host(
@@ -623,6 +614,22 @@ mod tests {
             "secret"
         ));
         assert!(admin_token_cookie("secret-token").is_some());
+    }
+
+    #[test]
+    fn the_ui_opens_on_the_port_a_container_publishes() {
+        let is_ours = |uri: &str, peer: &str| {
+            let req = axum::http::Request::builder().uri(uri);
+            let req = req.header(header::HOST, "localhost:9090");
+            let mut req = req.body(axum::body::Body::empty()).unwrap();
+            let peer = DownstreamPeer(peer.parse().unwrap());
+            req.extensions_mut().insert(peer);
+            is_management_request(&req, &crate::config::Config::default())
+        };
+        assert!(is_ours("/", "127.0.0.1:50000"));
+        assert!(!is_ours("/", "192.168.1.50:50000"));
+        // A proxied request for another local server.
+        assert!(!is_ours("http://localhost:9090/", "127.0.0.1:50000"));
     }
 
     #[test]

@@ -71,7 +71,7 @@ class HttpsChecksTests(unittest.TestCase):
             original = response.json()
             try:
                 response = proxy.client.post(proxy.url + "/admin/capture-filter",
-                    json={"mode": "denylist", "hosts": ["127.0.0.1"]}, timeout=2)
+                    json={"mode": "denylist", "hosts": ["localhost"]}, timeout=2)
                 response.raise_for_status()
                 path = "/echo?nonce=suppressed"
                 validate_response(request_https(proxy, origin.url + path), path, "suppressed")

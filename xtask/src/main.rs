@@ -308,15 +308,6 @@ fn check_dist() -> Result<(), String> {
 
     scan_for_markers(&dist, CDN_AND_DEV_MARKERS, "CDN/dev-mode reference")?;
 
-    let management_rs = root.join("src/management.rs");
-    if management_rs.exists() {
-        scan_for_markers(
-            &management_rs,
-            CDN_AND_DEV_MARKERS,
-            "CDN/dev-mode reference",
-        )?;
-    }
-
     scan_for_markers(
         &dist,
         DEV_ONLY_UI_COPY,

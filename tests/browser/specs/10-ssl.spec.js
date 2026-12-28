@@ -27,7 +27,7 @@ test.describe('SSL / CA cert', () => {
 
   test('advertised Root CA shortcut opens Root CA', async ({ page }) => {
     await page.goto('/');
-    await expect(page.getByTitle('Root CA · ⌘B')).toBeVisible();
+    await expect(page.getByTitle(/^Root CA · (⌘|Ctrl\+)B$/)).toBeVisible();
     await page.keyboard.press('Control+B');
     await expect(page.getByRole('heading', { name: 'Root CA', exact: true })).toBeVisible();
   });

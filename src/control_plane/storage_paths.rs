@@ -10,6 +10,19 @@ fn storage_root(storage_path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("failed to resolve storage directory: {e}"))
 }
 
+/// Whether a name means the same file everywhere. Windows drops trailing dots and
+/// spaces, reads `:` as a hidden stream and opens devices for names like `con`.
+pub(super) fn is_portable_file_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_ascii_lowercase();
+    let is_device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].iter().any(|port| {
+            stem.strip_prefix(port)
+                .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        });
+    !is_device && !name.ends_with(['.', ' ']) && !name.contains(':')
+}
+
 fn is_safe_relative_path(path: &Path) -> bool {
     !path.as_os_str().is_empty()
         && path
@@ -39,6 +52,9 @@ pub(super) fn resolve_storage_file_for_write(
     let Some(file_name) = candidate.file_name() else {
         return Err("path must include a file name".to_string());
     };
+    if !is_portable_file_name(&file_name.to_string_lossy()) {
+        return Err("this file name does not work on every system".to_string());
+    }
     let parent = candidate
         .parent()
         .ok_or_else(|| "path must include a parent directory".to_string())?;
@@ -103,10 +119,20 @@ mod tests {
     #[test]
     fn storage_file_write_rejects_settings_files() {
         let dir = std::env::temp_dir().join(format!("oproxy_settings_{}", uuid::Uuid::new_v4()));
-        for path in ["rule_sets.json", "./Rule_Sets.json"] {
+        for path in [
+            "rule_sets.json",
+            "./Rule_Sets.json",
+            "rule_sets.json.",
+            "rule_sets.json ",
+            "rule_sets.json::$DATA",
+            "sessions/con.json",
+            "Com1",
+        ] {
             assert!(resolve_storage_file_for_write(&dir, path).is_err());
         }
-        assert!(resolve_storage_file_for_write(&dir, "sessions/rule_sets.json").is_ok());
+        for path in ["sessions/rule_sets.json", "console.json", "com10.v1.json"] {
+            assert!(resolve_storage_file_for_write(&dir, path).is_ok());
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

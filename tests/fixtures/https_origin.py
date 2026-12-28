@@ -59,7 +59,8 @@ class HttpsOrigin:
 
             self.server = Server(("127.0.0.1", 0), Handler)
             self.port = self.server.server_address[1]
-            self.url = f"https://127.0.0.1:{self.port}"
+            # curl before 8.12 cannot match an IP address to a certificate on Windows.
+            self.url = f"https://localhost:{self.port}"
             self.thread = threading.Thread(target=self.server.serve_forever,
                                            kwargs={"poll_interval": 0.05}, daemon=True)
             self.thread.start()

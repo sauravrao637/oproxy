@@ -25,6 +25,9 @@ from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
+# Windows would otherwise fail to print emoji to a file.
+sys.stdout.reconfigure(encoding='utf-8')
+
 try:
     import requests
 except ImportError as exc:

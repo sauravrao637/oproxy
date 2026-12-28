@@ -173,6 +173,18 @@ test.describe('Breakpoints', () => {
     expect(saved.location.methods || []).not.toContain('WS');
   });
 
+  test('the list says which requests a breakpoint stops', async ({ page, request }) => {
+    await request.post('/admin/breakpoints', {
+      data: { id: '', location: location({ path: '/only-here' }), bp_type: 'Request', enabled: true },
+    });
+    await gotoRail(page, 'Breakpoints');
+    const row = page.locator('.rule-row', { hasText: '/only-here' });
+    await expect(row.locator('.rule-pattern')).toHaveText('/only-here');
+    await expect(row).not.toContainText('all requests');
+    const left = cell => cell.evaluate(el => el.getBoundingClientRect().left);
+    expect(await left(page.locator('.rule-head-rich > div').nth(2))).toBeCloseTo(await left(row.locator('.col-action-rich')), 0);
+  });
+
   test('an edited request is sent and listed as edited', async ({ page, request }) => {
     const received = [];
     await withServer(async port => {

@@ -67,7 +67,7 @@ log:
 
 # ── Upstream behaviour ─────────────────────────────────────────────────────────
 
-# Upstream request timeout in seconds.
+# Limit in seconds for requests oproxy makes itself, such as Compose and replays.
 timeout_secs: 30
 
 # TCP connect timeout for CONNECT, SOCKS5, and WebSocket upstream dials.

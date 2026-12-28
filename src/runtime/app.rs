@@ -129,7 +129,7 @@ enum Severity {
 /// True for addresses that are only reachable from the machine oproxy runs
 /// on. Anything else (a wildcard bind or a specific LAN/public interface) is
 /// reachable from other machines and changes what "no admin token" means.
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     host == "127.0.0.1" || host == "localhost" || host == "::1" || host.starts_with("127.")
 }

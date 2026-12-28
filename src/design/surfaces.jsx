@@ -199,11 +199,11 @@ function RuleBadge({ kind, variant }) {
 }
 
 function RuleTable({ rows, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) {
+  const columns = '36px 2.4fr 1.4fr 96px';
   return (
     <div className="rule-list">
-      <div className="rule-head rule-head-rich">
+      <div className="rule-head-rich" style={{ gridTemplateColumns: columns }}>
         <div></div>
-        <div>Name / source</div>
         <div>Match</div>
         <div>Action</div>
         <div></div>
@@ -216,16 +216,14 @@ function RuleTable({ rows, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) 
         </div>
       )}
       {rows.map((r, i) => (
-        <div key={i} className={'rule-row rule-row-rich' + (r.on ? '' : ' off')}>
+        <div key={i} className={'rule-row rule-row-rich' + (r.on ? '' : ' off')} style={{ gridTemplateColumns: columns }}>
           <div className="col-toggle">
             {r.toggle === false
               ? <span className="mute" style={{ fontSize: 13 }}>●</span>
               : <Toggle label={`Toggle rule ${r.name || i + 1}`} on={r.on} onChange={v => onToggle && onToggle(i, v)} />}
           </div>
-          <div className="col-name" title={r.name}>{r.name || <span className="mute">—</span>}</div>
           <div className="col-match-rich col-match">
-            <RuleBadge kind={r.matchKind || 'ANY'} variant={r.matchKind ? r.matchKind.toLowerCase().replace(/\s+/g, '') : 'any'} />
-            {r.match && r.match !== r.name
+            {r.match
               ? <code className="rule-pattern" title={r.match}>{r.match}</code>
               : <span className="mute" style={{ fontSize: 11 }}>all requests</span>}
           </div>
@@ -1574,9 +1572,8 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
 
   const parseBps = React.useCallback((rules) => (rules || []).map(r => {
     const loc = r.location || {};
-    const parts = [loc.host, loc.path, loc.query].filter(Boolean);
-    const match = parts.length ? parts.join(' · ') : 'any';
-    return { name: match, match, action: r.bp_type, meta: `${r.tier || 'body'} · ${loc.mode || 'glob'}`, on: !!r.enabled, raw: r };
+    const name = [loc.host, loc.path, loc.query].filter(Boolean).join(' · ') || 'any';
+    return { name, match: summarizeLocation(loc), action: r.bp_type, meta: `${r.tier || 'body'} · ${loc.mode || 'glob'}`, on: !!r.enabled, raw: r };
   }), []);
 
   const load = React.useCallback(async () => {
@@ -1847,6 +1844,7 @@ const PLUGIN_META = {
   InspectionMiddleware: { icon: 'inspector', label: 'Traffic Inspector', desc: 'Records request/response pairs to the session log and broadcasts change events via SSE.', config: null },
   MapLocalMiddleware: { icon: 'folder', label: 'Map Local', desc: 'Serves local files as responses for matching requests, bypassing the upstream. Configure in Rules → Map Local.', config: '/rules' },
   MockMiddleware: { icon: 'shield', label: 'Mock Server', desc: 'Returns synthetic responses for matching path patterns, short-circuiting the real upstream.', config: '/mock' },
+  'InspectionMiddleware:response-pass': { icon: 'inspector', label: 'Traffic Inspector (generated replies)', desc: 'Records replies that did not come from the server, such as those from Map Local, Mock and Lua.', config: null },
   LuaEngineMiddleware: { icon: 'bolt', label: 'Lua Engine', desc: 'Runs sandboxed Lua 5.4 scripts per-request. Scripts managed in the Lua Scripts surface.', config: '/lua' },
 };
 
@@ -1944,7 +1942,12 @@ function CertSurface() {
           <div className="ca-card">
             <h3>Install on a phone</h3>
             <div className="desc">Scan with a phone on the same Wi-Fi to open the certificate download — no typing the address. The phone only needs to reach this machine; it doesn’t have to be set up to use the proxy yet. After downloading, open Settings to trust it.</div>
-            {!qrFailed ? (
+            {net?.lan_listening === false ? (
+              <div className="mute" style={{ fontSize: 12, margin: '14px 0', lineHeight: 1.6 }}>
+                oproxy only accepts connections from this computer, so a phone cannot reach it. Restart it
+                with <code>OPROXY_BIND_HOST=0.0.0.0</code> and reload this page to get a QR code.
+              </div>
+            ) : !qrFailed ? (
               <div style={{ display: 'flex', justifyContent: 'center', margin: '14px 0' }}>
                 <img
                   src="/admin/ca/qr"
@@ -1960,13 +1963,13 @@ function CertSurface() {
                 QR unavailable. Use the Download certificate button, or browse to the address below from your phone.
               </div>
             )}
-            {net?.ca_url && (
+            {net?.ca_url && net.lan_listening !== false && (
               <div className="kv" style={{ gridTemplateColumns: '90px 1fr', fontSize: 12 }}>
                 <div className="k">Opens</div>
                 <div className="v"><code style={{ wordBreak: 'break-all' }}>{net.ca_url}</code></div>
               </div>
             )}
-            {net && net.lan_ip_available === false && (
+            {net && net.lan_listening !== false && net.lan_ip_available === false && (
               <div className="mute" style={{ fontSize: 11, marginTop: 10 }}>
                 No LAN address was detected, so the QR points at <code>{net.lan_ip || '127.0.0.1'}</code>, which a phone likely can’t reach. Publish the host’s LAN IP and reload to fix the QR.
               </div>
