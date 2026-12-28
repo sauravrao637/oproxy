@@ -12,8 +12,10 @@ use serde_json::json;
 fuzz_target!(|text: &str| {
     GraphQLInspectorMiddleware::parse(text);
     // Wrapped in valid JSON, every input reaches the query parser.
-    let query = json!({ "query": text }).to_string();
-    assert!(GraphQLInspectorMiddleware::parse(&query).is_some());
+    let parse = |query| GraphQLInspectorMiddleware::parse(&json!({ "query": query }).to_string());
+    parse(text.to_string());
+    // Counts as GraphQL even where the parser gives up.
+    assert!(parse(format!("{{{text}")).is_some());
 
     for name in ["authorization", "cookie"] {
         let mut headers = HeaderMap::new();

@@ -1,6 +1,6 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
-const { importSession, resetWorkspace, sampleSession } = require('./helpers');
+const { importSession, resetWorkspace, sampleSession, withServer } = require('./helpers');
 
 const rows = page => page.locator('.list-panel tbody tr');
 const total = page => page.locator('.filter-bar .filter-label').last();
@@ -69,10 +69,14 @@ test.describe('Session list', () => {
     await page.goto('/');
     await page.getByRole('button', { name: 'pending', exact: true }).click();
     await expect(page.locator('.list-panel .empty')).toBeVisible();
-    const sent = request.post('/admin/forward', { data: { method: 'GET', url: 'http://10.255.255.1/slow', headers: {}, body: '' } }).catch(() => {});
-    await expect(rows(page)).toHaveCount(1);
-    await sent;
-    await expect(rows(page)).toHaveCount(0);
+    let answer = () => {};
+    await withServer((_, reply) => { answer = () => reply.end(); }, async port => {
+      const sent = request.post('/admin/forward', { data: { method: 'GET', url: `http://127.0.0.1:${port}/`, headers: {}, body: '' } });
+      await expect(rows(page)).toHaveCount(1);
+      answer();
+      await sent;
+      await expect(rows(page)).toHaveCount(0);
+    });
     await expect(total(page)).toHaveText('0 / 1');
   });
 
