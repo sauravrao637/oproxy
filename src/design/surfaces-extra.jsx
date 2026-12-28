@@ -1,236 +1,14 @@
 import React from 'react';
-const { Icon, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, LocationEditor, applyTrafficKind } = window;
+const { Icon, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64 } = window;
 /* Additional surfaces: Mock / Lua / Webhooks / Settings / DNS / Capture / Shortcuts modal */
-
-// ─── Mock modal ────────────────────────────────────────────────────────
-
-const EMPTY_MOCK_LOC = {
-  host: null,
-  path: null,
-  port: null,
-  protocol: null,
-  query: null,
-  methods: [],
-  wire_protocol: null,
-  application_protocol: null,
-  body_mode: null,
-  mode: 'glob',
-};
-
-const MOCK_TYPES = [
-  ['http_response', 'HTTP'],
-  ['web_socket_script', 'WebSocket'],
-  ['grpc_script', 'gRPC'],
-  ['tunnel_decision', 'Tunnel'],
-];
-
-function mockType(rule) {
-  return rule?.behavior?.type || 'http_response';
-}
 
 function mockSummary(rule) {
   const type = mockType(rule);
-  if (type === 'web_socket_script') return `${rule.behavior?.frames?.length || 0} frame${(rule.behavior?.frames?.length || 0) === 1 ? '' : 's'}`;
-  if (type === 'grpc_script') return `${rule.behavior?.messages?.length || 0} message${(rule.behavior?.messages?.length || 0) === 1 ? '' : 's'}`;
-  if (type === 'tunnel_decision') return rule.behavior?.decision?.allow ? 'allow tunnel' : 'deny tunnel';
-  const n = rule.responses?.length || rule.behavior?.responses?.length || 0;
-  return `${n} response${n === 1 ? '' : 's'}`;
-}
-
-function safeJsonParse(value, fallback) {
-  try { return JSON.parse(value); } catch { return fallback; }
-}
-
-function toBase64(value) {
-  return btoa(unescape(encodeURIComponent(value || '')));
-}
-
-function fromBase64(value) {
-  try { return decodeURIComponent(escape(atob(value || ''))); } catch { return ''; }
-}
-
-
-// Prettify a JSON string or return it unchanged
-function prettifyJson(str) {
-  try { return JSON.stringify(JSON.parse(str), null, 2); } catch { return str; }
-}
-function isJsonContentType(ct) {
-  return (ct || '').toLowerCase().includes('json');
-}
-
-// Single HTTP response variant editor
-function HttpVariantEditor({ variant, onChange, index, onRemove, isOnly, lbl }) {
-  const jsonError = isJsonContentType(variant.ct) && variant.body && (() => {
-    try { JSON.parse(variant.body); return null; } catch (e) { return e.message; }
-  })();
-  return (
-    <div style={{ background: 'rgba(0,0,0,0.04)', borderRadius: 6, padding: '10px 12px', marginBottom: 8 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-        <span style={{ ...lbl, fontWeight: 600 }}>Variant {index + 1}</span>
-        <span style={{ ...lbl, fontSize: 11, color: 'var(--text-faint)' }}>Status</span>
-        <input className="cmp-input" type="number" min="100" max="599" style={{ width: 70 }} value={variant.status} onChange={e => onChange({ ...variant, status: e.target.value })} aria-label="Status code" />
-        <input className="cmp-input" style={{ flex: 1 }} value={variant.ct} onChange={e => onChange({ ...variant, ct: e.target.value })} placeholder="application/json" aria-label="Content-Type" />
-        <input className="cmp-input" type="number" min="0" style={{ width: 80 }} value={variant.delay} onChange={e => onChange({ ...variant, delay: e.target.value })} aria-label="Delay ms" />
-        <span style={{ ...lbl, fontSize: 11 }}>ms</span>
-        {!isOnly && <button className="copy-btn" onClick={onRemove} title="Remove variant" style={{ flexShrink: 0 }}>&times;</button>}
-      </div>
-      <div>
-        <span style={{ fontSize: 11, color: 'var(--text-faint)', display: 'block', marginBottom: 4 }}>Body</span>
-        <textarea className="cmp-input" rows={5} value={variant.body} onChange={e => onChange({ ...variant, body: e.target.value })}
-          placeholder='{"ok": true}'
-          style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, width: '100%', boxSizing: 'border-box', borderColor: jsonError ? 'var(--c-5xx)' : undefined }} />
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
-          <button type="button" className="copy-btn" onClick={() => onChange({ ...variant, body: prettifyJson(variant.body) })}>Prettify</button>
-          {jsonError && <span style={{ fontSize: 11, color: 'var(--c-5xx)' }}>{jsonError}</span>}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// Quick-add preset templates
-const MOCK_PRESETS = [
-  { label: 'Empty 200', status: '200', ct: 'application/json', body: '{}' },
-  { label: '404 Not Found', status: '404', ct: 'application/json', body: '{"error":"not found"}' },
-  { label: '500 Error', status: '500', ct: 'application/json', body: '{"error":"internal server error"}' },
-  { label: '401 Unauth', status: '401', ct: 'application/json', body: '{"error":"unauthorized"}' },
-  { label: '429 Rate limit', status: '429', ct: 'application/json', body: '{"error":"rate limit exceeded"}', delay: '500' },
-];
-
-function MockModal({ rule, onClose, onSave }) {
-  const isNew = !rule;
-  const type0 = mockType(rule);
-
-  const initVariants = () => {
-    const existing = rule?.behavior?.responses || rule?.responses || [];
-    if (existing.length > 0) {
-      return existing.map(r => ({
-        status: String(r.status || 200),
-        ct: r.headers?.['content-type'] || r.headers?.['Content-Type'] || 'application/json',
-        body: r.body || '',
-        delay: String(r.delay_ms || 0),
-      }));
-    }
-    return [{ status: '200', ct: 'application/json', body: '{"ok":true}', delay: '0' }];
-  };
-
-  const firstWs = rule?.behavior?.frames?.[0] || { opcode: 1, payload: 'hello', delay_ms: 0 };
-  const firstGrpc = rule?.behavior?.messages?.[0] || { compressed: false, payload_base64: '', delay_ms: 0 };
-  const tunnelDecision = rule?.behavior?.decision || { allow: false, delay_ms: 0 };
-  const [name, setName] = React.useState(rule?.name || '');
-  const [loc, setLoc] = React.useState(rule?.location || EMPTY_MOCK_LOC);
-  const [type, setType] = React.useState(type0);
-  const [variants, setVariants] = React.useState(initVariants);
-  const [delay, setDelay] = React.useState(String(firstWs.delay_ms || firstGrpc.delay_ms || tunnelDecision.delay_ms || 0));
-  const [wsOpcode, setWsOpcode] = React.useState(String(firstWs.opcode || 1));
-  const [wsPayload, setWsPayload] = React.useState(firstWs.payload || '');
-  const [grpcPayload, setGrpcPayload] = React.useState(fromBase64(firstGrpc.payload_base64) || '');
-  const [grpcCompressed, setGrpcCompressed] = React.useState(!!firstGrpc.compressed);
-  const [trailers, setTrailers] = React.useState(JSON.stringify(rule?.behavior?.trailers || {}, null, 2));
-  const [tunnelAllow, setTunnelAllow] = React.useState(!!tunnelDecision.allow);
-  const lbl = { fontSize: 12, color: 'var(--text-faint)', whiteSpace: 'nowrap' };
-
-  const updateVariant = (i, v) => setVariants(vs => vs.map((x, j) => j === i ? v : x));
-  const addVariant = () => setVariants(vs => [...vs, { status: '200', ct: 'application/json', body: '{"ok":true}', delay: '0' }]);
-  const removeVariant = (i) => setVariants(vs => vs.filter((_, j) => j !== i));
-  const applyPreset = (p) => setVariants([{ status: p.status, ct: p.ct, body: p.body, delay: p.delay || '0' }]);
-
-  const selectType = (nextType) => {
-    setType(nextType);
-    const kind = nextType === 'web_socket_script' ? 'websocket' : nextType === 'grpc_script' ? 'grpc' : nextType === 'tunnel_decision' ? 'tunnel' : 'http';
-    if (applyTrafficKind) setLoc(prev => applyTrafficKind(prev || EMPTY_MOCK_LOC, kind));
-  };
-
-  const save = async () => {
-    const nextLoc = { ...(loc || EMPTY_MOCK_LOC) };
-    let responses = [];
-    let behavior = null;
-    if (type === 'http_response') {
-      responses = variants.map(v => ({
-        status: Number(v.status || 200),
-        headers: { 'content-type': v.ct },
-        body: v.body,
-        delay_ms: Math.max(0, Number(v.delay || 0)),
-      }));
-    } else if (type === 'web_socket_script') {
-      behavior = { type, frames: [{ opcode: Number(wsOpcode || 1), payload: wsPayload, delay_ms: Math.max(0, Number(delay || 0)) }] };
-      nextLoc.wire_protocol = nextLoc.wire_protocol || 'websocket';
-      nextLoc.body_mode = nextLoc.body_mode || 'frames';
-    } else if (type === 'grpc_script') {
-      behavior = { type, messages: [{ compressed: grpcCompressed, payload_base64: toBase64(grpcPayload), delay_ms: Math.max(0, Number(delay || 0)) }], trailers: safeJsonParse(trailers, {}) };
-      nextLoc.application_protocol = nextLoc.application_protocol || 'grpc';
-      nextLoc.body_mode = nextLoc.body_mode || 'stream_messages';
-    } else if (type === 'tunnel_decision') {
-      behavior = { type, decision: { allow: tunnelAllow, delay_ms: Math.max(0, Number(delay || 0)) } };
-      nextLoc.body_mode = nextLoc.body_mode || 'tunnel';
-    }
-    try { await onSave({ name, loc: nextLoc, responses, behavior }); }
-    catch (e) { notifyError(e.message || e); }
-  };
-
-  return (
-    <Modal title={isNew ? 'Add mock' : `Edit — ${rule.name}`} onClose={onClose} onSave={save}>
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
-        <input className="cmp-input" style={{ flex: 1 }} value={name} onChange={e => setName(e.target.value)}
-               placeholder={isNew ? 'Name (optional)' : 'Name'} autoFocus />
-        <select className="cmp-input" style={{ width: 132 }} value={type} onChange={e => selectType(e.target.value)}>
-          {MOCK_TYPES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
-      </div>
-      <LocationEditor loc={loc} onChange={setLoc} />
-      {type === 'http_response' && <>
-        {isNew && (
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10, alignItems: 'center' }}>
-            <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>Quick add:</span>
-            {MOCK_PRESETS.map(p => (
-              <button key={p.label} type="button" className="copy-btn" onClick={() => applyPreset(p)}>{p.label}</button>
-            ))}
-          </div>
-        )}
-        <div style={{ fontSize: 10.5, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.07em', color: 'var(--text-faint)', marginBottom: 8 }}>
-          Responses{variants.length > 1 ? <span style={{ fontWeight: 400, textTransform: 'none', fontSize: 11, letterSpacing: 0 }}> — served in sequence, cycling on each call</span> : null}
-        </div>
-        {variants.map((v, i) => (
-          <HttpVariantEditor key={i} variant={v} index={i} onChange={nv => updateVariant(i, nv)} onRemove={() => removeVariant(i)} isOnly={variants.length === 1} lbl={lbl} />
-        ))}
-        <button className="btn ghost" style={{ fontSize: 12, marginBottom: 8 }} onClick={addVariant}>+ Add variant</button>
-      </>}
-      {type === 'web_socket_script' && <>
-        <div style={{ display: 'grid', gridTemplateColumns: 'max-content 90px max-content 90px', gap: '6px 8px', alignItems: 'center', marginBottom: 8 }}>
-          <span style={lbl}>Opcode</span>
-          <select className="cmp-input" value={wsOpcode} onChange={e => setWsOpcode(e.target.value)}>
-            <option value="1">Text</option><option value="2">Binary</option><option value="8">Close</option><option value="9">Ping</option><option value="10">Pong</option>
-          </select>
-          <span style={lbl}>Delay</span>
-          <input className="cmp-input" type="number" min="0" value={delay} onChange={e => setDelay(e.target.value)} />
-        </div>
-        <textarea className="cmp-input" rows={5} value={wsPayload} onChange={e => setWsPayload(e.target.value)}
-                  placeholder="payload" style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12 }} />
-      </>}
-      {type === 'grpc_script' && <>
-        <div style={{ display: 'grid', gridTemplateColumns: 'max-content 80px max-content 90px', gap: '6px 8px', alignItems: 'center', marginBottom: 8 }}>
-          <span style={lbl}>Compressed</span>
-          <Toggle on={grpcCompressed} onChange={setGrpcCompressed} label="Toggle gRPC compression flag" />
-          <span style={lbl}>Delay</span>
-          <input className="cmp-input" type="number" min="0" value={delay} onChange={e => setDelay(e.target.value)} />
-        </div>
-        <textarea className="cmp-input" rows={5} value={grpcPayload} onChange={e => setGrpcPayload(e.target.value)}
-                  placeholder="protobuf payload bytes as text" style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, marginBottom: 8 }} />
-        <textarea className="cmp-input" rows={3} value={trailers} onChange={e => setTrailers(e.target.value)}
-                  placeholder='{"grpc-status":"0"}' style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12 }} />
-      </>}
-      {type === 'tunnel_decision' && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'max-content 120px max-content 90px', gap: '6px 8px', alignItems: 'center' }}>
-          <span style={lbl}>Decision</span>
-          <select className="cmp-input" value={tunnelAllow ? 'allow' : 'deny'} onChange={e => setTunnelAllow(e.target.value === 'allow')}>
-            <option value="deny">Deny</option><option value="allow">Allow</option>
-          </select>
-          <span style={lbl}>Delay</span>
-          <input className="cmp-input" type="number" min="0" value={delay} onChange={e => setDelay(e.target.value)} />
-        </div>
-      )}
-    </Modal>
-  );
+  const count = (list, noun) => `${list?.length || 0} ${noun}${list?.length === 1 ? '' : 's'}`;
+  if (type === 'web_socket_script') return count(rule.behavior.frames, 'frame');
+  if (type === 'grpc_script') return count(rule.behavior.messages, 'message');
+  if (type === 'tunnel_decision') return rule.behavior.decision?.allow ? 'allow tunnel' : 'deny tunnel';
+  return count(rule.behavior?.responses || rule.responses, 'response');
 }
 
 // ─── Mock Server ───────────────────────────────────────────────────────
@@ -250,28 +28,15 @@ function MockSurface({ createFrom }) {
     await sendJson(`/admin/mock/rules/${encodeURIComponent(id)}`, 'PUT', { ...rule, enabled: !rule.enabled }).catch(e => notifyError(e.message || e));
     await load();
   };
-  const saveMock = async ({ name, loc, responses, behavior }) => {
-    if (mockEdit) {
-      await sendJson(`/admin/mock/rules/${encodeURIComponent(mockEdit.id)}`, 'PUT', {
-        ...mockEdit,
-        name: name || mockEdit.name,
-        location: loc || mockEdit.location || EMPTY_MOCK_LOC,
-        behavior,
-        responses,
-      }).catch(e => notifyError(e.message || e));
-    } else {
-      // New — send full Location struct
-      const location = loc || EMPTY_MOCK_LOC;
-      await sendJson('/admin/mock/rules', 'POST', {
-        id: '',
-        name: name || `Mock ${location.path || '*'}`,
-        enabled: true,
-        location,
-        behavior,
-        responses,
-        call_count: 0,
-      }).catch(e => notifyError(e.message || e));
-    }
+  const saveMock = async (changes) => {
+    const id = mockEdit?.id;
+    const name = changes.name || mockEdit?.name || `Mock ${changes.location.path || '*'}`;
+    await sendJson(id ? `/admin/mock/rules/${encodeURIComponent(id)}` : '/admin/mock/rules', id ? 'PUT' : 'POST', {
+      enabled: mockEdit?.enabled ?? true,
+      ...changes,
+      id: id || '',
+      name,
+    });
     setMockEdit(undefined);
     await load();
   };
@@ -347,7 +112,7 @@ function MockSurface({ createFrom }) {
               ))}
               {mockType(r) === 'grpc_script' && (r.behavior?.messages || []).map((msg, i) => (
                 <div key={i} style={{ display: 'grid', gridTemplateColumns: '80px 100px 1fr', alignItems: 'center', gap: 12, fontFamily: 'var(--font-mono)', fontSize: 11.5, padding: '6px 0' }}>
-                  <span className="dim">message {i + 1}</span><span className="dim">+{msg.delay_ms || 0} ms</span><code style={{ background: 'var(--bg-deep)', padding: '4px 8px', borderRadius: 4 }}>{fromBase64(msg.payload_base64)}</code>
+                  <span className="dim">message {i + 1}</span><span className="dim">+{msg.delay_ms || 0} ms</span><code style={{ background: 'var(--bg-deep)', padding: '4px 8px', borderRadius: 4 }}>{textFromBase64(msg.payload_base64) ?? msg.payload_base64}</code>
                 </div>
               ))}
               {mockType(r) === 'tunnel_decision' && (
@@ -367,61 +132,83 @@ function MockSurface({ createFrom }) {
 }
 
 // ─── Lua scripts ───────────────────────────────────────────────────────
-const LUA_SAMPLE = '';
+
+const NEW_SCRIPT = `-- Runs for every request, and again for its reply.
+if request then
+  -- request.headers["x-debug"] = "1"
+  -- abort(403, "blocked")
+end
+if response then
+  -- log(response.status)
+end
+`;
+
+/** What the script printed and why it failed, newest last. */
+function ScriptOutput({ id }) {
+  const [lines, setLines] = React.useState([]);
+  const end = React.useRef(null);
+  React.useEffect(() => {
+    let current = true;
+    const load = () => fetchJson(`/admin/scripts/${encodeURIComponent(id)}/output`, null)
+      .then(next => { if (current && next) setLines(next); });
+    setLines([]);
+    load();
+    const timer = setInterval(load, 2000);
+    return () => { current = false; clearInterval(timer); };
+  }, [id]);
+  const newest = lines.at(-1)?.at;
+  React.useEffect(() => { end.current?.scrollIntoView({ block: 'nearest' }); }, [newest]);
+  return (
+    <div className="script-output" role="log" aria-label="Script output">
+      {lines.length === 0 && <span className="mute">What the script prints with log() and its errors appear here.</span>}
+      {lines.map((line, index) => (
+        <div key={index} className={line.is_error ? 'error' : ''}>
+          <time>{new Date(line.at).toLocaleTimeString()}</time>{line.text}
+        </div>
+      ))}
+      <div ref={end} />
+    </div>
+  );
+}
+
+// Code that is not saved yet, by script. It outlives a visit to another page.
+let scriptDrafts = {};
 
 function LuaSurface() {
   const [scripts, setScripts] = React.useState([]);
   const [activeId, setActiveId] = React.useState(null);
-  const [code, setCode] = React.useState('');
-  const active = scripts.find(s => s.id === activeId);
+  const [drafts, setDrafts] = React.useState(scriptDrafts);
+  React.useEffect(() => { scriptDrafts = drafts; }, [drafts]);
+  const active = scripts.find(s => s.id === activeId) || scripts[0];
+  const isChanged = script => script.id in drafts && drafts[script.id] !== script.code;
   const load = React.useCallback(async () => {
-    const data = await fetchJson('/admin/scripts', []);
-    setScripts(data || []);
-    if (data?.length && (!activeId || !data.some(s => s.id === activeId))) {
-      const next = data[0];
-      setActiveId(next.id);
-      setCode(next.code || '');
-    }
-  }, [activeId]);
+    const next = await fetchJson('/admin/scripts', []);
+    setScripts(next);
+    return next;
+  }, []);
+  const send = async (path, method, body) => {
+    try { await sendJson(`/admin/scripts${path}`, method, body); return true; }
+    catch (e) { notifyError(e.message || e); return false; }
+  };
 
   React.useEffect(() => { load(); }, [load]);
-  React.useEffect(() => { setCode(active?.code || ''); }, [activeId]);
 
+  const change = async (script, part) => {
+    if (await send(`/${encodeURIComponent(script.id)}`, 'PUT', { ...script, ...part })) await load();
+  };
   const newScript = async () => {
     const name = await ask('Script name', `Script ${scripts.length + 1}`);
     if (!nonEmpty(name)) return;
-    const script = { id: '', name, enabled: true, code: '-- Lua 5.4\n-- abort(403, "blocked")\n' };
-    await sendJson('/admin/scripts', 'POST', script).catch(e => notifyError(e.message || e));
-    const data = await fetchJson('/admin/scripts', []);
-    setScripts(data || []);
-    const created = [...(data || [])].reverse().find(s => s.name === name) || data?.[0];
-    if (created) {
-      setActiveId(created.id);
-      setCode(created.code || '');
-    }
-  };
-  const toggleScript = async (script) => {
-    await sendJson(`/admin/scripts/${encodeURIComponent(script.id)}`, 'PUT', { ...script, enabled: !script.enabled }).catch(e => notifyError(e.message || e));
-    await load();
-  };
-  const saveScript = async () => {
-    if (!active) return;
-    await sendJson(`/admin/scripts/${encodeURIComponent(active.id)}`, 'PUT', { ...active, code }).catch(e => notifyError(e.message || e));
-    await load();
+    if (!await send('', 'POST', { id: '', name, enabled: true, code: NEW_SCRIPT })) return;
+    setActiveId((await load()).at(-1)?.id);
   };
   const renameScript = async () => {
-    if (!active) return;
     const name = await ask('Rename script', active.name);
-    if (!nonEmpty(name) || name === active.name) return;
-    await sendJson(`/admin/scripts/${encodeURIComponent(active.id)}`, 'PUT', { ...active, name, code }).catch(e => notifyError(e.message || e));
-    await load();
+    if (nonEmpty(name) && name !== active.name) await change(active, { name });
   };
   const deleteScript = async () => {
-    if (!active || !await confirmAction('Delete this Lua script?', 'Delete', 'danger')) return;
-    await fetch(`/admin/scripts/${encodeURIComponent(active.id)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
-    setActiveId(null);
-    setCode('');
-    await load();
+    if (!await confirmAction('Delete this Lua script?', 'Delete', 'danger')) return;
+    if (await send(`/${encodeURIComponent(active.id)}`, 'DELETE')) await load();
   };
 
   return (
@@ -431,21 +218,18 @@ function LuaSurface() {
       <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', height: '100%' }}>
         <div style={{ borderRight: '1px solid var(--border)', overflow: 'auto' }}>
           {scripts.length === 0 && <div className="empty" style={{ minHeight: 160 }}>No Lua scripts are configured.</div>}
-          {scripts.map(s => (
-            <div key={s.id}
-                 onClick={() => setActiveId(s.id)}
-                 style={{ padding: '10px 14px', borderBottom: '1px solid var(--border-soft)', cursor: 'pointer',
-                          background: activeId === s.id ? 'var(--row-selected)' : 'transparent',
-                          boxShadow: activeId === s.id ? 'inset 2px 0 0 var(--row-selected-border)' : 'none' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Toggle on={s.enabled} onChange={() => toggleScript(s)} />
-                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: s.enabled ? 'var(--text-hi)' : 'var(--text-low)', flex: 1 }}>{s.name}</span>
+          {scripts.map(s => {
+            const lines = s.code.split('\n').length;
+            return (
+              <div key={s.id} className={'script-item' + (active?.id === s.id ? ' on' : '')}>
+                <Toggle on={s.enabled} onChange={enabled => change(s, { enabled })} label={`Toggle Lua script ${s.name}`} />
+                <button onClick={() => setActiveId(s.id)} aria-current={active?.id === s.id}>
+                  <span style={{ color: s.enabled ? 'var(--text-hi)' : 'var(--text-low)' }}>{s.name}{isChanged(s) && ' •'}</span>
+                  <small>{lines} {lines === 1 ? 'line' : 'lines'}{isChanged(s) && ' · not saved'}</small>
+                </button>
               </div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 4, fontSize: 10.5, color: 'var(--text-faint)', fontFamily: 'var(--font-mono)' }}>
-                <span>{(s.code || '').split('\n').length} lines</span>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {!active ? (
@@ -461,22 +245,19 @@ function LuaSurface() {
               <div className="spacer" />
               <button className="btn sm ghost" onClick={renameScript} aria-label={`Rename Lua script ${active.name}`}>Rename</button>
               <button className="btn sm ghost" onClick={deleteScript} aria-label={`Delete Lua script ${active.name}`}>Delete</button>
-              <button className="btn sm" onClick={saveScript} aria-label={`Save Lua script ${active.name}`}>Save</button>
+              <button className="btn sm" disabled={!isChanged(active)} onClick={() => change(active, { code: drafts[active.id] })} aria-label={`Save Lua script ${active.name}`}>Save</button>
             </div>
             <div style={{ flex: 1, overflow: 'auto', background: 'var(--bg-deep)', padding: '12px 4px 12px 0' }}>
               <textarea
                 className="cmp-textarea"
                 aria-label="Lua script code"
-                value={code}
-                onChange={e => setCode(e.target.value)}
+                value={drafts[active.id] ?? active.code}
+                onChange={e => setDrafts(all => ({ ...all, [active.id]: e.target.value }))}
                 spellCheck="false"
                 style={{ width: '100%', minHeight: '100%', border: 0, background: 'transparent', color: 'var(--text)', fontFamily: 'var(--font-mono)', fontSize: 12, lineHeight: 1.55, resize: 'none', outline: 'none', padding: '0 12px' }}
               />
             </div>
-            <div style={{ borderTop: '1px solid var(--border)', padding: '8px 14px', background: 'var(--surface)', fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-mid)' }}>
-              <span className="mute">stdout</span>
-              <div style={{ marginTop: 4, color: 'var(--text)' }}>No script output.</div>
-            </div>
+            <ScriptOutput id={active.id} />
           </div>
         )}
       </div>

@@ -88,10 +88,16 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
             .no_zstd();
         match &route {
             Route::Usual { upstream_proxy } => {
-                let proxy = upstream_proxy.as_deref().map(reqwest::Proxy::all);
-                match proxy.and_then(Result::ok) {
-                    Some(proxy) => builder.proxy(proxy),
-                    None => builder,
+                let Some(proxy) = upstream_proxy else {
+                    return builder;
+                };
+                let checked = check_upstream_proxy(proxy);
+                match checked.and_then(|()| reqwest::Proxy::all(proxy).map_err(|e| e.to_string())) {
+                    Ok(proxy) => builder.proxy(proxy),
+                    Err(error) => {
+                        tracing::error!("Sending requests without an upstream proxy: {error}");
+                        builder
+                    }
                 }
             }
             // Port 0 stands for the port in the URL.
@@ -116,4 +122,15 @@ fn finish(builder: ClientBuilder) -> Client {
         );
         Client::new()
     })
+}
+
+/// Accepts what the HTTP client can use as an upstream proxy.
+pub fn check_upstream_proxy(proxy: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(proxy).ok();
+    match url.filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host()) {
+        Some(_) => Ok(()),
+        None => Err(
+            "The upstream proxy must be an address such as http://proxy.example.com:3128".into(),
+        ),
+    }
 }

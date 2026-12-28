@@ -11,6 +11,7 @@ use crate::middleware::plugins::rules::RewriteRuleSet;
 use crate::storage;
 
 use super::storage_error_response;
+use super::validate::Valid;
 
 // ── Access control rules ───────────────────────────────────────────────────────
 
@@ -20,7 +21,7 @@ pub(super) async fn list_access_rules(State(state): State<Arc<AppState>>) -> imp
 
 pub(super) async fn create_access_rule(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(mut rule): axum::extract::Json<AccessRule>,
+    Valid(mut rule): Valid<AccessRule>,
 ) -> impl IntoResponse {
     rule.id = AccessRule::new_id();
     let saved = rule.clone();
@@ -35,7 +36,7 @@ pub(super) async fn create_access_rule(
 pub(super) async fn update_access_rule(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Json(mut rule): axum::extract::Json<AccessRule>,
+    Valid(mut rule): Valid<AccessRule>,
 ) -> impl IntoResponse {
     rule.id = id.clone();
     {
@@ -138,7 +139,7 @@ pub(super) async fn reorder_rule_sets(
 
 pub(super) async fn create_rule_set(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(mut rule): axum::extract::Json<RewriteRuleSet>,
+    Valid(mut rule): Valid<RewriteRuleSet>,
 ) -> impl IntoResponse {
     rule.id = RewriteRuleSet::new_id();
     let saved = rule.clone();
@@ -164,7 +165,7 @@ pub(super) async fn get_rule_set(
 pub(super) async fn update_rule_set(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Json(mut rule): axum::extract::Json<RewriteRuleSet>,
+    Valid(mut rule): Valid<RewriteRuleSet>,
 ) -> impl IntoResponse {
     rule.id = id.clone();
     {
@@ -445,7 +446,7 @@ pub(super) async fn delete_map_local_fixture(
 
 pub(super) async fn create_map_local_rule(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(mut rule): axum::extract::Json<MapLocalRule>,
+    Valid(mut rule): Valid<MapLocalRule>,
 ) -> impl IntoResponse {
     rule.id = MapLocalRule::new_id();
     let fixtures_dir = map_local_fixtures_dir(&state);
@@ -469,7 +470,7 @@ pub(super) async fn create_map_local_rule(
 pub(super) async fn update_map_local_rule(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Json(mut rule): axum::extract::Json<MapLocalRule>,
+    Valid(mut rule): Valid<MapLocalRule>,
 ) -> impl IntoResponse {
     rule.id = id.clone();
     let fixtures_dir = map_local_fixtures_dir(&state);
@@ -522,7 +523,7 @@ pub(super) async fn list_map_remote_rules(State(state): State<Arc<AppState>>) ->
 
 pub(super) async fn create_map_remote_rule(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(mut rule): axum::extract::Json<MapRemoteRule>,
+    Valid(mut rule): Valid<MapRemoteRule>,
 ) -> impl IntoResponse {
     rule.id = MapRemoteRule::new_id();
     let saved = rule.clone();
@@ -537,7 +538,7 @@ pub(super) async fn create_map_remote_rule(
 pub(super) async fn update_map_remote_rule(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Json(mut rule): axum::extract::Json<MapRemoteRule>,
+    Valid(mut rule): Valid<MapRemoteRule>,
 ) -> impl IntoResponse {
     rule.id = id.clone();
     {

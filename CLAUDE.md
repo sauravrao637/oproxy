@@ -116,7 +116,7 @@ any client-supplied `x-oproxy-*` request header before forwarding).
 | `RequestContext.inspector: InspectorData` | JWT / GraphQL / gRPC inspectors | InspectionMiddleware | Parsed inspector data → `Exchange.inspector_data` |
 | `RequestContext.mock_response: Option<InterceptedResponse>` | Mock / Rewrite / Lua abort / Breakpoint timeout | engine.rs on StopAndReturn | Short-circuit response returned instead of forwarding |
 
-`InterceptedResponse { status: u16, headers, body: Bytes, tags: Vec<String> }` carries
+`InterceptedResponse { status: u16, headers, body: Bytes, trailers, tags: Vec<String> }` carries
 the body as raw `Bytes`, so binary mock payloads survive without base64. The MITM TLS
 layer passes its target via `engine.handle_request_with_destination(req, dest)` rather
 than a header. `ResponseContext.tags: Vec<String>` carries session tags (e.g. `"mock"`)

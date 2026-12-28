@@ -170,4 +170,49 @@ test.describe('Mock rules', () => {
     const list = await (await request.get('/admin/mock/rules')).json();
     expect(list.map(r => r.behavior?.type).sort()).toEqual(['grpc_script', 'tunnel_decision', 'web_socket_script']);
   });
+
+  test('editing a mock keeps everything it does not change', async ({ page, request }) => {
+    const location = { ...mockRule().location, path: '/kept', mode: 'glob' };
+    const rules = [
+      { ...mockRule(), location, name: 'http', responses: [
+        { status: 201, headers: { 'content-type': 'text/plain', 'x-one': '1', 'x-two': '2' }, body: 'a', delay_ms: 5 },
+        { status: 503, headers: {}, body: 'b', delay_ms: 0 },
+      ] },
+      { ...mockRule(), location, name: 'ws', responses: [], behavior: { type: 'web_socket_script', frames: [
+        { opcode: 1, payload: 'first', delay_ms: 0 }, { opcode: 2, payload: 'second', delay_ms: 7 },
+      ] } },
+      { ...mockRule(), location, name: 'grpc', responses: [], behavior: { type: 'grpc_script', messages: [
+        { compressed: false, payload_base64: 'aGVsbG8=', delay_ms: 0 }, { compressed: true, payload_base64: 'CgH/AA==', delay_ms: 3 },
+      ], trailers: { 'grpc-status': '5', 'grpc-message': 'gone' } } },
+    ];
+    const stored = async () => (await (await request.get('/admin/mock/rules')).json()).map(({ name, ...rule }) => rule);
+    for (const rule of rules) expect((await request.post('/admin/mock/rules', { data: rule })).ok()).toBeTruthy();
+    const before = await stored();
+    await page.reload();
+    for (const { name } of rules) {
+      await page.locator('.rule-row', { hasText: name }).first().getByRole('button', { name: /^Edit/ }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(`${name} renamed`);
+      await dialog.getByRole('button', { name: 'Save' }).click();
+      await expect(dialog).toBeHidden();
+    }
+    expect(await stored()).toEqual(before);
+  });
+
+  test('a mock that cannot be saved stays open, and closing asks first', async ({ page, request }) => {
+    await page.getByRole('button', { name: /Add mock/ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add mock' });
+    await dialog.getByLabel('Status code').fill('');
+    await dialog.getByRole('button', { name: 'Save' }).click();
+    await expect(page.locator('.ui-toast')).toContainText('status');
+    await expect(dialog).toBeVisible();
+    expect(await (await request.get('/admin/mock/rules')).json()).toEqual([]);
+
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Cancel' }).last().click();
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Discard' }).click();
+    await expect(dialog).toBeHidden();
+  });
 });

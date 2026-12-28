@@ -187,6 +187,29 @@ body {
   margin-top: 14px;
 }
 
+.mock-step {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+.mock-step header { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-mid); }
+.mock-step header label { margin-left: auto; }
+.mock-step header input { width: 80px; margin: 0 4px; }
+.mock-note { margin: 0 0 8px; font-size: 11px; color: var(--text-low); }
+.mock-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; font-size: 11px; color: var(--text-low); }
+
+.script-item { display: flex; align-items: center; gap: 6px; padding: 0 14px; border-bottom: 1px solid var(--border-soft); }
+.script-item.on { background: var(--row-selected); box-shadow: inset 2px 0 0 var(--row-selected-border); }
+.script-item > button:last-child { flex: 1; min-width: 0; display: grid; gap: 4px; padding: 10px 0; text-align: left; font: 12px var(--font-mono); overflow-wrap: anywhere; }
+.script-item small { font-size: 10.5px; color: var(--text-low); }
+
+.script-output { height: 140px; overflow: auto; padding: 8px 14px; border-top: 1px solid var(--border); background: var(--surface); font: 11px/1.6 var(--font-mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+.script-output time { margin-right: 10px; color: var(--text-low); }
+.script-output .error { color: var(--c-5xx); }
+
 .ui-toast {
   position: fixed;
   right: 18px;

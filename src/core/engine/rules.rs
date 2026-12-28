@@ -104,12 +104,14 @@ impl ProxyEngine {
             status,
             headers,
             body,
+            trailers,
             tags,
             served_mock,
         } = intercepted;
         let mut response = ResponseContext {
             headers,
             body,
+            trailers,
             tags,
             flow: exchange.request.take_flow(),
             terminal_recording_pending: self.records().await,

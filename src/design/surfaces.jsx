@@ -96,12 +96,15 @@ function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role 
     document.body.appendChild(overlay);
     const form = overlay.querySelector('form');
     const close = (result) => { overlay.remove(); previous?.focus?.(); resolve(result); };
+    let edited = false;
+    form.addEventListener('input', () => { edited = true; });
+    const leave = async () => { if (await mayDiscard(edited)) close(dismissed); };
     form.addEventListener('submit', e => { e.preventDefault(); close(read(form)); });
     overlay.querySelector('[data-cancel]').addEventListener('click', () => close(dismissed));
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(dismissed); });
+    overlay.addEventListener('click', e => { if (e.target === overlay) leave(); });
     overlay.addEventListener('keydown', e => {
       e.stopPropagation();
-      if (e.key === 'Escape') close(dismissed);
+      if (e.key === 'Escape') leave();
       keepFocusInside(form, e);
     });
     const first = form.querySelector('input, textarea, select, [data-cancel]');
@@ -109,6 +112,9 @@ function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role 
     first.select?.();
   });
 }
+
+/** Esc and a click beside a dialog are easy to hit by mistake. */
+const mayDiscard = async (edited) => !edited || confirmAction('Discard your changes?', 'Discard', 'danger');
 
 function ask(label, value = '') {
   return showForm({
@@ -163,7 +169,7 @@ function confirmAction(message, confirmLabel = 'Confirm', tone = 'primary') {
   });
 }
 
-Object.assign(window, { Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, LocationEditor, applyTrafficKind });
+Object.assign(window, { Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, Field, LocationEditor, applyTrafficKind });
 
 function nonEmpty(v) {
   return v != null && String(v).trim() !== '';
@@ -279,8 +285,10 @@ function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, childr
   const ref = React.useRef(null);
   // Read before `autoFocus` moves it.
   const opener = React.useRef(document.activeElement);
+  const edited = React.useRef(false);
+  const leave = async () => { if (await mayDiscard(edited.current)) onClose(); };
   React.useEffect(() => {
-    const h = (e) => { if (e.key === 'Escape') onClose(); };
+    const h = (e) => { if (e.key === 'Escape') leave(); };
     document.addEventListener('keydown', h);
     return () => document.removeEventListener('keydown', h);
   }, [onClose]);
@@ -293,8 +301,8 @@ function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, childr
   }, []);
 
   return (
-    <div className="ui-dialog-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div ref={ref} tabIndex={-1} onKeyDown={event => keepFocusInside(ref.current, event)} className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
+    <div className="ui-dialog-backdrop" onClick={e => { if (e.target === e.currentTarget) leave(); }}>
+      <div ref={ref} tabIndex={-1} onKeyDown={event => keepFocusInside(ref.current, event)} onChange={() => { edited.current = !!onSave; }} className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
         style={{ maxWidth: width, width: '92vw', maxHeight: '92vh', outline: 'none', display: 'flex', flexDirection: 'column' }}
         onClick={e => e.stopPropagation()}>
         <h3 style={{ margin: '0 0 12px', flexShrink: 0 }}>{title}</h3>

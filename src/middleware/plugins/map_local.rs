@@ -175,7 +175,7 @@ fn map_local_error(message: String) -> InterceptedResponse {
         headers: error_headers(),
         body: Bytes::from(format!("map_local: {message}")),
         tags: vec!["map-local-error".to_string()],
-        served_mock: None,
+        ..Default::default()
     }
 }
 
@@ -234,7 +234,7 @@ impl Middleware for MapLocalMiddleware {
                         headers,
                         body: Bytes::from(contents),
                         tags: vec!["map-local".to_string()],
-                        served_mock: None,
+                        ..Default::default()
                     });
                     ctx.push_flow(RequestFlowEvent::ShortCircuited {
                         reason: FlowShortCircuitReason::MapLocalFile,

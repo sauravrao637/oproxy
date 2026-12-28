@@ -101,6 +101,8 @@ The Lua environment removes selected globals such as `io`, `os`, `package`, `req
 
 For each message, a script may run for 500 ms and use 64 MB of memory, plus room for copies of the body. Change this with `lua_timeout_ms` and `lua_memory_limit_mb`, or set either to `0` for no limit.
 
+`log(...)` and `print(...)` write to the output below the script in the UI, where its errors show up with their line. It keeps the last 200 lines of each script, in memory only. `GET /admin/scripts/{id}/output` returns them.
+
 Bodies reach scripts as Lua strings holding the exact bytes, so binary traffic is safe to inspect and passes through unchanged.
 
 ## Webhooks

@@ -497,8 +497,7 @@ impl Middleware for BreakpointMiddleware {
                     status: 504,
                     headers,
                     body: Bytes::from_static(b"Breakpoint timed out"),
-                    tags: Vec::new(),
-                    served_mock: None,
+                    ..Default::default()
                 });
                 ctx.push_flow(RequestFlowEvent::ShortCircuited {
                     reason: FlowShortCircuitReason::BreakpointTimeout,

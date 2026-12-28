@@ -11,6 +11,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Replays are sent like requests from Compose: they do not follow redirects, a failed one shows
   up as a failed session, and their method is no longer prefixed with `[REPLAY]`. The `replay`
   tag marks them.
+- Rules, mocks, scripts and the upstream proxy are checked when they are saved. Those that
+  cannot work are refused with the reason, unless they are off.
 
 ### Fixed
 - Access rules apply to SOCKS5 and `CONNECT` tunnels and to WebSockets. They could be bypassed.
@@ -22,6 +24,12 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A client that rejects oproxy's certificate shows up as a failed session.
 - Requests to `https://` servers over HTTP/3 reach them over TLS.
 - A request whose client gives up at a breakpoint no longer stays on hold.
+- gRPC clients accept mocked replies with messages. The status now follows them in the trailers.
+- Editing a mock keeps all of its headers, frames, messages, delays and binary payloads.
+- Output and errors of Lua scripts show up below the script, and code that is not saved yet
+  is kept while you look at another script or page.
+- Dialogs ask before Esc or a click beside them discards what you typed, and stay open when
+  saving fails.
 - The scheme in a rule matches replies and WebSockets, host names match in any case, and a host
   in a rule may include a port.
 - With no rule in the way, traffic passes through unchanged:

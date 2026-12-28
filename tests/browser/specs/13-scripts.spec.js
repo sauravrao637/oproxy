@@ -39,4 +39,39 @@ test.describe('Scripts (Lua)', () => {
     const after = await (await request.get('/admin/scripts')).json();
     expect(after.some(s => s.id === created.id)).toBeFalsy();
   });
+
+  test('errors are shown, and unsaved code is kept', async ({ page, request }) => {
+    const names = ['first-script', 'second-script'];
+    for (const name of names) await request.post('/admin/scripts', { data: { id: '', name, enabled: true, code: '-- noop' } });
+    const created = async () => (await (await request.get('/admin/scripts')).json()).filter(s => names.includes(s.name));
+    try {
+      await page.goto('/');
+      const open = name => page.getByRole('button', { name, exact: true }).click();
+      await open('Lua Scripts');
+      const code = page.getByLabel('Lua script code');
+      const pick = name => page.locator('.script-item', { hasText: name }).getByRole('button', { name }).last().click();
+      await pick('first-script');
+      await code.fill('x = 1\nif then');
+      await page.getByRole('button', { name: 'Save Lua script first-script' }).click();
+      await expect(page.locator('.ui-toast')).toContainText('line 2:');
+      expect((await created())[0].code).toBe('-- noop');
+
+      await pick('second-script');
+      await expect(code).toHaveValue('-- noop');
+      await open('Webhooks');
+      await open('Lua Scripts');
+      await pick('first-script');
+      await expect(code).toHaveValue('x = 1\nif then');
+
+      await code.fill('print("seen", request.method)\nrequest.nope.x = 1');
+      await page.getByRole('button', { name: 'Save Lua script first-script' }).click();
+      await expect(page.getByRole('button', { name: 'Save Lua script first-script' })).toBeDisabled();
+      await request.post('/admin/forward', { data: { method: 'GET', url: 'http://127.0.0.1:9/', headers: {}, body: '' } });
+      const output = page.getByRole('log', { name: 'Script output' });
+      await expect(output).toContainText('seen\tGET', { timeout: 10000, useInnerText: true });
+      await expect(output).toContainText('line 2:');
+    } finally {
+      for (const { id } of await created()) await request.delete(`/admin/scripts/${id}`);
+    }
+  });
 });

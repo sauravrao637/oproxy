@@ -71,7 +71,7 @@ impl AccessControlMiddleware {
             )]),
             body: Bytes::from("Blocked by access control rule"),
             tags: vec!["access-blocked".to_string()],
-            served_mock: None,
+            ..Default::default()
         }
     }
 }

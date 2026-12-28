@@ -19,6 +19,7 @@ mod upstream_body;
 mod websocket;
 mod wire;
 
+pub use clients::check_upstream_proxy;
 pub(crate) use in_flight::{Ended, InFlight, RequestBody};
 pub(crate) use recording::{TerminalSessionGuard, end_of_response};
 pub(crate) use send::{Patience, UpstreamReply};

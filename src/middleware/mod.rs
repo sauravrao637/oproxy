@@ -319,11 +319,13 @@ pub struct ServedMock {
     pub behavior: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InterceptedResponse {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// Headers that follow the body.
+    pub trailers: HeaderMap,
     /// Session tags to attach when this response is recorded (e.g. "mock").
     pub tags: Vec<String>,
     /// Metadata for terminal mock behaviors. Kept separate from tags so the

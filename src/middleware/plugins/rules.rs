@@ -341,7 +341,7 @@ fn apply_request_actions(
                     headers,
                     body: Bytes::new(),
                     tags: vec!["rewrite".to_string()],
-                    served_mock: None,
+                    ..Default::default()
                 });
                 ctx.push_flow(RequestFlowEvent::ShortCircuited {
                     reason: FlowShortCircuitReason::RewriteRedirect,
@@ -357,7 +357,7 @@ fn apply_request_actions(
                     headers: crate::middleware::HeaderMap::new(),
                     body: Bytes::new(),
                     tags: vec!["rewrite".to_string()],
-                    served_mock: None,
+                    ..Default::default()
                 });
                 ctx.push_flow(RequestFlowEvent::ShortCircuited {
                     reason: FlowShortCircuitReason::RewriteBlock,

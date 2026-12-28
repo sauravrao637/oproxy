@@ -59,9 +59,7 @@ pub enum MockBehavior {
     },
     GrpcScript {
         messages: Vec<GrpcMessageAction>,
-        /// Optional gRPC trailers (e.g. grpc-status); surfaced as response
-        /// headers in the Trailers-Only shape. Defaults to empty so assistant/UI
-        /// payloads may omit it.
+        /// `grpc-status` is `0` unless given here.
         #[serde(default)]
         trailers: crate::middleware::HeaderMap,
     },
@@ -223,20 +221,19 @@ impl Middleware for MockMiddleware {
                 let body = grpc_script_body(&messages).await;
                 let mut headers = crate::middleware::HeaderMap::new();
                 headers.insert("content-type".to_string(), "application/grpc".to_string());
-                headers.insert("content-length".to_string(), body.len().to_string());
-                // Mock responses are buffered, so configured trailers (e.g.
-                // `grpc-status`) are surfaced as response headers — matching the
-                // gRPC "Trailers-Only" shape clients already understand.
-                for (name, value) in &trailers {
-                    headers.insert(name.clone(), value.clone());
+                let mut trailers = trailers;
+                if !trailers.contains_key("grpc-status") {
+                    trailers.insert("grpc-status", "0");
                 }
-                if !headers.contains_key("grpc-status") {
-                    headers.insert("grpc-status".to_string(), "0".to_string());
+                // gRPC sends the status with the headers if there is no message.
+                if body.is_empty() {
+                    headers.extend(std::mem::take(&mut trailers));
                 }
                 ctx.mock_response = Some(InterceptedResponse {
                     status: 200,
                     headers,
                     body: Bytes::from(body),
+                    trailers,
                     tags: vec!["mock".to_string()],
                     served_mock: Some(crate::middleware::ServedMock {
                         rule_id: rule.id.clone(),
@@ -301,6 +298,7 @@ impl Middleware for MockMiddleware {
                 status: resp.status,
                 headers: resp_headers,
                 body: Bytes::from(body),
+                trailers: crate::middleware::HeaderMap::new(),
                 tags: vec!["mock".to_string()],
                 served_mock: Some(crate::middleware::ServedMock {
                     rule_id: rule.id.clone(),
@@ -545,10 +543,10 @@ mod tests {
             &[0, 0, 0, 0, 5, 0x0a, 0x03, b'n', b'e', b'w']
         );
         assert_eq!(
-            response.headers.get("grpc-status").map(String::as_str),
-            Some("0"),
-            "grpc script mocks default to grpc-status 0 (Trailers-Only shape)"
+            response.trailers.get("grpc-status").map(String::as_str),
+            Some("0")
         );
+        assert!(!response.headers.contains_key("grpc-status"));
         assert_eq!(response.served_mock.unwrap().behavior, "grpc_script");
         assert_eq!(rules.read().await[0].call_count, 1);
     }

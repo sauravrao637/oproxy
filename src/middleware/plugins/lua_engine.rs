@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use mlua::{Lua, VmState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
@@ -11,6 +11,7 @@ use crate::middleware::{
     HeaderMap, Middleware, MiddlewareAction, RequestContext, ResponseContext, apply_message_edits,
     full_body_if,
 };
+use crate::session::{FlowRuleKind, RequestFlowEvent};
 
 /// What one run of a script may use. `None` means no limit.
 #[derive(Debug, Clone, Copy)]
@@ -40,15 +41,134 @@ pub struct LuaScript {
 
 pub type SharedLuaScripts = Arc<RwLock<Vec<LuaScript>>>;
 
+/// How many lines of output are kept for each script.
+const KEPT_LINES: usize = 200;
+
+/// Longer lines are cut.
+const LONGEST_LINE: usize = 2_000;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputLine {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub is_error: bool,
+    pub text: String,
+}
+
+/// What each script printed lately and why it failed, oldest first.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptOutput(Arc<Mutex<HashMap<String, VecDeque<OutputLine>>>>);
+
+impl ScriptOutput {
+    pub fn of(&self, script_id: &str) -> Vec<OutputLine> {
+        let lines = self.lines();
+        lines
+            .get(script_id)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear(&self, script_id: &str) {
+        self.lines().remove(script_id);
+    }
+
+    fn add(&self, script_id: &str, is_error: bool, text: &str) {
+        let mut lines = self.lines();
+        let lines = lines.entry(script_id.to_string()).or_default();
+        if lines.len() == KEPT_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(OutputLine {
+            at: chrono::Utc::now(),
+            is_error,
+            text: text.chars().take(LONGEST_LINE).collect(),
+        });
+    }
+
+    fn lines(&self) -> MutexGuard<'_, HashMap<String, VecDeque<OutputLine>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 pub struct LuaEngineMiddleware {
     pub scripts: SharedLuaScripts,
-    limits: LuaLimits,
+    runner: Runner,
 }
 
 impl LuaEngineMiddleware {
-    pub fn new(scripts: SharedLuaScripts, limits: LuaLimits) -> Self {
-        Self { scripts, limits }
+    pub fn new(scripts: SharedLuaScripts, output: ScriptOutput, limits: LuaLimits) -> Self {
+        Self {
+            scripts,
+            runner: Runner { output, limits },
+        }
     }
+}
+
+/// Why a script cannot run, with the line number.
+pub fn check_syntax(code: &str) -> Result<(), String> {
+    let lua = Lua::new();
+    let compiled = lua.load(code).set_name(CHUNK_NAME).into_function();
+    compiled.map(|_| ()).map_err(|error| in_words(&error))
+}
+
+/// Lua starts its messages with this name and the line number. The `=` keeps Lua
+/// from adding anything to it.
+const CHUNK_NAME: &str = "=line";
+
+fn in_words(error: &mlua::Error) -> String {
+    let text = error.to_string();
+    let text = text.lines().next().unwrap_or_default();
+    let text = ["runtime error: ", "syntax error: "]
+        .iter()
+        .find_map(|kind| text.strip_prefix(kind))
+        .unwrap_or(text);
+    text.replacen("line:", "line ", 1)
+}
+
+/// Which half of an exchange scripts are running for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Half {
+    Request,
+    Response,
+}
+
+impl Half {
+    /// Scripts run for both halves, and many deal with only one of them. Those
+    /// that do not check first fail at the other one, which is no mistake.
+    fn explains(self, error: &str) -> bool {
+        let missing = match self {
+            Self::Request => "(global 'response')",
+            Self::Response => "(global 'request')",
+        };
+        error.contains(missing)
+    }
+}
+
+/// Why a script did not finish.
+struct Failure {
+    script_id: String,
+    script_name: String,
+    reason: String,
+}
+
+impl From<Failure> for RequestFlowEvent {
+    fn from(failure: Failure) -> Self {
+        Self::RuleApplied {
+            rule_kind: FlowRuleKind::Lua,
+            rule_id: failure.script_id,
+            rule_name: failure.script_name,
+            summary: format!("script failed: {}", failure.reason),
+        }
+    }
+}
+
+/// Runs scripts synchronously, so call it from `spawn_blocking`: the Lua VM must
+/// never block a Tokio worker thread.
+#[derive(Clone)]
+struct Runner {
+    output: ScriptOutput,
+    limits: LuaLimits,
 }
 
 /// Create a sandboxed Lua state — remove dangerous globals.
@@ -100,7 +220,7 @@ fn make_sandbox() -> mlua::Result<Lua> {
 /// Execute Lua code with a time limit enforced via the debug hook.
 fn exec_within(limit: Option<Duration>, lua: &Lua, code: &str) -> mlua::Result<()> {
     let Some(limit) = limit else {
-        return lua.load(code).exec();
+        return lua.load(code).set_name(CHUNK_NAME).exec();
     };
     let started = Instant::now();
     let _ = lua.set_hook(
@@ -113,7 +233,7 @@ fn exec_within(limit: Option<Duration>, lua: &Lua, code: &str) -> mlua::Result<(
             }
         },
     );
-    let res = lua.load(code).exec();
+    let res = lua.load(code).set_name(CHUNK_NAME).exec();
     lua.remove_hook();
     res
 }
@@ -229,48 +349,117 @@ struct RequestScriptOutcome {
     body: Vec<u8>,
     headers: HashMap<String, String>,
     abort: Option<(u16, Vec<u8>)>,
+    failures: Vec<Failure>,
 }
 
-/// Runs the enabled request scripts synchronously. Intended to be called from
-/// `spawn_blocking` so the Lua VM never blocks a Tokio worker thread.
-fn run_request_scripts(
-    scripts: Vec<LuaScript>,
-    limits: LuaLimits,
-    mut method: String,
-    mut uri: String,
-    mut body: Vec<u8>,
-    mut headers: HashMap<String, String>,
-) -> RequestScriptOutcome {
-    for script in scripts {
-        let Some(lua) = prepare_script_vm(true, body.len(), limits.memory) else {
-            continue;
+impl Runner {
+    fn run_request_scripts(
+        &self,
+        scripts: Vec<LuaScript>,
+        method: String,
+        uri: String,
+        body: Vec<u8>,
+        headers: HashMap<String, String>,
+    ) -> RequestScriptOutcome {
+        let mut outcome = RequestScriptOutcome {
+            method,
+            uri,
+            body,
+            headers,
+            abort: None,
+            failures: Vec::new(),
         };
-        if let Err(e) = inject_request(&lua, &method, &uri, &body, &headers) {
-            tracing::warn!("Lua inject failed: {e}");
-            continue;
+        for script in scripts {
+            let run = self.run(&script, Half::Request, outcome.body.len(), |lua| {
+                let RequestScriptOutcome {
+                    method,
+                    uri,
+                    body,
+                    headers,
+                    abort,
+                    ..
+                } = &mut outcome;
+                inject_request(lua, method, uri, body, headers)?;
+                exec_within(self.limits.time, lua, &script.code)?;
+                *abort = check_abort(lua);
+                if abort.is_none() {
+                    extract_request(lua, method, uri, body, headers)?;
+                }
+                Ok(())
+            });
+            outcome.failures.extend(run.err());
+            if outcome.abort.is_some() {
+                break;
+            }
         }
-        if !execute_script(&lua, &script, limits.time) {
-            continue;
-        }
-        if let Some((status, abort_body)) = check_abort(&lua) {
-            return RequestScriptOutcome {
-                method,
-                uri,
-                body,
-                headers,
-                abort: Some((status, abort_body)),
-            };
-        }
-        if let Err(e) = extract_request(&lua, &mut method, &mut uri, &mut body, &mut headers) {
-            tracing::warn!("Lua extract failed: {e}");
-        }
+        outcome
     }
-    RequestScriptOutcome {
-        method,
-        uri,
-        body,
-        headers,
-        abort: None,
+
+    fn run_response_scripts(
+        &self,
+        scripts: Vec<LuaScript>,
+        status: u16,
+        body: Vec<u8>,
+        headers: HashMap<String, String>,
+    ) -> ResponseScriptOutcome {
+        let mut outcome = ResponseScriptOutcome {
+            status,
+            body,
+            headers,
+            failures: Vec::new(),
+        };
+        for script in scripts {
+            let run = self.run(&script, Half::Response, outcome.body.len(), |lua| {
+                let ResponseScriptOutcome {
+                    status,
+                    body,
+                    headers,
+                    ..
+                } = &mut outcome;
+                inject_response(lua, *status, body, headers)?;
+                exec_within(self.limits.time, lua, &script.code)?;
+                extract_response(lua, status, body, headers)
+            });
+            outcome.failures.extend(run.err());
+        }
+        outcome
+    }
+
+    /// Runs `script` in a new sandbox, and shows why it failed if it did.
+    fn run(
+        &self,
+        script: &LuaScript,
+        half: Half,
+        body_len: usize,
+        run: impl FnOnce(&Lua) -> mlua::Result<()>,
+    ) -> Result<(), Failure> {
+        let lua = self.prepare(&script.id, half, body_len);
+        let Err(error) = lua.and_then(|lua| run(&lua)) else {
+            return Ok(());
+        };
+        let reason = in_words(&error);
+        if half.explains(&reason) {
+            return Ok(());
+        }
+        tracing::warn!(script = %script.name, "Lua script failed: {reason}");
+        self.output.add(&script.id, true, &reason);
+        Err(Failure {
+            script_id: script.id.clone(),
+            script_name: script.name.clone(),
+            reason,
+        })
+    }
+
+    fn prepare(&self, script_id: &str, half: Half, body_len: usize) -> mlua::Result<Lua> {
+        let lua = make_sandbox()?;
+        setup_log(&lua, script_id, &self.output)?;
+        if half == Half::Request {
+            setup_abort(&lua)?;
+        }
+        if let Some(memory) = self.limits.memory {
+            lua.set_memory_limit(memory.saturating_add(body_len.saturating_mul(4)))?;
+        }
+        Ok(lua)
     }
 }
 
@@ -278,71 +467,21 @@ struct ResponseScriptOutcome {
     status: u16,
     body: Vec<u8>,
     headers: HashMap<String, String>,
+    failures: Vec<Failure>,
 }
 
-/// Runs the enabled response scripts synchronously inside `spawn_blocking`.
-fn run_response_scripts(
-    scripts: Vec<LuaScript>,
-    limits: LuaLimits,
-    mut status: u16,
-    mut body: Vec<u8>,
-    mut headers: HashMap<String, String>,
-) -> ResponseScriptOutcome {
-    for script in scripts {
-        let Some(lua) = prepare_script_vm(false, body.len(), limits.memory) else {
-            continue;
-        };
-        if let Err(e) = inject_response(&lua, status, &body, &headers) {
-            tracing::warn!("Lua inject resp failed: {e}");
-            continue;
-        }
-        if !execute_script(&lua, &script, limits.time) {
-            continue;
-        }
-        if let Err(e) = extract_response(&lua, &mut status, &mut body, &mut headers) {
-            tracing::warn!("Lua extract resp failed: {e}");
-        }
-    }
-    ResponseScriptOutcome {
-        status,
-        body,
-        headers,
-    }
-}
-
-fn prepare_script_vm(allow_abort: bool, body_len: usize, memory: Option<usize>) -> Option<Lua> {
-    let lua = make_sandbox()
-        .map_err(|error| tracing::warn!("Lua sandbox init failed: {error}"))
-        .ok()?;
-    setup_log(&lua)
-        .map_err(|error| tracing::warn!("Lua log setup failed: {error}"))
-        .ok()?;
-    if allow_abort {
-        setup_abort(&lua)
-            .map_err(|error| tracing::warn!("Lua abort setup failed: {error}"))
-            .ok()?;
-    }
-    if let Some(memory) = memory {
-        lua.set_memory_limit(memory.saturating_add(body_len.saturating_mul(4)))
-            .map_err(|error| tracing::warn!("Lua memory limit failed: {error}"))
-            .ok()?;
-    }
-    Some(lua)
-}
-
-fn execute_script(lua: &Lua, script: &LuaScript, limit: Option<Duration>) -> bool {
-    exec_within(limit, lua, &script.code)
-        .map_err(|error| tracing::warn!(script = %script.name, "Lua exec error: {error}"))
-        .is_ok()
-}
-
-fn setup_log(lua: &Lua) -> mlua::Result<()> {
-    let log_fn = lua.create_function(|_, msg: String| {
-        tracing::info!(lua = true, "{}", msg);
+/// `log` and `print` take any values, as `print` does in Lua.
+fn setup_log(lua: &Lua, script_id: &str, output: &ScriptOutput) -> mlua::Result<()> {
+    let (script_id, output) = (script_id.to_string(), output.clone());
+    let log = lua.create_function(move |_, values: mlua::MultiValue| {
+        let values: mlua::Result<Vec<_>> = values.iter().map(mlua::Value::to_string).collect();
+        let line = values?.join("\t");
+        tracing::info!(lua = true, "{line}");
+        output.add(&script_id, false, &line);
         Ok(())
     })?;
-    lua.globals().set("log", log_fn)?;
-    Ok(())
+    lua.globals().set("print", &log)?;
+    lua.globals().set("log", log)
 }
 
 fn setup_abort(lua: &Lua) -> mlua::Result<()> {
@@ -401,14 +540,14 @@ impl Middleware for LuaEngineMiddleware {
             return MiddlewareAction::Continue;
         }
 
-        let limits = self.limits;
+        let runner = self.runner.clone();
         let method = ctx.method.clone();
         let uri = ctx.uri.clone();
         let body = ctx.body.to_vec();
         let headers: HashMap<String, String> = ctx.headers.clone().into();
 
         let outcome = match tokio::task::spawn_blocking(move || {
-            run_request_scripts(scripts, limits, method, uri, body, headers)
+            runner.run_request_scripts(scripts, method, uri, body, headers)
         })
         .await
         {
@@ -419,6 +558,9 @@ impl Middleware for LuaEngineMiddleware {
             }
         };
 
+        for failure in outcome.failures {
+            ctx.push_flow(failure.into());
+        }
         if let Some((status, body)) = outcome.abort {
             let sc = axum::http::StatusCode::from_u16(status)
                 .unwrap_or(axum::http::StatusCode::FORBIDDEN);
@@ -428,8 +570,7 @@ impl Middleware for LuaEngineMiddleware {
                 status: sc.as_u16(),
                 headers,
                 body: Bytes::from(body),
-                tags: Vec::new(),
-                served_mock: None,
+                ..Default::default()
             });
             return MiddlewareAction::StopAndReturn;
         }
@@ -458,13 +599,13 @@ impl Middleware for LuaEngineMiddleware {
             return MiddlewareAction::Continue;
         }
 
-        let limits = self.limits;
+        let runner = self.runner.clone();
         let status = ctx.status;
         let body = ctx.body.to_vec();
         let headers: HashMap<String, String> = ctx.headers.clone().into();
 
         let outcome = match tokio::task::spawn_blocking(move || {
-            run_response_scripts(scripts, limits, status, body, headers)
+            runner.run_response_scripts(scripts, status, body, headers)
         })
         .await
         {
@@ -475,6 +616,9 @@ impl Middleware for LuaEngineMiddleware {
             }
         };
 
+        for failure in outcome.failures {
+            ctx.push_flow(failure.into());
+        }
         ctx.status = outcome.status;
         let headers = with_repeated_values(outcome.headers, &ctx.headers);
         apply_message_edits(
@@ -503,7 +647,49 @@ mod tests {
     }
 
     fn middleware(scripts: SharedLuaScripts) -> LuaEngineMiddleware {
-        LuaEngineMiddleware::new(scripts, LuaLimits::default())
+        LuaEngineMiddleware::new(scripts, ScriptOutput::default(), LuaLimits::default())
+    }
+
+    fn runner(limits: LuaLimits) -> Runner {
+        let output = ScriptOutput::default();
+        Runner { output, limits }
+    }
+
+    #[tokio::test]
+    async fn output_and_errors_are_shown() {
+        let script = |id: &str, code: &str| LuaScript {
+            id: id.into(),
+            name: id.into(),
+            code: code.into(),
+            enabled: true,
+        };
+        let scripts = Arc::new(RwLock::new(vec![
+            script("prints", "print('saw', request.method, nil)"),
+            script("broken", "local x = 1\nx.y.z = 2"),
+            script("replies", "response.status = 418"),
+        ]));
+        let output = ScriptOutput::default();
+        let lua = LuaEngineMiddleware::new(scripts, output.clone(), LuaLimits::default());
+        let mut request = make_req("GET", "/", "");
+        lua.on_request(&mut request).await;
+
+        let said = |id: &str| -> Vec<_> {
+            let lines = output.of(id).into_iter();
+            lines.map(|line| (line.is_error, line.text)).collect()
+        };
+        assert_eq!(said("prints"), [(false, "saw\tGET\tnil".to_string())]);
+        let [(true, reason)] = &said("broken")[..] else {
+            panic!("{:?}", said("broken"));
+        };
+        assert!(reason.starts_with("line 2: "), "{reason}");
+        // It is only about replies, so failing at the request is no mistake.
+        assert_eq!(said("replies"), []);
+        assert_eq!(request.flow.len(), 1, "{:?}", request.flow);
+
+        for _ in 0..2 * KEPT_LINES {
+            lua.on_request(&mut request).await;
+        }
+        assert_eq!(output.of("prints").len(), KEPT_LINES);
     }
 
     const BINARY: &[u8] = &[0x89, b'P', b'N', b'G', 0xff, 0x00];
@@ -512,7 +698,7 @@ mod tests {
     fn scripts_cannot_exhaust_memory_or_hang_in_string_rep() {
         let run = |code: &str| {
             let limits = LuaLimits::default();
-            let lua = prepare_script_vm(true, 0, limits.memory).unwrap();
+            let lua = runner(limits).prepare("s", Half::Request, 0).unwrap();
             let started = Instant::now();
             let result = exec_within(limits.time, &lua, code);
             assert!(started.elapsed() < Duration::from_secs(5), "{code}");
@@ -538,7 +724,7 @@ mod tests {
     #[test]
     fn limits_can_be_changed_or_lifted() {
         let run = |limits: LuaLimits, code: &str| {
-            let lua = prepare_script_vm(true, 0, limits.memory).unwrap();
+            let lua = runner(limits).prepare("s", Half::Request, 0).unwrap();
             exec_within(limits.time, &lua, code)
         };
         let unlimited = LuaLimits {

@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 fn null_as_empty_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::AppState;
+use crate::core::engine::check_upstream_proxy;
 use crate::middleware::plugins::access_control::AccessRule;
 use crate::middleware::plugins::breakpoints::BreakpointRule;
 use crate::middleware::plugins::capture_filter::CaptureFilterConfig;
@@ -32,6 +33,7 @@ use super::assistant_action_contracts::{
 };
 use super::assistant_payload_repair::repair_assistant_payload;
 use super::assistant_redaction::{redact_string, redact_value};
+use super::validate::Validate;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AssistantAction {
@@ -298,10 +300,8 @@ fn validate_action_payload_shape(
     }
 }
 
-fn require_payload<T: for<'de> Deserialize<'de>>(payload: &Value) -> Result<(), String> {
-    serde_json::from_value::<T>(payload.clone())
-        .map(|_| ())
-        .map_err(|e| format!("invalid assistant action payload: {e}"))
+fn require_payload<T: DeserializeOwned + Validate>(payload: &Value) -> Result<(), String> {
+    from_payload::<T>(payload).map(|_| ())
 }
 
 pub(super) fn propose_map_remote_action(args: Value) -> Result<AssistantAction, String> {
@@ -487,10 +487,8 @@ pub(super) async fn execute_action_payload(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if let Some(ref candidate) = url
-                && reqwest::Proxy::all(candidate).is_err()
-            {
-                return Err("invalid proxy URL".to_string());
+            if let Some(url) = &url {
+                check_upstream_proxy(url)?;
             }
             storage::save_upstream_proxy(&state.storage_path, &url)
                 .await
@@ -664,7 +662,7 @@ fn mutate_collection<T>(
     new_id: fn() -> String,
 ) -> Result<(Value, Vec<String>), String>
 where
-    T: CollectionItem + Clone + Serialize + for<'de> Deserialize<'de>,
+    T: CollectionItem + Clone + Serialize + DeserializeOwned + Validate,
 {
     if action.endpoint == base_path && action.method == "POST" {
         let mut item: T = from_payload(&action.payload)?;
@@ -959,6 +957,8 @@ struct AssistantForwardReq {
     apply_proxy_rules: bool,
 }
 
+impl Validate for AssistantForwardReq {}
+
 fn default_true() -> bool {
     true
 }
@@ -1069,9 +1069,11 @@ impl AssistantAction {
     }
 }
 
-fn from_payload<T: for<'de> Deserialize<'de>>(payload: &Value) -> Result<T, String> {
-    serde_json::from_value(payload.clone())
-        .map_err(|e| format!("invalid assistant action payload: {e}"))
+fn from_payload<T: DeserializeOwned + Validate>(payload: &Value) -> Result<T, String> {
+    let invalid = |error: String| format!("invalid assistant action payload: {error}");
+    let value: T = serde_json::from_value(payload.clone()).map_err(|e| invalid(e.to_string()))?;
+    value.validate().map_err(invalid)?;
+    Ok(value)
 }
 
 fn stable_value_hash(value: &Value) -> String {
