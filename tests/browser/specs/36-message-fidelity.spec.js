@@ -181,3 +181,39 @@ test.describe('An upstream that breaks off', () => {
     });
   }
 });
+
+test('headers sent several times are shown, copied and replayed in full', async ({ page, request, baseURL }) => {
+  const received = [];
+  const upstream = http.createServer((req, res) => {
+    received.push(req.rawHeaders.filter((_, i, all) => all[i - 1]?.toLowerCase() === 'x-tag'));
+    res.writeHead(200, { 'set-cookie': ['one=1; Path=/', 'two=2'], 'x-latin': 'caf\u00e9' });
+    res.end('ok');
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', () => resolve(undefined)));
+  const host = `127.0.0.1:${/** @type {any} */ (upstream.address()).port}`;
+  try {
+    await request.delete('/admin/sessions');
+    const latin = await new Promise((resolve, reject) => {
+      http.get({
+        host: '127.0.0.1', port: new URL(baseURL || '').port, path: `http://${host}/repeated`,
+        headers: { host, 'x-tag': ['a', 'b'], cookie: 'sid=3' },
+      }, res => { res.resume().on('end', () => resolve(res.headers['x-latin'])); }).on('error', reject);
+    });
+    expect(latin).toBe('caf\u00e9');
+
+    await page.goto('/');
+    await page.locator('tbody tr', { hasText: '/repeated' }).click();
+    await page.locator('.detail-tabs button', { hasText: 'Cookies' }).click();
+    await page.getByRole('button', { name: 'Raw', exact: true }).click();
+    await page.getByRole('button', { name: 'Show raw' }).click();
+    await expect(page.locator('.detail-panel')).toContainText('Path=/');
+    for (const name of ['sid', 'one', 'two']) {
+      await expect(page.locator('.detail-panel .kv .k', { hasText: name })).toHaveCount(1);
+    }
+    await page.getByTitle('Replay this request').click();
+    await expect.poll(() => received).toEqual([['a', 'b'], ['a', 'b']]);
+  } finally {
+    upstream.close();
+    await request.delete('/admin/sessions');
+  }
+});

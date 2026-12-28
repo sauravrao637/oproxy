@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use crate::middleware::{
-    Middleware, MiddlewareAction, RequestContext, ResponseContext, apply_message_edits,
+    HeaderMap, Middleware, MiddlewareAction, RequestContext, ResponseContext, apply_message_edits,
     full_body_if,
 };
 
@@ -168,6 +168,21 @@ fn extract_request(
 fn extract_headers(message: &mlua::Table) -> mlua::Result<HashMap<String, String>> {
     let headers: mlua::Table = message.get("headers")?;
     Ok(headers.pairs().flatten().collect())
+}
+
+/// Scripts see one value per header, the last. One they left alone stands for all
+/// the values it had, such as several `Set-Cookie`.
+fn with_repeated_values(scripted: HashMap<String, String>, original: &HeaderMap) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in scripted {
+        if original.get_all(&name).last() == Some(&value) {
+            let values = original.get_all(&name).cloned();
+            headers.extend(values.map(|value| (name.clone(), value)));
+        } else {
+            headers.append(name, value);
+        }
+    }
+    headers
 }
 
 /// Inject response data into Lua globals.
@@ -423,7 +438,7 @@ impl Middleware for LuaEngineMiddleware {
             method: outcome.method,
             uri: outcome.uri,
             host: ctx.host.clone(),
-            headers: outcome.headers.into(),
+            headers: with_repeated_values(outcome.headers, &ctx.headers),
             body: outcome.body.into(),
             ..Default::default()
         });
@@ -461,10 +476,11 @@ impl Middleware for LuaEngineMiddleware {
         };
 
         ctx.status = outcome.status;
+        let headers = with_repeated_values(outcome.headers, &ctx.headers);
         apply_message_edits(
             &mut ctx.headers,
             &mut ctx.body,
-            outcome.headers.into(),
+            headers,
             outcome.body.into(),
         );
         MiddlewareAction::Continue
@@ -474,7 +490,6 @@ impl Middleware for LuaEngineMiddleware {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::middleware::HeaderMap;
 
     fn make_req(method: &str, uri: &str, body: &str) -> RequestContext {
         RequestContext {

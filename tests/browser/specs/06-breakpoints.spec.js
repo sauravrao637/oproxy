@@ -159,9 +159,12 @@ test.describe('Breakpoints', () => {
     await dialog.getByPlaceholder('api.example.com').fill('ui-frame-break.example.com');
     await page.getByRole('button', { name: 'Save', exact: true }).click();
 
-    const rules = await (await request.get('/admin/breakpoints')).json();
-    const saved = rules.find(r => r.location?.host === 'ui-frame-break.example.com');
-    expect(saved).toBeTruthy();
+    let saved;
+    await expect.poll(async () => {
+      const rules = await (await request.get('/admin/breakpoints')).json();
+      saved = rules.find(r => r.location?.host === 'ui-frame-break.example.com');
+      return saved;
+    }).toBeTruthy();
     expect(saved.tier).toBe('frame');
     expect(saved.location).toMatchObject({
       wire_protocol: 'websocket',

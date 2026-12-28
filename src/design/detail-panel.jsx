@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue } = window;
+const { Icon, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues } = window;
 /* Detail panel — tabs: Overview, Headers, Request, Response, Timing, Inspector, Cookies */
 
 const STATUS_TEXT = {
@@ -145,14 +145,14 @@ function downloadText(text, filename, type = 'text/plain') {
 }
 
 function HeaderList({ obj }) {
-  const entries = Object.entries(obj || {});
+  const entries = headerEntries(obj);
   if (entries.length === 0) return <div className="mute" style={{ fontSize: 11.5, padding: '6px 0' }}>(no headers)</div>;
   return (
     <div className="kv">
-      {entries.map(([k, v]) => (
-        <React.Fragment key={k}>
+      {entries.map(([k, v], i) => (
+        <React.Fragment key={i}>
           <div className="k">{k}</div>
-          <div className="v">{String(v)}</div>
+          <div className="v">{v}</div>
         </React.Fragment>
       ))}
     </div>
@@ -373,11 +373,11 @@ function HeadersTab({ s, raw }) {
   return (
     <>
       <div className="section">
-        <h4>Request Headers <span className="meta">{Object.keys(reqHeaders || {}).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
+        <h4>Request Headers <span className="meta">{headerEntries(reqHeaders).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
         <div className="sec-body"><HeaderList obj={reqHeaders} /></div>
       </div>
       <div className="section">
-        <h4>Response Headers <span className="meta">{Object.keys(resHeaders || {}).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
+        <h4>Response Headers <span className="meta">{headerEntries(resHeaders).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
         <div className="sec-body"><HeaderList obj={resHeaders} /></div>
       </div>
     </>
@@ -759,10 +759,6 @@ function FramesTab({ s, raw }) {
 }
 
 function CookiesTab({ s, raw }) {
-  const headerValue = (headers, name) => {
-    const entry = Object.entries(headers || {}).find(([k]) => k.toLowerCase() === name);
-    return entry ? String(entry[1]) : '';
-  };
   const splitCookiePair = (value) => {
     const text = String(value || '').trim();
     if (!text) return null;
@@ -776,13 +772,12 @@ function CookiesTab({ s, raw }) {
   };
   const headers = raw ? (s.reqHeadersRaw || s.reqHeaders) : s.reqHeaders;
   const resHeaders = raw ? (s.resHeadersRaw || s.resHeaders) : s.resHeaders;
-  const cookieHeader = headerValue(headers, 'cookie');
-  const rawSetCookie = headerValue(resHeaders, 'set-cookie');
-  const setCookies = rawSetCookie
-    ? (Array.isArray(rawSetCookie) ? rawSetCookie : String(rawSetCookie).split(/,(?=\s*[^;,]+=)/))
-    : [];
-  const redactedCookie = cookieHeader === '••••••';
-  const redactedSetCookie = rawSetCookie === '••••••';
+  // HTTP/2 clients may send one header per cookie.
+  const requestCookies = headerValues(headers, 'cookie');
+  const cookieHeader = requestCookies.join('; ');
+  const setCookies = headerValues(resHeaders, 'set-cookie');
+  const redactedCookie = requestCookies.includes(REDACTED);
+  const redactedSetCookie = setCookies.includes(REDACTED);
   return (
     <>
       <div className="section">
@@ -902,7 +897,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
   const wsFrames = s.wsFrames || [];
   const tabs = [
     { key: 'overview',  label: 'Overview' },
-    { key: 'headers',   label: 'Headers',   count: Object.keys(s.reqHeaders || {}).length + Object.keys(s.resHeaders || {}).length },
+    { key: 'headers',   label: 'Headers',   count: headerEntries(s.reqHeaders).length + headerEntries(s.resHeaders).length },
     { key: 'request',   label: 'Request',   count: s.reqBody || s.reqBodyEncoding ? 1 : null },
     { key: 'response',  label: 'Response',  count: s.resBody || s.resBodyEncoding ? 1 : null },
     { key: 'timing',    label: 'Timing' },

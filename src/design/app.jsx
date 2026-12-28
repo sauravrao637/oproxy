@@ -4,8 +4,7 @@ const {
   Icon, SessionsTable, DetailPanel, RulesSurface, BreakpointsSurface,
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
-  ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu, SavedSessionsDialog, CompareDialog,
-} = window;
+  ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
@@ -166,8 +165,7 @@ function inferType(exchange) {
   if (protocolToken(proto.downstream) === 'socks5' || protocolToken(proto.body_mode) === 'tunnel') return 'tunnel';
   if (protocolToken(proto.application) === 'grpc') return 'grpc';
   const headers = exchange.response?.headers || exchange.request?.headers || {};
-  const contentType = Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '';
-  const mime = String(contentType).split(';')[0].trim().toLowerCase();
+  const mime = (headerValues(headers, 'content-type')[0] || '').split(';')[0].trim().toLowerCase();
   if (exchange.inspector_data?.graphql) return 'graphql';
   if (exchange.inspector_data?.grpc) return 'grpc';
   if (mime.includes('json')) return 'json';
@@ -301,8 +299,8 @@ function normalizeInspectorData(data) {
 // limit, so decode those for display. Other compressed or binary bodies return null.
 function decodeTextCapture(message, contentType) {
   if (!message?.body_encoding) return message?.body || '';
-  const encoded = Object.entries(message.headers || {}).some(([name, value]) =>
-    name.toLowerCase() === 'content-encoding' && !['', 'identity'].includes(String(value).trim().toLowerCase()));
+  const encoded = headerValues(message.headers, 'content-encoding').some(value =>
+    !['', 'identity'].includes(value.trim().toLowerCase()));
   const mime = contentType.split(';')[0].trim().toLowerCase();
   if (encoded || !/^text\/|[/+](json|xml|javascript|x-www-form-urlencoded)$|^multipart\/form-data$/.test(mime)) return null;
   const charset = /charset\s*=\s*"?([^\s;"]+)/i.exec(contentType)?.[1] || 'utf-8';
@@ -321,8 +319,8 @@ function adaptExchange(exchange, idx) {
   const parts = parseUrlParts(req.uri || res?.request_uri || '/', req.host);
   const reqHeadersRaw = req.headers || {};
   const resHeadersRaw = res?.headers || {};
-  const reqContentType = reqHeadersRaw['content-type'] || reqHeadersRaw['Content-Type'] || '';
-  const resContentType = resHeadersRaw['content-type'] || resHeadersRaw['Content-Type'] || '';
+  const reqContentType = headerValues(reqHeadersRaw, 'content-type')[0] || '';
+  const resContentType = headerValues(resHeadersRaw, 'content-type')[0] || '';
   const reqText = decodeTextCapture(req, reqContentType);
   const resText = decodeTextCapture(res, resContentType);
   const status = metrics.status_code || res?.status || 0;
@@ -405,12 +403,12 @@ function adaptExchange(exchange, idx) {
 }
 
 function headerItems(headers) {
-  return Object.entries(headers || {})
+  return headerEntries(headers)
     .filter(([k]) => {
       const key = k.toLowerCase();
       return !['host', 'content-length', 'connection', 'proxy-connection'].includes(key) && !key.startsWith('x-oproxy-');
     })
-    .map(([key, value], i) => ({ id: `h_${Date.now()}_${i}`, on: true, key, value: String(value) }));
+    .map(([key, value], i) => ({ id: `h_${Date.now()}_${i}`, on: true, key, value }));
 }
 
 function replayableHeaders(headers) {
@@ -450,7 +448,7 @@ function sessionToComposeRequest(s) {
     body: s.reqCapture?.body || '',
     bodyEncoding: s.reqCapture?.body_encoding,
     bodyMode: 'raw',
-    contentType: headers['content-type'] || headers['Content-Type'] || (kind === 'grpc' ? 'application/grpc+proto' : 'application/json'),
+    contentType: headerValues(headers, 'content-type')[0] || (kind === 'grpc' ? 'application/grpc+proto' : 'application/json'),
     wsFrames: kind === 'websocket' ? wsFramesForCompose(s) : undefined,
   };
 }
@@ -467,7 +465,7 @@ function buildCurlFromSession(s) {
   if (bucket === 'grpc') parts.push('--http2');
   const method = bucket === 'grpc' ? 'POST' : s.method;
   if (method && method !== 'GET') parts.push('-X', shellQuote(method));
-  Object.entries(s.reqHeaders || {})
+  headerEntries(s.reqHeaders)
     .filter(([k]) => isReplayableHeader(k))
     .forEach(([k, v]) => parts.push('-H', shellQuote(`${k}: ${v}`)));
   if (bucket === 'grpc' && !Object.keys(s.reqHeaders || {}).some(k => k.toLowerCase() === 'content-type')) {
@@ -497,7 +495,7 @@ function buildRawCurlFromSession(s) {
 function buildWebsocketCommandFromSession(s, raw = false) {
   const headers = raw ? (s.reqHeadersRaw ?? s.reqHeaders) : s.reqHeaders;
   const parts = ['websocat'];
-  Object.entries(headers || {})
+  headerEntries(headers)
     .filter(([k]) => isReplayableHeader(k))
     .forEach(([k, v]) => parts.push('-H', shellQuote(`${k}: ${v}`)));
   parts.push(shellQuote(raw ? s.url : s.shownUrl));

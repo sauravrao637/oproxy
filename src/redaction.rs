@@ -17,8 +17,8 @@ pub const REDACTED: &str = "[redacted]";
 static SENSITIVE_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(",
-        r"[\w.%\[\]-]*(?:password|passwd|secret|api[_-]?key)[\w.%\[\]-]*",
-        r"|[\w.%\[\]-]*token(?:%5D|\])?",
+        r"[\w.%\[\]-]*(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key)[\w.%\[\]-]*",
+        r"|[\w.%\[\]-]*(?:token|pwd)(?:%5D|\])?",
         r"|[\w-]*authorization|(?:set-)?cookie",
         r")",
         r#"(\\?["']?[ \t]*[:=][ \t]*)"#,
@@ -33,6 +33,38 @@ static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+/// Login codes and signatures in a query string. These names are too common
+/// elsewhere, such as `code` in JSON errors.
+static URL_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)([?&](?:code|code_verifier|sig|[\w-]{0,64}signature)=)",
+        r#"[^&#\s"'<>\\]+"#,
+    ))
+    .expect("valid regex")
+});
+
+/// A signed or encrypted JSON web token.
+static JWT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\beyJ[\w-]{8,}(?:\.[\w-]*){2,4}").expect("valid regex"));
+
+/// `<name attribute="…">value</`
+static XML_ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(<(?:[\w.-]+:)?([\w.-]+)(?:\s[^<>]*)?>)(?:<!\[CDATA\[[^\]]*\]\]>|[^<]+)</")
+        .expect("valid regex")
+});
+
+/// A URL for the log: without its query, which often carries credentials.
+pub fn loggable_url(url: &str) -> String {
+    redact_text(url.split(['?', '#']).next().unwrap_or_default())
+}
+
+/// An error for the log. Those about a request quote its URL.
+pub fn loggable_error(error: &str) -> String {
+    static QUERY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(://[^\s?#)]*)[?#][^\s)]*").expect("valid regex"));
+    redact_text(&QUERY.replace_all(error, "$1"))
+}
+
 pub fn is_sensitive_key(key: &str) -> bool {
     let key: String = key
         .chars()
@@ -42,9 +74,17 @@ pub fn is_sensitive_key(key: &str) -> bool {
     matches!(key.as_str(), "cookie" | "setcookie")
         || key.ends_with("authorization")
         || key.ends_with("token")
-        || ["password", "passwd", "secret", "apikey"]
-            .iter()
-            .any(|word| key.contains(word))
+        || key.ends_with("pwd")
+        || [
+            "password",
+            "passwd",
+            "passphrase",
+            "secret",
+            "apikey",
+            "privatekey",
+        ]
+        .iter()
+        .any(|word| key.contains(word))
 }
 
 /// Hides credentials in text that has no structure to rely on: plain text,
@@ -52,6 +92,14 @@ pub fn is_sensitive_key(key: &str) -> bool {
 pub fn redact_text(text: &str) -> String {
     let text = redact_multipart(text);
     let text = URL_PASSWORD.replace_all(&text, format!("${{1}}{REDACTED}@"));
+    let text = URL_SECRET.replace_all(&text, format!("${{1}}{REDACTED}"));
+    let text = JWT.replace_all(&text, REDACTED);
+    let text = XML_ELEMENT.replace_all(&text, |element: &Captures| {
+        match is_sensitive_key(&element[2]) {
+            true => format!("{}{REDACTED}</", &element[1]),
+            false => element[0].to_string(),
+        }
+    });
     SENSITIVE_PAIR
         .replace_all(&text, |pair: &Captures| {
             let quote = opening_quote(&pair[3]);
@@ -279,6 +327,18 @@ mod tests {
         assert_eq!(
             redact_headers(&headers).get("location").unwrap(),
             "https://x.test/cb?access_token=[redacted]&state=1"
+        );
+    }
+
+    #[test]
+    fn logs_leave_out_queries_and_passwords() {
+        assert_eq!(
+            loggable_url("http://u:pw@h.test/a?token=abc#x"),
+            "http://u:[redacted]@h.test/a"
+        );
+        assert_eq!(
+            loggable_error("error sending request for url (http://h.test/a?k=abc): refused"),
+            "error sending request for url (http://h.test/a): refused"
         );
     }
 

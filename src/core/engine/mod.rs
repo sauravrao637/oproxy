@@ -59,10 +59,11 @@ use std::time::Instant;
 use tracing::{debug, info, instrument};
 
 use crate::core::decompression::decoded_response_body;
+use crate::redaction::{loggable_error, loggable_url};
 use http_body::Frame;
 use http_body_util::StreamBody;
 pub(crate) use upstream_body::UpstreamBody;
-use upstream_body::{body_with_trailers, to_http_trailers};
+use upstream_body::body_with_trailers;
 
 /// Downstream connection/stream identity captured at request entry,
 /// bundled so it can be threaded through the streaming path in one argument.
@@ -218,7 +219,12 @@ impl TerminalSessionGuard {
 
 impl Drop for TerminalSessionGuard {
     fn drop(&mut self) {
-        self.record_failure(499, FlowStage::Forwarding, self.message);
+        if std::thread::panicking() {
+            let message = "oproxy failed on this request because of an internal error.";
+            self.record_failure(500, FlowStage::Forwarding, message);
+        } else {
+            self.record_failure(499, FlowStage::Forwarding, self.message);
+        }
     }
 }
 
@@ -566,6 +572,7 @@ impl ProxyEngine {
             status_code: res_ctx.status,
             ttfb_ms: res_ctx.ttfb_ms,
             body_ms: res_ctx.body_ms,
+            protocol: res_ctx.protocol.clone(),
             ..Default::default()
         };
         let tags = res_ctx.tags.clone();
@@ -657,8 +664,8 @@ impl ProxyEngine {
 
         let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK);
         let mut builder = Response::builder().status(status);
-        for (name, value) in &response.headers {
-            builder = builder.header(name, value);
+        if let Some(headers) = builder.headers_mut() {
+            *headers = response.headers.to_http();
         }
         builder
             .body(Body::from(response.body))
@@ -744,8 +751,8 @@ impl ProxyEngine {
         let status =
             StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut builder = Response::builder().status(status);
-        for (name, value) in &response.headers {
-            builder = builder.header(name, value);
+        if let Some(headers) = builder.headers_mut() {
+            *headers = response.headers.to_http();
         }
         if let Some(alt_svc) = self.alt_svc_header.get() {
             builder = builder.header("alt-svc", alt_svc);
@@ -800,7 +807,7 @@ impl ProxyEngine {
             }
         }
         if self.is_self_proxy(&url, address) {
-            tracing::warn!(%url, "Proxy loop detected");
+            tracing::warn!(url = %loggable_url(&url), "Proxy loop detected");
             return Err(bad_gateway(
                 "Proxy error: Proxy loop detected (request forwarded to the proxy itself)".into(),
             ));
@@ -834,7 +841,7 @@ impl ProxyEngine {
             source_chain.push_str(&format!(": {next}"));
             source = next.source();
         }
-        tracing::error!(error = %source_chain, "Proxy error");
+        tracing::error!(error = %loggable_error(&source_chain), "Proxy error");
 
         // Include a specific upstream failure cause because a generic error does
         // not distinguish DNS, refused connections, timeouts, or (the most
@@ -1024,7 +1031,7 @@ impl ProxyEngine {
             .or_else(|| req.uri().authority().map(|a| a.to_string()))
             .unwrap_or_else(|| "unknown".to_string());
 
-        debug!(method = %method, uri = %uri, host = %host, "Processing request");
+        debug!(method = %method, uri = %loggable_url(&uri.to_string()), host = %host, "Processing request");
 
         // Capture downstream connection identity exactly once per request —
         // `next_stream()` mutates the per-connection counter. The downstream protocol
@@ -1046,10 +1053,7 @@ impl ProxyEngine {
         };
 
         let req_method = method.to_string();
-        let mut req_headers = crate::middleware::HeaderMap::new();
-        for (name, value) in req.headers().iter() {
-            req_headers.append(name.to_string(), value.to_str().unwrap_or("").to_string());
-        }
+        let req_headers = crate::middleware::HeaderMap::from(req.headers());
 
         let display_uri = display_request_uri(&uri, mitm_destination, &host);
         let protocol_context = ProtocolContext::http(
@@ -1271,7 +1275,7 @@ impl ProxyEngine {
         if let Some(guard) = terminal_guard.as_mut() {
             guard.update_flow(&req_ctx.flow);
         }
-        debug!(url = %upstream.url, "Forwarding request");
+        debug!(url = %loggable_url(&upstream.url), "Forwarding request");
 
         // Use the no-timeout streaming client for all proxied requests.
         // Proxied traffic can be arbitrarily long (SSE, large downloads); the timeout
@@ -1301,12 +1305,7 @@ impl ProxyEngine {
                 let status = res.status().as_u16();
                 // Record the negotiated upstream protocol for observability.
                 let upstream_protocol = protocol_label(res.version()).to_string();
-                let mut res_headers = crate::middleware::HeaderMap::new();
-                for (name, value) in res.headers().iter() {
-                    // append (not insert) so duplicate upstream headers such as
-                    // multiple Set-Cookie survive instead of collapsing to the last one.
-                    res_headers.append(name.to_string(), value.to_str().unwrap_or("").to_string());
-                }
+                let mut res_headers = crate::middleware::HeaderMap::from(res.headers());
 
                 let content_type = header_value(&res_headers, "content-type").unwrap_or_default();
                 strip_hop_by_hop_response_headers(&mut res_headers);
@@ -1392,23 +1391,7 @@ impl ProxyEngine {
                             .retain(|tag| tag != "streamed" && tag != BODY_RULES_SKIPPED);
                         return self.complete(res_ctx, start, terminal_guard).await;
                     }
-                    let status_code = StatusCode::from_u16(res_ctx.status)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    let mut builder = Response::builder().status(status_code);
-                    for (name, value) in &res_ctx.headers {
-                        builder = builder.header(name, value);
-                    }
-                    // This branch builds its own response directly rather than
-                    // via `response_builder()` (which every other response path
-                    // uses), so it was the one place that never advertised the
-                    // HTTP/3 listener - chunked/SSE responses never carried
-                    // `alt-svc`, meaning clients could never discover HTTP/3
-                    // for exactly the traffic most likely to be a long-lived
-                    // connection worth upgrading. Match `response_builder()`'s
-                    // behavior here too.
-                    if let Some(alt_svc) = self.alt_svc_header.get() {
-                        builder = builder.header("alt-svc", alt_svc);
-                    }
+                    let builder = self.response_builder(&res_ctx);
 
                     // Tee the streamed body into a capped buffer while relaying
                     // every byte to the client unmodified; only what's
@@ -1468,7 +1451,7 @@ impl ProxyEngine {
                             None => {
                                 let trailers = upstream.into_trailers();
                                 if !trailers.is_empty() {
-                                    yield Ok(Frame::trailers(to_http_trailers(&trailers)));
+                                    yield Ok(Frame::trailers(trailers.to_http()));
                                 }
                             }
                         }
@@ -1589,7 +1572,7 @@ impl ProxyEngine {
         let latency_ms = started_at.elapsed().as_millis() as u64;
         info!(
             method = %response.request_method,
-            uri = %response.request_uri,
+            uri = %loggable_url(&response.request_uri),
             status = response.status,
             latency_ms,
             "Request completed"
@@ -1738,10 +1721,7 @@ impl ProxyEngine {
                 let ttfb_ms = net_start.elapsed().as_millis() as u64;
                 let status = res.status().as_u16();
                 let upstream_protocol = protocol_label(res.version()).to_string();
-                let mut res_headers = crate::middleware::HeaderMap::new();
-                for (name, value) in res.headers().iter() {
-                    res_headers.append(name.to_string(), value.to_str().unwrap_or("").to_string());
-                }
+                let mut res_headers = crate::middleware::HeaderMap::from(res.headers());
                 strip_hop_by_hop_response_headers(&mut res_headers);
 
                 let mut res_ctx = ResponseContext {
@@ -1886,7 +1866,7 @@ impl ProxyEngine {
 
                 info!(
                     method = %req_method,
-                    uri = %req_uri,
+                    uri = %loggable_url(&req_uri),
                     status = res_ctx.status,
                     latency_ms = start.elapsed().as_millis(),
                     "Streaming request completed"
@@ -1953,7 +1933,7 @@ impl ProxyEngine {
                     match failure {
                         Some(error) => yield Err(error),
                         None if !trailers.is_empty() => {
-                            yield Ok(Frame::trailers(to_http_trailers(&trailers)));
+                            yield Ok(Frame::trailers(trailers.to_http()));
                         }
                         None => {}
                     }

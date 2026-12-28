@@ -632,9 +632,10 @@ fn extract_request_cookies(req: &RequestContext) -> Vec<HarCookie> {
 
 fn extract_response_cookies(res: &ResponseContext) -> Vec<HarCookie> {
     res.headers
-        .get("set-cookie")
-        .map(|v| v.split(';').next().map(parse_cookies).unwrap_or_default())
-        .unwrap_or_default()
+        .get_all("set-cookie")
+        .filter_map(|v| v.split(';').next())
+        .flat_map(parse_cookies)
+        .collect()
 }
 
 fn parse_cookies(s: &str) -> Vec<HarCookie> {

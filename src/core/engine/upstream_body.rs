@@ -74,10 +74,7 @@ impl UpstreamBody {
                 Ok(data) => return Ok(Some(data)),
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        for (name, value) in &trailers {
-                            let value = String::from_utf8_lossy(value.as_bytes());
-                            self.trailers.append(name.as_str(), value);
-                        }
+                        self.trailers = HeaderMap::from(&trailers);
                     }
                 }
             }
@@ -99,21 +96,10 @@ impl UpstreamBody {
     }
 }
 
-pub(super) fn to_http_trailers(trailers: &HeaderMap) -> axum::http::HeaderMap {
-    trailers
-        .iter()
-        .filter_map(|(name, value)| Some((name.parse().ok()?, value.parse().ok()?)))
-        .fold(axum::http::HeaderMap::new(), |mut map, (name, value)| {
-            let name: axum::http::HeaderName = name;
-            map.append(name, value);
-            map
-        })
-}
-
 pub(super) fn body_with_trailers(body: Bytes, trailers: &HeaderMap) -> Body {
     if trailers.is_empty() {
         return body.into();
     }
-    let trailers = std::future::ready(Some(Ok::<_, Infallible>(to_http_trailers(trailers))));
+    let trailers = std::future::ready(Some(Ok::<_, Infallible>(trailers.to_http())));
     Body::new(Full::new(body).with_trailers(trailers))
 }

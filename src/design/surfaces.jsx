@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon } = window;
+const { Icon, headerEntries, headersFromEntries } = window;
 /* Surfaces — Rules / Breakpoints / Inspectors / Root CA
    Activated via the left rail; each renders inside <main> instead of the
    sessions list/detail split. */
@@ -1634,7 +1634,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
       if (item && !editContexts[id]) {
         const ctx = item.context?.Request || item.context?.Response;
         if (ctx) {
-          const headersStr = Object.entries(ctx.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+          const headersStr = headerEntries(ctx.headers).map(([k, v]) => `${k}: ${v}`).join('\n');
           setEditContexts(prev2 => ({ ...prev2, [id]: { body: ctx.body || '', binary: !!ctx.body_encoding, headers: headersStr } }));
         }
       }
@@ -1687,12 +1687,11 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
       if (item && ec) {
         const isRequest = !!item.context?.Request;
         const origCtx = item.context?.Request || item.context?.Response || {};
-        const headersObj = {};
-        (ec.headers || '').split('\n').forEach(line => {
-          const colon = line.indexOf(':');
-          if (colon > 0) headersObj[line.slice(0, colon).trim()] = line.slice(colon + 1).trim();
-        });
-        const modCtx = { ...origCtx, body: ec.body, headers: headersObj };
+        const headers = (ec.headers || '').split('\n')
+          .map(line => [line, line.indexOf(':')])
+          .filter(([, colon]) => colon > 0)
+          .map(([line, colon]) => [line.slice(0, colon).trim(), line.slice(colon + 1).trim()]);
+        const modCtx = { ...origCtx, body: ec.body, headers: headersFromEntries(headers) };
         body = { action: 'modify', context: isRequest ? { Request: modCtx } : { Response: modCtx } };
       } else {
         body = { action: 'continue' };

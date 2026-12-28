@@ -442,12 +442,7 @@ fn ws_request_context(
     ws_downstream_protocol: Option<String>,
     upstream_scheme: &str,
 ) -> crate::middleware::RequestContext {
-    let mut req_headers_map = crate::middleware::HeaderMap::new();
-    for (k, v) in headers {
-        if let Ok(v) = v.to_str() {
-            req_headers_map.append(k.to_string(), v.to_string());
-        }
-    }
+    let req_headers_map = crate::middleware::HeaderMap::from(headers);
     crate::middleware::RequestContext {
         method: "WS".to_string(),
         uri: record_uri.to_string(),

@@ -23,5 +23,10 @@
     "name": "port is not a password",
     "input": "http://a.test:8080/x@y https://a.test/b:c@d",
     "expected": "http://a.test:8080/x@y https://a.test/b:c@d"
-  }
+  },
+  {"name": "private key and passphrase", "input": "{\"db_pwd\":\"abc123\",\"passphrase\":\"abc 123\",\"private_key\":\"abc123\"}", "expected": "{\n  \"db_pwd\": \"[redacted]\",\n  \"passphrase\": \"[redacted]\",\n  \"private_key\": \"[redacted]\"\n}"},
+  {"name": "XML password", "input": "<u:user id=\"1\"><name>dev</name><u:Password type=\"x\">abc123</u:Password><pwd><![CDATA[a<b]]></pwd></u:user>", "expected": "<u:user id=\"1\"><name>dev</name><u:Password type=\"x\">[redacted]</u:Password><pwd>[redacted]</pwd></u:user>"},
+  {"name": "token without a name", "input": "see eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln_-x, ok", "expected": "see [redacted], ok"},
+  {"name": "signed URL", "input": "https://x.test/cb?code=abc123&state=1&X-Amz-Signature=abc123&sig=a%2Fb#top", "expected": "https://x.test/cb?code=[redacted]&state=1&X-Amz-Signature=[redacted]&sig=[redacted]#top"},
+  {"name": "code outside a URL stays", "input": "{\"code\":404,\"signature\":\"fn(a)\"}", "expected": "{\n  \"code\": 404,\n  \"signature\": \"fn(a)\"\n}"}
 ]

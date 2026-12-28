@@ -131,7 +131,7 @@ impl Middleware for InspectionMiddleware {
                 // removed because it mis-attributed responses under concurrent
                 // same-URI requests; dropping the record is safer than corrupting one.
                 tracing::warn!(
-                    uri = %ctx.request_uri,
+                    uri = %crate::redaction::loggable_url(&ctx.request_uri),
                     "response has no session_id; skipping correlation"
                 );
                 None

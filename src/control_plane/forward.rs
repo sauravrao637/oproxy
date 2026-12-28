@@ -20,7 +20,7 @@ use crate::middleware::plugins::dns_override::overridden;
 use crate::middleware::plugins::grpc_inspector::{
     GrpcFrameSplitter, GrpcInspectorMiddleware, grpc_result,
 };
-use crate::middleware::{RequestContext, ResponseContext, header_value};
+use crate::middleware::{HeaderMap, RequestContext, ResponseContext, header_value};
 use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
 use crate::session::{InspectionMetrics, SessionSource, WsDirection, WsFrame};
 use crate::transport::websocket::open_websocket;
@@ -41,7 +41,7 @@ pub(super) struct ForwardReq {
     pub(super) method: String,
     pub(super) url: String,
     #[serde(default)]
-    pub(super) headers: HashMap<String, String>,
+    pub(super) headers: HeaderMap,
     #[serde(default)]
     pub(super) body: Option<String>,
     /// `base64` when `body` holds binary data, as in recorded sessions.
@@ -80,7 +80,7 @@ pub(super) enum ForwardKind {
 pub(super) struct ForwardResp {
     status: u16,
     status_text: String,
-    headers: HashMap<String, String>,
+    headers: HeaderMap,
     body: String,
     is_binary: bool,
     session_id: String,
@@ -107,7 +107,7 @@ struct ForwardProtocolResp {
 pub(super) struct ForwardWsReq {
     url: String,
     #[serde(default)]
-    headers: HashMap<String, String>,
+    headers: HeaderMap,
     #[serde(default)]
     frames: Vec<ForwardWsFrameReq>,
     #[serde(default)]
@@ -282,7 +282,7 @@ pub(super) async fn forward_http_exchange(
         },
         uri: display_uri.clone(),
         host: host.clone(),
-        headers: req.headers.clone().into(),
+        headers: req.headers.clone(),
         body: bytes::Bytes::from(body_bytes.clone()),
         downstream_protocol: Some(protocol_context.downstream.label().to_string()),
         protocol_context: Some(protocol_context),
@@ -323,11 +323,13 @@ pub(super) async fn forward_http_exchange(
             .await;
     }
     if is_grpc {
-        let call = GrpcInspectorMiddleware::describe_call(&display_uri, &body_bytes);
-        state
-            .api_handler
-            .session_manager
-            .update_inspector_data(&session_id, call.into());
+        let sessions = &state.api_handler.session_manager;
+        let mut call = GrpcInspectorMiddleware::describe_call(&display_uri, &body_bytes);
+        let messages = std::mem::take(&mut call.messages);
+        sessions.update_inspector_data(&session_id, call.into());
+        for message in messages {
+            sessions.append_grpc_message(&session_id, message);
+        }
     }
 
     // Run request middleware before resolving the destination unless the caller
@@ -424,15 +426,10 @@ pub(super) async fn forward_http_exchange(
             builder = builder.header(k, v);
         }
     }
-    if is_grpc
-        && !req
-            .headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("content-type"))
-    {
+    if is_grpc && !req.headers.contains_key("content-type") {
         builder = builder.header("content-type", "application/grpc+proto");
     }
-    if is_grpc && !req.headers.keys().any(|k| k.eq_ignore_ascii_case("te")) {
+    if is_grpc && !req.headers.contains_key("te") {
         // Servers reject calls from clients that do not announce this.
         builder = builder.header("te", "trailers");
     }
@@ -472,10 +469,7 @@ pub(super) async fn forward_http_exchange(
                 terminal_recording_pending: true,
                 ..Default::default()
             };
-            for (name, value) in &headers {
-                let value = value.to_str().unwrap_or("");
-                res_ctx.headers.append(name.as_str(), value);
-            }
+            res_ctx.headers = HeaderMap::from(&headers);
             let sessions = &state.api_handler.session_manager;
             if req.apply_proxy_rules {
                 let engine = &state.proxy_engine;
@@ -542,7 +536,7 @@ pub(super) async fn forward_http_exchange(
             Ok(ForwardResp {
                 status,
                 status_text,
-                headers: res_ctx.headers.into(),
+                headers: res_ctx.headers,
                 body,
                 is_binary,
                 session_id,
@@ -595,10 +589,7 @@ async fn short_circuit_to_forward_resp(
     response: axum::response::Response,
 ) -> ForwardResp {
     let status = response.status().as_u16();
-    let mut res_headers: HashMap<String, String> = HashMap::new();
-    for (k, v) in response.headers() {
-        res_headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
-    }
+    let res_headers = HeaderMap::from(response.headers());
     let content_type = res_headers.get("content-type").cloned().unwrap_or_default();
     let bytes = axum::body::to_bytes(response.into_body(), state.proxy_engine.max_body_bytes())
         .await
@@ -614,7 +605,7 @@ async fn short_circuit_to_forward_resp(
 
     let res_ctx = ResponseContext {
         status,
-        headers: res_headers.clone().into(),
+        headers: res_headers.clone(),
         body: bytes.clone(),
         request_uri: display_uri,
         session_id: Some(session_id.to_string()),
@@ -759,7 +750,7 @@ async fn prepare_websocket_forward(
         method: "WS".to_string(),
         uri: req.url.clone(),
         host,
-        headers: headers.clone().into(),
+        headers: headers.clone(),
         body: bytes::Bytes::new(),
         connection_id: Some(session_id.clone()),
         stream_id: Some(1),
@@ -789,10 +780,10 @@ async fn prepare_websocket_forward(
         if is_ws_forward_header(&name)
             && let (Ok(name), Ok(value)) = (
                 axum::http::HeaderName::from_bytes(name.as_bytes()),
-                axum::http::HeaderValue::from_str(&value),
+                axum::http::HeaderValue::from_bytes(value.as_bytes()),
             )
         {
-            request.headers_mut().insert(name, value);
+            request.headers_mut().append(name, value);
         }
     }
 

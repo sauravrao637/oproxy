@@ -986,7 +986,7 @@ async fn execute_forward_action(
             kind,
             method: req.method,
             url: req.url,
-            headers: req.headers,
+            headers: req.headers.into(),
             body: req.body,
             body_encoding: None,
             note: None,

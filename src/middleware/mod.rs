@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -47,7 +48,28 @@ const MAX_FLOW_SUMMARY_CHARS: usize = 200;
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeaderMap {
-    entries: Vec<(String, String)>,
+    entries: Vec<Header>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// One entry of a [`HeaderMap`].
+pub struct Header {
+    name: String,
+    value: String,
+    /// The bytes as received, when they are not UTF-8. `value` then shows them
+    /// as Latin-1.
+    raw: Option<Bytes>,
+}
+
+impl Header {
+    fn new(name: String, value: String) -> Self {
+        let raw = None;
+        Self { name, value, raw }
+    }
+
+    fn pair(&self) -> (&String, &String) {
+        (&self.name, &self.value)
+    }
 }
 
 impl HeaderMap {
@@ -59,8 +81,8 @@ impl HeaderMap {
     pub fn get(&self, key: &str) -> Option<&String> {
         self.entries
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v)
+            .find(|header| header.name.eq_ignore_ascii_case(key))
+            .map(|header| &header.value)
     }
 
     /// All values for `key` (case-insensitive), in insertion order.
@@ -68,8 +90,8 @@ impl HeaderMap {
         let k = key.to_ascii_lowercase();
         self.entries
             .iter()
-            .filter(move |(n, _)| *n == k)
-            .map(|(_, v)| v)
+            .filter(move |header| header.name == k)
+            .map(|header| &header.value)
     }
 
     /// Replace every existing value for `key` with a single `value`
@@ -77,41 +99,58 @@ impl HeaderMap {
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) -> Option<String> {
         let k = key.into().to_ascii_lowercase();
         let prev = self.remove(&k);
-        self.entries.push((k, value.into()));
+        self.append(k, value);
         prev
     }
 
     /// Append a value for `key` without disturbing existing entries — this is
     /// what preserves multi-valued headers such as `Set-Cookie`.
     pub fn append(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.entries
-            .push((key.into().to_ascii_lowercase(), value.into()));
+        let name = key.into().to_ascii_lowercase();
+        self.entries.push(Header::new(name, value.into()));
+    }
+
+    /// Append a value exactly as received. Headers may hold any bytes, and
+    /// [`to_http`](Self::to_http) returns them unless something changed them.
+    pub fn append_bytes(&mut self, key: &str, value: &[u8]) {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.append(key, text),
+            Err(_) => self.entries.push(Header {
+                name: key.to_ascii_lowercase(),
+                value: value.iter().copied().map(char::from).collect(),
+                raw: Some(Bytes::copy_from_slice(value)),
+            }),
+        }
+    }
+
+    /// The headers as they go over the wire, without those that are not valid.
+    pub fn to_http(&self) -> axum::http::HeaderMap {
+        let mut out = axum::http::HeaderMap::new();
+        for header in &self.entries {
+            let value = header.raw.as_deref().unwrap_or(header.value.as_bytes());
+            if let (Ok(name), Ok(value)) = (
+                axum::http::HeaderName::from_bytes(header.name.as_bytes()),
+                axum::http::HeaderValue::from_bytes(value),
+            ) {
+                out.append(name, value);
+            }
+        }
+        out
     }
 
     /// Remove all entries for `key`, returning the first removed value.
     pub fn remove(&mut self, key: &str) -> Option<String> {
-        let mut removed = None;
-        self.entries.retain(|(n, v)| {
-            if n.eq_ignore_ascii_case(key) {
-                if removed.is_none() {
-                    removed = Some(v.clone());
-                }
-                false
-            } else {
-                true
-            }
-        });
-        removed
+        let first = self.get(key).cloned();
+        self.retain(|name, _| !name.eq_ignore_ascii_case(key));
+        first
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(key))
+        self.get(key).is_some()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
-        self.entries.iter().map(|(n, v)| (n, v))
+        self.into_iter()
     }
 
     pub fn len(&self) -> usize {
@@ -124,28 +163,25 @@ impl HeaderMap {
 
     /// Retain only entries for which `f(name, value)` returns true.
     pub fn retain(&mut self, mut f: impl FnMut(&str, &str) -> bool) {
-        self.entries.retain(|(n, v)| f(n, v));
+        self.entries.retain(|header| f(&header.name, &header.value));
     }
 }
 
-/// Applies an edited copy of a message to the original.
-///
-/// Scripts and breakpoints edit a flat copy in which repeated headers collapse
-/// to one, so headers they left alone keep all their values, such as several
-/// `Set-Cookie`. A new body corrects the declared length.
+/// Applies an edited copy of a message to the original. Headers left alone keep
+/// the bytes they arrived with, and a new body corrects the declared length.
 pub(crate) fn apply_message_edits(
     headers: &mut HeaderMap,
     body: &mut Bytes,
     edited_headers: HeaderMap,
     edited_body: Bytes,
 ) {
-    let original: HashMap<String, String> = headers.clone().into();
     headers.retain(|name, _| edited_headers.contains_key(name));
-    for (name, value) in edited_headers {
-        if original.get(&name) != Some(&value) {
-            headers.insert(name, value);
-        }
+    let mut changed = edited_headers.clone();
+    changed.retain(|name, _| !headers.get_all(name).eq(edited_headers.get_all(name)));
+    for (name, _) in &changed {
+        headers.remove(name);
     }
+    headers.extend(changed);
     if *body != edited_body {
         *body = edited_body;
         if headers.contains_key("content-length") {
@@ -154,31 +190,39 @@ pub(crate) fn apply_message_edits(
     }
 }
 
+impl From<&axum::http::HeaderMap> for HeaderMap {
+    fn from(headers: &axum::http::HeaderMap) -> Self {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append_bytes(name.as_str(), value.as_bytes());
+        }
+        map
+    }
+}
+
 impl<'a> IntoIterator for &'a HeaderMap {
     type Item = (&'a String, &'a String);
-    type IntoIter = std::iter::Map<
-        std::slice::Iter<'a, (String, String)>,
-        fn(&'a (String, String)) -> (&'a String, &'a String),
-    >;
+    type IntoIter =
+        std::iter::Map<std::slice::Iter<'a, Header>, fn(&'a Header) -> (&'a String, &'a String)>;
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter().map(|(n, v)| (n, v))
+        self.entries.iter().map(Header::pair)
     }
 }
 
 impl IntoIterator for HeaderMap {
     type Item = (String, String);
-    type IntoIter = std::vec::IntoIter<(String, String)>;
+    type IntoIter = std::iter::Map<std::vec::IntoIter<Header>, fn(Header) -> (String, String)>;
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
+        self.entries
+            .into_iter()
+            .map(|header| (header.name, header.value))
     }
 }
 
 impl FromIterator<(String, String)> for HeaderMap {
     fn from_iter<T: IntoIterator<Item = (String, String)>>(iter: T) -> Self {
         let mut map = HeaderMap::new();
-        for (k, v) in iter {
-            map.append(k, v);
-        }
+        map.extend(iter);
         map
     }
 }
@@ -198,31 +242,53 @@ impl From<HashMap<String, String>> for HeaderMap {
 }
 
 impl From<HeaderMap> for HashMap<String, String> {
-    /// Collapses duplicate field names (last value wins). Used at the
-    /// serialization/export boundary where a JSON object cannot hold duplicates.
+    /// Collapses duplicate field names (last value wins), for consumers that
+    /// need exactly one value per name, such as Lua scripts.
     fn from(headers: HeaderMap) -> Self {
-        headers.entries.into_iter().collect()
+        headers.into_iter().collect()
     }
 }
 
+/// The value or values of one header in JSON. Only repeated headers are lists,
+/// as older recordings and most clients expect plain strings.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HeaderValues {
+    One(String),
+    Many(Vec<String>),
+}
+
 impl Serialize for HeaderMap {
-    /// Serialized as a JSON object for backward compatibility with stored
-    /// sessions/exports. A JSON object cannot hold duplicate keys, so duplicate
-    /// field names collapse (last value wins) — multi-value preservation lives in
-    /// the live proxy path, not the persisted representation.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let map: HashMap<&str, &str> = self
-            .entries
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        serializer.collect_map(map)
+        let mut map = serializer.serialize_map(None)?;
+        for (index, header) in self.entries.iter().enumerate() {
+            let name = &header.name;
+            if self.entries[..index].iter().any(|h| h.name == *name) {
+                continue;
+            }
+            let values: Vec<_> = self.get_all(name).collect();
+            match values[..] {
+                [value] => map.serialize_entry(name, value)?,
+                _ => map.serialize_entry(name, &values)?,
+            }
+        }
+        map.end()
     }
 }
 
 impl<'de> Deserialize<'de> for HeaderMap {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(HashMap::<String, String>::deserialize(deserializer)?.into())
+        let mut headers = HeaderMap::new();
+        for (name, values) in indexmap::IndexMap::<String, HeaderValues>::deserialize(deserializer)?
+        {
+            match values {
+                HeaderValues::One(value) => headers.append(name, value),
+                HeaderValues::Many(values) => {
+                    headers.extend(values.into_iter().map(|value| (name.clone(), value)));
+                }
+            }
+        }
+        Ok(headers)
     }
 }
 
@@ -546,7 +612,7 @@ fn truncate_flow_event(event: RequestFlowEvent) -> RequestFlowEvent {
 struct RequestContextWire {
     method: String,
     uri: String,
-    headers: HashMap<String, String>,
+    headers: HeaderMap,
     body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_encoding: Option<String>,
@@ -564,7 +630,7 @@ impl From<RequestContext> for RequestContextWire {
             body,
             body_encoding,
             host: ctx.host,
-            headers: ctx.headers.into(),
+            headers: ctx.headers,
             remote_addr: ctx.remote_addr,
         }
     }
@@ -577,7 +643,7 @@ impl TryFrom<RequestContextWire> for RequestContext {
         Ok(RequestContext {
             method: wire.method,
             uri: wire.uri,
-            headers: wire.headers.into(),
+            headers: wire.headers,
             body: body::decode(wire.body, wire.body_encoding.as_deref())?,
             host: wire.host,
             remote_addr: wire.remote_addr,
@@ -589,7 +655,7 @@ impl TryFrom<RequestContextWire> for RequestContext {
 #[derive(Serialize, Deserialize)]
 struct ResponseContextWire {
     status: u16,
-    headers: HashMap<String, String>,
+    headers: HeaderMap,
     body: String,
     /// Encoding of retained bytes, independent of the original HTTP headers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -608,7 +674,7 @@ impl From<ResponseContext> for ResponseContextWire {
         let (body, body_encoding) = body::encode(&ctx.body, &ctx.headers);
         ResponseContextWire {
             status: ctx.status,
-            headers: ctx.headers.into(),
+            headers: ctx.headers,
             body,
             body_encoding,
             request_uri: ctx.request_uri,
@@ -623,7 +689,7 @@ impl TryFrom<ResponseContextWire> for ResponseContext {
     type Error = String;
 
     fn try_from(wire: ResponseContextWire) -> Result<Self, Self::Error> {
-        let headers: HeaderMap = wire.headers.into();
+        let headers = wire.headers;
         let body = match wire.body_encoding.as_deref() {
             // Records from before the marker existed hold binary types as base64.
             None if is_binary_content_type(&content_type_of(&headers)) => {
@@ -886,3 +952,46 @@ pub(crate) mod body;
 pub mod chain;
 pub mod matcher;
 pub mod plugins;
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn json_lists_only_repeated_headers_and_reads_both_forms() {
+        let json = r#"{"x-b":"1","set-cookie":["a=1","b=2"],"x-a":"2"}"#;
+        let headers: HeaderMap = serde_json::from_str(json).unwrap();
+        assert_eq!(headers.len(), 4);
+        assert_eq!(serde_json::to_string(&headers).unwrap(), json);
+    }
+
+    #[test]
+    fn values_that_are_not_utf8_leave_as_they_came() {
+        let mut headers = HeaderMap::new();
+        headers.append_bytes("x-latin", b"caf\xe9");
+        headers.append_bytes("x-utf8", "café".as_bytes());
+        assert_eq!(headers.get("x-latin").unwrap(), "café");
+
+        let edited: HeaderMap =
+            serde_json::from_value(serde_json::to_value(&headers).unwrap()).unwrap();
+        apply_message_edits(&mut headers, &mut Bytes::new(), edited, Bytes::new());
+        let sent = headers.to_http();
+        assert_eq!(sent["x-latin"].as_bytes(), b"caf\xe9");
+        assert_eq!(sent["x-utf8"].as_bytes(), "café".as_bytes());
+
+        headers.insert("x-latin", "thé");
+        assert_eq!(headers.to_http()["x-latin"].as_bytes(), "thé".as_bytes());
+    }
+
+    #[test]
+    fn removing_one_of_several_values_keeps_the_rest() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [("set-cookie", "a=1"), ("set-cookie", "b=2"), ("x", "1")] {
+            headers.append(name, value);
+        }
+        let edited = serde_json::from_str(r#"{"set-cookie":"b=2","x":"1"}"#).unwrap();
+        apply_message_edits(&mut headers, &mut Bytes::new(), edited, Bytes::new());
+        assert_eq!(headers.get_all("set-cookie").collect::<Vec<_>>(), ["b=2"]);
+        assert_eq!(headers.len(), 2);
+    }
+}

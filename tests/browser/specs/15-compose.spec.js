@@ -265,7 +265,7 @@ test.describe('Compose', () => {
   });
 
   test('fixture grpc mode records real unary message events', async ({ page, request }) => {
-    test.skip(!fixtureE2E, 'Set OPROXY_FIXTURE_E2E=1 and start docker compose --profile fixtures.');
+    test.skip(!fixtureE2E, 'Set OPROXY_FIXTURE_E2E=1 and OPROXY_INSECURE_UPSTREAM=1 (its certificate is self-signed), and start docker compose --profile fixtures.');
     await request.delete('/admin/sessions');
 
     const protobufEchoRequest = '\x0a\x0cfixture-grpc';
@@ -273,12 +273,13 @@ test.describe('Compose', () => {
     await page.getByRole('button', { name: 'gRPC' }).click();
     await page.locator('.cmp-url').fill(fixtureGrpcUrl);
     await page.locator('.cmp-body-ta').evaluate((textarea, value) => {
-      textarea.value = value;
+      // React ignores a value set through the element itself.
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value);
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }, protobufEchoRequest);
     await page.getByRole('button', { name: /Send/ }).click();
 
-    await expect(page.locator('.cmp-response')).toContainText('200 OK');
+    await expect(page.locator('.cmp-response')).toContainText('gRPC OK (0)');
     await page.getByRole('button', { name: 'timing', exact: true }).click();
     await expect(page.locator('.cmp-response')).toContainText('grpc');
     await expect(page.locator('.cmp-response')).toContainText('stream_messages');
