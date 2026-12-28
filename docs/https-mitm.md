@@ -39,6 +39,25 @@ Use it with curl:
 curl --cacert oproxy-ca.crt -x http://127.0.0.1:8080 https://example.com
 ```
 
+Other clients need the proxy and the CA too. `tests/client_tests.py` tries these settings on
+Linux with every client below:
+
+| Client | Proxy | Trust |
+|---|---|---|
+| curl | `https_proxy` | `CURL_CA_BUNDLE` |
+| Python Requests | `https_proxy` | `REQUESTS_CA_BUNDLE` |
+| Python HTTPX, Go | `https_proxy` | `SSL_CERT_FILE` |
+| Node.js 24+ `fetch` | `https_proxy` and `NODE_USE_ENV_PROXY=1` | `NODE_EXTRA_CA_CERTS` |
+| Java | `-Dhttps.proxyHost`, `-Dhttps.proxyPort` | `-Djavax.net.ssl.trustStore` and `-Djavax.net.ssl.trustStorePassword` |
+
+For Java, first make a trust store:
+
+```bash
+keytool -importcert -noprompt -alias oproxy -file oproxy-ca.crt -keystore oproxy.p12 -storepass changeit
+```
+
+Set `http_proxy`, or `-Dhttp.proxyHost` and `-Dhttp.proxyPort`, for `http://` URLs. Node.js
+sends those through a `CONNECT` tunnel, which oproxy passes on without showing what is inside.
 
 ## Limitations
 

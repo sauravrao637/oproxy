@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust-ui-browser:
+  rust-ui-qa:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -71,13 +71,53 @@ jobs:
       - name: Dependency audit
         run: cargo audit
 
-      # TODO saurav enable when ready
-      # - name: Browser smoke tests
-      #   working-directory: tests/browser
-      #   run: |
-      #     npm ci
-      #     npx playwright install --with-deps chromium
-      #     npm test -- specs/00-beta-smoke.spec.js specs/10-ssl.spec.js
+  browser:
+    name: Browser (${{ matrix.shard }}/3)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: browser
+
+      - name: Build
+        run: cargo build
+
+      - name: Browser tests
+        working-directory: tests/browser
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm test -- --shard=${{ matrix.shard }}/3
+
+      - name: Keep the report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-report-${{ matrix.shard }}
+          path: tests/browser/report
+
+  fuzz:
+    uses: ./.github/workflows/fuzz.yaml
+    with:
+      seconds: 60
 
   # Doubles as the fresh-clone check: there is no UI step on purpose, because
   # `cargo test` alone has to build everything.
@@ -111,3 +151,14 @@ jobs:
         run: cargo test --locked --all-features
         env:
           RUSTFLAGS: -D warnings
+
+  # The one check to require before merging, whatever the jobs above are called.
+  passed:
+    name: All checks passed
+    if: always()
+    needs: [rust-ui-qa, browser, fuzz, other-platforms]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Look for a job that did not succeed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1

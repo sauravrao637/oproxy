@@ -1,4 +1,4 @@
-.PHONY: help setup fmt build build-release ui check-dist audit test test-rust test-ui test-qa lint check clean soak-test
+.PHONY: help setup fmt build build-release ui check-dist audit test test-rust test-ui test-qa test-clients fuzz lint check clean soak-test
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
@@ -50,6 +50,17 @@ test-ui: ## Run Playwright browser tests (builds debug binary first)
 	@echo "Running Playwright tests..."
 	npm --prefix tests/browser ci
 	npm --prefix tests/browser test
+
+test-clients: ## Send traffic with curl, Python, Node, Java, Go and browsers (Linux)
+	cargo build
+	python tests/client_tests.py
+
+FUZZ_SECONDS ?= 60
+fuzz: ## Fuzz the parsers for FUZZ_SECONDS each (Linux; needs nightly Rust and cargo-fuzz)
+	mkdir -p fuzz/corpus
+	cp -r fuzz/seeds/. fuzz/corpus
+	cargo +nightly fuzz build
+	cargo +nightly fuzz list | xargs -P 4 -I{} cargo +nightly fuzz run {} -- -max_total_time=$(FUZZ_SECONDS) -timeout=10
 
 lint: ## Run Clippy (warnings as errors)
 	cargo clippy --all-targets --all-features -- -D warnings
