@@ -26,7 +26,8 @@ const statusBucket = (s) => {
 // Compact label for the negotiated wire protocol, e.g. "HTTP/2" → "H2".
 const protoShort = (p) => {
   if (!p) return '—';
-  if (p === 'HTTP/1.1' || p === 'HTTP/1.0') return '1.1';
+  if (p === 'HTTP/1.1') return '1.1';
+  if (p === 'HTTP/1.0') return '1.0';
   if (p === 'HTTP/2') return 'H2';
   if (p === 'HTTP/3') return 'H3';
   if (p === 'SOCKS5') return 'SOCKS';
@@ -53,22 +54,23 @@ const appBucket = (p) => {
   if (p === 'Tunnel') return 'socks';
   return 'other';
 };
-const contentLabel = (value) => {
-  const v = String(value || 'http').toLowerCase();
-  if (v === 'ws') return 'FRAMES';
-  if (v === 'grpc') return 'PROTO';
-  if (v === 'pending') return '—';
-  if (v === 'tunnel') return 'BYTES';
-  return v.toUpperCase();
+const contentLabel = (type) => {
+  const names = { ws: 'FRAMES', grpc: 'PROTO', tunnel: 'BYTES', none: '—', pending: '—' };
+  return names[type] || type.toUpperCase();
 };
+/** What the status colours go by. */
+const statusTone = (s) => (s.paused ? 'bp' : s.grpcFailure ? '5' : statusBucket(s.status));
+const grpcTitle = (s) => s.grpcFailure && `gRPC ${window.redactText(s.grpcFailure)}`;
+const statusLabel = (s) => (s.paused ? '⏸' : s.pending ? '···' : s.status || '—');
 
 window.fmtBytes = fmtBytes;
 window.fmtMs = fmtMs;
 window.fmtTime = fmtTime;
 window.statusBucket = statusBucket;
+window.statusTone = statusTone;
 window.protoShort = protoShort;
 
-const PHASES = ['dns', 'tcp', 'tls', 'ttfb', 'body'];
+const PHASES = ['held', 'dns', 'tcp', 'tls', 'wait', 'body'];
 
 function MiniWaterfall({ timing, max }) {
   // Times that were not measured are missing.
@@ -334,8 +336,8 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                 )}
                 <td><span className="cell-method" data-m={s.displayMethod || s.method}>{s.displayMethod || s.method}</span></td>
                 <td>
-                  <span className="cell-status" data-c={s.paused ? 'bp' : bucket}>
-                    {s.paused ? '⏸' : s.pending ? '···' : (s.status || '—')}
+                  <span className="cell-status" data-c={statusTone(s)} title={grpcTitle(s)}>
+                    {statusLabel(s)}
                   </span>
                 </td>
                 <td className="cell-host" title={s.host}>{s.host}</td>
@@ -358,7 +360,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                   {(s.paused || s.pending) ? <span className="dim">—</span>
                     : <span className="proto-badge" data-proto={protoBucket(s.wireProtocol)} title={s.wireProtocol}>{protoShort(s.wireProtocol)}</span>}
                 </td>
-                <td className="cell-type">{contentLabel(s.type)}</td>
+                <td className="cell-type" title={contentLabel(s.type)}>{contentLabel(s.type)}</td>
                 <td className="cell-type" title={s.sourceLabel}>{s.sourceLabel}</td>
                 <td><span className={'tls-cell ' + tls}>{tls === 'ok' ? '🔒' : tls === 'tunnel' ? '⇿' : '○'}</span></td>
                 <td className="cell-num">{fmtBytes(shownSize(s))}</td>
@@ -480,7 +482,7 @@ function StructureView({ sessions, selectedId, onSelect, emptyState, sessionActi
                                 }}>
                         <span className="cell-method" data-m={s.displayMethod}>{s.displayMethod}</span>
                         <span className="path">{s.shownPath}{s.shownQuery && <span className="dim">{s.shownQuery}</span>}</span>
-                        <span className="status cell-status" data-c={s.paused ? 'bp' : statusBucket(s.status)}>{s.paused ? '⏸' : s.pending ? '···' : (s.status || '—')}</span>
+                        <span className="status cell-status" data-c={statusTone(s)} title={grpcTitle(s)}>{statusLabel(s)}</span>
                       </TreeNode>
                     ))}
                   </React.Fragment>

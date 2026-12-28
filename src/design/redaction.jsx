@@ -1,7 +1,7 @@
 // Hides credentials in the redacted view. Exports apply the same rules in
 // `src/redaction.rs`; `tests/redaction-cases.json` keeps them in step.
 
-const REDACTED = '••••••';
+const REDACTED = '[redacted]';
 
 // `key=value` or `key: value` in free text, for the keys isSensitiveKey accepts.
 // An unquoted value runs to the end of the line or form field, so it may hide

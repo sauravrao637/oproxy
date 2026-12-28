@@ -31,6 +31,7 @@ test.describe('Session list', () => {
       { id: 'b', method: 'POST', uri: 'http://web.test/login', host: 'web.test' },
     ]);
     await page.goto('/');
+    await expect(rows(page)).toHaveCount(2);
     const search = page.getByLabel('Filter requests');
     for (const [query, path] of [['404', '/users'], ['post', '/login'], ['mitm', '/users'], ['Status:4xx', '/users'], ['HOST:web', '/login']]) {
       await search.fill(query);

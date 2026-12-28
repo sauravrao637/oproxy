@@ -179,6 +179,7 @@ impl BodyObserver for InspectionObserver {
         res_ctx.push_flow(end_of_response(&end.error, res_ctx.status, start));
         let request_seen = self.request_byte_count as usize;
         let response_seen = self.byte_count as usize;
+        let mut response_size = response_seen;
         if response_seen == res_ctx.body.len() {
             // The tag warns that the capture is partial and that rules could not act
             // on it. Neither holds for a complete gRPC call.
@@ -187,11 +188,12 @@ impl BodyObserver for InspectionObserver {
             }
             // People want to read the body; the client got it as the server sent it.
             SentBody::decode(&mut res_ctx, self.body_limit);
+            response_size = res_ctx.body.len();
         }
         let sizes = BodySizes {
             // Otherwise the engine held the body, and has recorded it.
             request: (request_seen > 0).then_some(request_seen),
-            response: Some(response_seen),
+            response: Some(response_size),
         };
         self.session_manager.finish_exchange(res_ctx, sizes).await;
     }

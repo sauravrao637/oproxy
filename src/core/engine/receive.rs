@@ -107,7 +107,10 @@ impl ProxyEngine {
         head.push_flow(RequestFlowEvent::RequestReceived {
             method: head.method.clone(),
             host: head.host.clone(),
-            path: head.uri.clone(),
+            path: uri
+                .path_and_query()
+                .map_or("/", |path| path.as_str())
+                .to_string(),
         });
         head
     }

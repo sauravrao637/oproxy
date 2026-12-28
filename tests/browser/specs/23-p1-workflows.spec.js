@@ -73,7 +73,7 @@ test.describe('P1 developer workflows', () => {
 
     await page.getByRole('button', { name: 'Request' }).click();
     await expect(page.locator('.detail-panel')).not.toContainText('secret-token');
-    await expect(page.locator('.detail-panel')).toContainText('••••••');
+    await expect(page.locator('.detail-panel')).toContainText('[redacted]');
 
     await page.getByRole('button', { name: 'Raw', exact: true }).click();
     await page.getByRole('button', { name: 'Show raw' }).click();

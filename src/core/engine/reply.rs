@@ -230,10 +230,6 @@ impl ProxyEngine {
         let mut reply = Response::new(body_with_trailers(response.body, &response.trailers));
         *reply.status_mut() = status;
         *reply.headers_mut() = response.headers.to_http();
-        let alt_svc = self.alt_svc_header.get();
-        if let Some(alt_svc) = alt_svc.and_then(|value| value.parse().ok()) {
-            reply.headers_mut().append("alt-svc", alt_svc);
-        }
         reply
     }
 }

@@ -269,8 +269,15 @@ impl ProxyEngine {
             let message = "CONNECT should be handled upstream";
             return (StatusCode::BAD_GATEWAY, message).into_response();
         }
+        // A client that uses oproxy as its proxy would look for HTTP/3 at the server.
+        let direct = destination.is_none() && request.uri().scheme().is_none();
         let reply = self.pass_on(request, destination).await;
-        reply.unwrap_or_else(IntoResponse::into_response)
+        let mut reply = reply.unwrap_or_else(IntoResponse::into_response);
+        let alt_svc = self.alt_svc_header.get().filter(|_| direct);
+        if let Some(alt_svc) = alt_svc.and_then(|value| value.parse().ok()) {
+            reply.headers_mut().append("alt-svc", alt_svc);
+        }
+        reply
     }
 
     async fn pass_on(

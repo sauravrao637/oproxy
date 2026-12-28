@@ -4,7 +4,7 @@ const {
   Icon, SessionsTable, DetailPanel, RulesSurface, BreakpointsSurface,
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
-  isReplayableHeader, curlCommand, websocatCommand, copyText, decodeTextCapture, openInCompose,
+  grpcResult, isReplayableHeader, curlCommand, websocatCommand, copyText, decodeTextCapture, openInCompose,
   SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
@@ -131,32 +131,24 @@ function sourceLabel(value) {
 const SESSION_LIST_LIMIT = 10000;
 const SESSION_RENDER_PAGE_SIZE = 250;
 
-const STATUS_TEXT = {
-  0: 'Pending',
-  101: 'Switching Protocols',
-  200: 'OK',
-  201: 'Created',
-  204: 'No Content',
-  206: 'Partial Content',
-  301: 'Moved Permanently',
-  302: 'Found',
-  304: 'Not Modified',
-  400: 'Bad Request',
-  401: 'Unauthorized',
-  403: 'Forbidden',
-  404: 'Not Found',
-  402: 'Payment Required',
-  408: 'Timeout',
-  409: 'Conflict',
-  410: 'Gone',
-  413: 'Payload Too Large',
-  422: 'Unprocessable Content',
-  429: 'Too Many Requests',
-  500: 'Internal Server Error',
-  502: 'Bad Gateway',
-  503: 'Service Unavailable',
-  504: 'Gateway Timeout',
-};
+/** What the Content column calls a media type. The first match counts. */
+const CONTENT_TYPES = [
+  [/json/, 'json'],
+  [/html/, 'html'],
+  [/javascript|ecmascript/, 'js'],
+  [/css/, 'css'],
+  [/^image\//, 'image'],
+  [/font/, 'font'],
+  [/^video\//, 'video'],
+  [/^audio\//, 'audio'],
+  [/event-stream/, 'sse'],
+  [/xml/, 'xml'],
+  [/protobuf/, 'protobuf'],
+  [/form/, 'form'],
+  [/zip|x-tar|compressed/, 'archive'],
+  [/octet-stream/, 'binary'],
+  [/^text\//, 'text'],
+];
 
 function inferType(exchange) {
   if (exchange.request?.method === 'WS') return 'ws';
@@ -168,15 +160,8 @@ function inferType(exchange) {
   const mime = (headerValues(headers, 'content-type')[0] || '').split(';')[0].trim().toLowerCase();
   if (exchange.inspector_data?.graphql) return 'graphql';
   if (exchange.inspector_data?.grpc) return 'grpc';
-  if (mime.includes('json')) return 'json';
-  if (mime.includes('html')) return 'html';
-  if (mime.includes('javascript')) return 'js';
-  if (mime.includes('css')) return 'css';
-  if (mime.startsWith('image/')) return 'image';
-  if (mime.includes('event-stream')) return 'sse';
-  if (mime.includes('xml')) return 'xml';
-  if (mime.startsWith('text/')) return 'text';
-  return exchange.response ? 'http' : 'pending';
+  if (!mime) return exchange.response ? 'none' : 'pending';
+  return CONTENT_TYPES.find(([pattern]) => pattern.test(mime))?.[1] || mime.split('/').pop().replace(/^x-/, '');
 }
 
 function protocolIdentity(exchange, inferredType, parts) {
@@ -190,7 +175,9 @@ function protocolIdentity(exchange, inferredType, parts) {
   const method = String(req.method || '').toUpperCase();
   const type = protocolToken(inferredType);
 
-  const wireProtocol = protocolLabel(ctx?.downstream || downstream || metrics.protocol || req.version || 'HTTP/1.1') || 'HTTP/1.1';
+  // The context does not tell the two versions of HTTP/1 apart.
+  const version = protocolToken(downstream) === 'http10' ? downstream : ctx?.downstream;
+  const wireProtocol = protocolLabel(version || downstream || metrics.protocol || req.version || 'HTTP/1.1') || 'HTTP/1.1';
   const appProtocol = app === 'grpc' || type === 'grpc'
     ? 'gRPC'
     : (wire === 'websocket' || bodyMode === 'frames' || method === 'WS')
@@ -270,9 +257,6 @@ function normalizeInspectorData(data) {
       type: data.graphql.operation_type || 'unknown',
       operation: data.graphql.operation_name || '(anonymous)',
       variables: data.graphql.variables || {},
-      fields: data.graphql.variables && typeof data.graphql.variables === 'object'
-        ? Object.keys(data.graphql.variables).length
-        : 0,
     };
   }
   if (data.grpc) {
@@ -294,6 +278,13 @@ function normalizeInspectorData(data) {
   return null;
 }
 
+/** How the time of an exchange was spent, in parts that add up to all of it. */
+function phasesOf(metrics) {
+  const { dns_ms: dns, tcp_connect_ms: tcp, tls_ms: tls, latency_ms: total = 0 } = metrics;
+  const firstByte = metrics.ttfb_ms ?? total;
+  const body = metrics.body_ms ?? Math.max(0, total - firstByte);
+  const setup = (dns || 0) + (tcp || 0) + (tls || 0);
+  return { held: Math.max(0, total - firstByte - body), dns, tcp, tls, wait: Math.max(0, firstByte - setup), body };
 }
 
 function adaptExchange(exchange, idx) {
@@ -308,8 +299,6 @@ function adaptExchange(exchange, idx) {
   const reqText = decodeTextCapture(req, reqContentType);
   const resText = decodeTextCapture(res, resContentType);
   const status = metrics.status_code || res?.status || 0;
-  const ttfb = metrics.ttfb_ms ?? metrics.latency_ms ?? 0;
-  const body = metrics.body_ms ?? Math.max(0, (metrics.latency_ms || 0) - ttfb);
   const inferredType = inferType(exchange);
   const protocol = protocolIdentity(exchange, inferredType, parts);
   const tags = [
@@ -320,14 +309,21 @@ function adaptExchange(exchange, idx) {
     protocol.protoBucket === 'ws' ? 'ws' : null,
     parts.scheme === 'https' ? 'mitm' : null,
   ].filter(Boolean);
+  const ts = Date.parse(exchange.timestamp || exchange.updated_at || new Date().toISOString());
+  const wsFrames = exchange.ws_frames || [];
+  const isWs = protocol.appBucket === 'ws';
+  const frameBytes = direction => wsFrames.reduce((sum, f) => sum + (f.direction === direction ? f.payload_len : 0), 0);
+  // A socket is open for as long as its frames show.
+  const total = Math.max(metrics.latency_ms || 0, isWs && wsFrames.length > 0 ? Date.parse(wsFrames.at(-1).timestamp) - ts : 0);
+  const grpc = exchange.inspector_data?.grpc;
   return {
     id: exchange.id || `live_${idx}`,
     idx: idx + 1,
-    ts: Date.parse(exchange.timestamp || exchange.updated_at || new Date().toISOString()),
+    ts,
     scheme: parts.scheme,
     url: parts.url,
     method: (req.method || 'GET').toUpperCase(),
-    displayMethod: protocol.appBucket === 'ws' ? 'GET' : (req.method || 'GET').toUpperCase(),
+    displayMethod: isWs ? 'GET' : (req.method || 'GET').toUpperCase(),
     host: parts.host,
     path: parts.path,
     query: parts.query,
@@ -336,13 +332,20 @@ function adaptExchange(exchange, idx) {
     shownPath: redactText(parts.path),
     shownQuery: redactText(parts.query),
     status,
-    statusText: STATUS_TEXT[status] || '',
+    // A failed call is a failure, although its HTTP status says 200.
+    grpcFailure: !['0', '', null, undefined].includes(grpc?.grpc_status)
+      ? grpcResult({ status: grpc.grpc_status, statusMessage: grpc.grpc_status_message })
+      : null,
     type: inferredType,
-    reqSize: metrics.request_size_bytes || req.body_bytes || (req.body ? String(req.body).length : 0),
-    resSize: metrics.response_size_bytes || res?.body_bytes || (res?.body ? String(res.body).length : 0),
-    total: metrics.latency_ms || 0,
-    ttfb,
-    timing: { dns: metrics.dns_ms, tcp: metrics.tcp_connect_ms, tls: metrics.tls_ms, ttfb, body },
+    reqSize: isWs && wsFrames.length > 0 ? frameBytes('ClientToServer') : metrics.request_size_bytes || req.body_bytes || (req.body ? String(req.body).length : 0),
+    resSize: isWs && wsFrames.length > 0 ? frameBytes('ServerToClient') : metrics.response_size_bytes || res?.body_bytes || (res?.body ? String(res.body).length : 0),
+    // How the body came over the wire, if it was compressed.
+    encoding: metrics.content_encoding,
+    encodedSize: metrics.encoded_size_bytes,
+    total,
+    ttfb: metrics.ttfb_ms ?? metrics.latency_ms ?? 0,
+    timing: phasesOf(metrics),
+    upstreamProtocol: isWs ? null : metrics.protocol,
     tags,
     // paused_at is only set by the breakpoint middleware when a rule is actively holding the request.
     // A request with no response but no paused_at is simply in-flight (pending).
@@ -351,7 +354,7 @@ function adaptExchange(exchange, idx) {
     pending: !res && !exchange.paused_at && exchange.source !== 'imported' && (req.method || 'GET').toUpperCase() !== 'WS',
     note: exchange.note || '',
     // Captured WebSocket frames (empty for non-WS exchanges).
-    wsFrames: exchange.ws_frames || [],
+    wsFrames,
     protocolContext: protocol.protocolContext,
     wireProtocol: protocol.wireProtocol,
     appProtocol: protocol.appProtocol,
@@ -717,6 +720,7 @@ function App() {
   const [proxyDown, setProxyDown] = React.useState(false);
   const [sort, setSort] = React.useState(DEFAULT_SORT);
   const [activeRail, setActiveRail] = React.useState('sessions');
+  // The tab of the Rules page to open. A new object asks for it again.
   const [rulesTab, setRulesTab] = React.useState(null);
   const [assistantOpen, setAssistantOpen] = React.useState(false);
   const [assistantAttachment, setAssistantAttachment] = React.useState(null);

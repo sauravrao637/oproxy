@@ -1,4 +1,4 @@
-/* Commands for a terminal that send a request again, and the clipboard. */
+/* Commands for a terminal that send a request again, the clipboard, and wording. */
 
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
@@ -55,4 +55,7 @@ function fallbackCopy(text) {
   area.remove();
 }
 
-Object.assign(window, { shellQuote, isReplayableHeader, curlCommand, websocatCommand, copyText });
+/** `1 entry`, `2 entries` */
+const plural = (count, one, many = `${one}s`) => `${count.toLocaleString()} ${count === 1 ? one : many}`;
+
+Object.assign(window, { plural, shellQuote, isReplayableHeader, curlCommand, websocatCommand, copyText });

@@ -426,7 +426,7 @@ mod tests {
         );
         let out = export_as_fetch(&ex);
 
-        assert!(out.contains(r#"body: "{\n  \"name\": \"dev\",\n  \"token\": \"[redacted]\"\n}""#));
+        assert!(out.contains(r#"body: "{\n  \"token\": \"[redacted]\",\n  \"name\": \"dev\"\n}""#));
         assert!(!out.contains("body: \"{\n"));
         assert!(!out.contains("raw-token"));
     }

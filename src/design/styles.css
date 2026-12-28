@@ -685,7 +685,8 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 .waterfall .seg.dns { background: oklch(0.7 0.12 270); }
 .waterfall .seg.tcp { background: oklch(0.74 0.12 250); }
 .waterfall .seg.tls { background: oklch(0.74 0.12 220); }
-.waterfall .seg.ttfb { background: oklch(0.82 0.14 78); }
+.waterfall .seg.held { background: var(--text-faint); }
+.waterfall .seg.wait { background: oklch(0.82 0.14 78); }
 .waterfall .seg.body { background: oklch(0.78 0.15 148); }
 
 .tag-badge {

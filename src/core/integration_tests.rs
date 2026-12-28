@@ -885,9 +885,9 @@ no-op is visible instead of silent"
         ));
     }
 
-    /// Streaming responses must include the configured `alt-svc` header.
+    /// A proxied client cannot use it: it would look for HTTP/3 at the server itself.
     #[tokio::test]
-    async fn streamed_response_still_advertises_alt_svc() {
+    async fn only_direct_clients_are_told_about_http3() {
         use axum::routing::get;
         use bytes::Bytes;
 
@@ -926,34 +926,21 @@ no-op is visible instead of silent"
             async move { engine.handle_request(req).await }
         });
 
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("http://127.0.0.1:{}/stream", addr.port()))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get("alt-svc")
-                .expect("streamed responses must advertise alt-svc once configured"),
-            "h3=\":8443\"; ma=86400",
-        );
-
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            body,
-            Bytes::from_static(b"hello world"),
-            "client must still receive every byte unmodified"
-        );
+        let direct = "/stream".to_string();
+        let proxied = format!("http://{addr}/stream");
+        for (uri, told) in [(direct, true), (proxied, false)] {
+            let request = Request::builder()
+                .uri(&uri)
+                .header("host", addr.to_string())
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let advertised = response.headers().get("alt-svc");
+            assert_eq!(advertised.is_some(), told, "{uri}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+            assert_eq!(body.await.unwrap(), Bytes::from_static(b"hello world"));
+        }
     }
 
     /// Requests above the capture limit must be forwarded without buffering.

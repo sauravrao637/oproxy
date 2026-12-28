@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues, copyText } = window;
+const { Icon, plural, statusTone, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues, copyText } = window;
 /* Detail panel — tabs: Overview, Headers, Request, Response, Timing, Inspector, Cookies */
 
 const STATUS_TEXT = {
@@ -17,6 +17,7 @@ const STATUS_TEXT = {
   403: 'Forbidden',
   404: 'Not Found',
   408: 'Timeout',
+  405: 'Method Not Allowed',
   409: 'Conflict',
   410: 'Gone',
   413: 'Payload Too Large',
@@ -84,7 +85,7 @@ function CodeBlock({ title, lang, content }) {
         <div className="crumbs">
           <span className="hi">{title}</span>
           <span className="mute">{lang}</span>
-          <span className="mute">{lines.length} lines · {text.length} chars</span>
+          <span className="mute">{plural(lines.length, 'line')} · {plural(text.length, 'char')}</span>
         </div>
         <div className="actions">
           <button className="copy-btn" onClick={copy} aria-label={`Copy ${title}`}><Icon name="copy" size={11} stroke={1.8} /> Copy</button>
@@ -207,7 +208,7 @@ function formatFlowEvent(event) {
       return {
         icon: 'inbox',
         text: `Received ${event.method || 'request'}`,
-        meta: [event.host, event.path].filter(Boolean).join(' '),
+        meta: event.path?.includes('://') ? event.path : [event.host, event.path].filter(Boolean).join(''),
       };
     case 'rule_matched':
       return {
@@ -295,6 +296,8 @@ function RequestFlow({ flow, raw }) {
   );
 }
 
+const shownGrpcFailure = (s, raw) => (raw ? s.grpcFailure : redactText(s.grpcFailure));
+
 function OverviewTab({ s, raw }) {
   const m = (label, value, tone, unit) => (
     <div className={'metric' + (tone ? ' ' + tone : '')}>
@@ -302,7 +305,7 @@ function OverviewTab({ s, raw }) {
       <div className="value">{value}{unit && <span className="unit">{unit}</span>}</div>
     </div>
   );
-  const tone = s.status >= 500 ? 'bad' : s.status >= 400 ? 'warn' : s.status >= 200 ? 'ok' : '';
+  const tone = s.status >= 500 || s.grpcFailure ? 'bad' : s.status >= 400 ? 'warn' : s.status >= 200 ? 'ok' : '';
   const incomplete = s.paused || s.pending;
   return (
     <>
@@ -325,8 +328,10 @@ function OverviewTab({ s, raw }) {
             <div className="k">Application</div><div className="v">{s.appProtocol || s.proto}</div>
             <div className="k">Wire Protocol</div><div className="v">{s.wireProtocol || '—'}</div>
             <div className="k">Capture Source</div><div className="v">{s.sourceLabel || 'Proxy'}</div>
-            <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusBucket(s.status)}>{s.status || '—'}</span> {STATUS_TEXT[s.status]}</div>
-            <div className="k">Remote Address</div><div className="v">{s.remote}</div>
+            <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusTone(s)}>{s.status || '—'}</span> {STATUS_TEXT[s.status]}</div>
+            {s.grpcFailure && <><div className="k">gRPC Result</div><div className="v grpc-failed">{shownGrpcFailure(s, raw)}</div></>}
+            {s.encoding && <><div className="k">Compression</div><div className="v">{s.encoding}, {fmtBytes(s.encodedSize)} for {fmtBytes(s.resSize)}</div></>}
+            {s.remote && <><div className="k">Client Address</div><div className="v">{s.remote}</div></>}
             <div className="k">Started</div><div className="v">{new Date(s.ts).toISOString()}</div>
             {s.note && <><div className="k">Note</div><div className="v" style={{ color: 'var(--c-paused)' }}>{s.note}</div></>}
             {s.rewriteApplied && <><div className="k">Rewrite</div><div className="v" style={{ color: 'var(--c-4xx)' }}>{s.rewriteApplied}</div></>}
@@ -353,11 +358,11 @@ function HeadersTab({ s, raw, view }) {
   return (
     <>
       <div className="section">
-        <h4>Request Headers <span className="meta">{headerEntries(reqHeaders).length} entries{view && ` · ${view}`}</span></h4>
+        <h4>Request Headers <span className="meta">{plural(headerEntries(reqHeaders).length, 'entry', 'entries')}{view && ` · ${view}`}</span></h4>
         <div className="sec-body"><HeaderList obj={reqHeaders} /></div>
       </div>
       <div className="section">
-        <h4>Response Headers <span className="meta">{headerEntries(resHeaders).length} entries{view && ` · ${view}`}</span></h4>
+        <h4>Response Headers <span className="meta">{plural(headerEntries(resHeaders).length, 'entry', 'entries')}{view && ` · ${view}`}</span></h4>
         <div className="sec-body"><HeaderList obj={resHeaders} /></div>
       </div>
     </>
@@ -464,15 +469,15 @@ function ResponseTab({ s, raw, view }) {
 
 function TimingTab({ s }) {
   const t = s.timing;
-  const total = (t.dns || 0) + (t.tcp || 0) + (t.tls || 0) + t.ttfb + t.body || 1;
-  const max = total;
+  const max = Object.values(t).reduce((sum, ms) => sum + (ms || 0), 0) || 1;
   const rows = [
+    ['Rules and waiting in oproxy', t.held, 'held', 'var(--text-faint)'],
     ['DNS lookup',       t.dns, 'dns',  'oklch(0.7 0.12 270)'],
     ['TCP handshake',    t.tcp, 'tcp',  'oklch(0.74 0.12 250)'],
     ['TLS negotiation',  t.tls, 'tls',  'oklch(0.74 0.12 220)'],
-    ['Waiting (TTFB)',   t.ttfb,'ttfb', 'oklch(0.82 0.14 78)'],
+    [t.tcp == null ? 'Connecting and first byte' : 'Waiting for first byte', t.wait, 'wait', 'oklch(0.82 0.14 78)'],
     ['Content download', t.body,'body', 'oklch(0.78 0.15 148)'],
-  ];
+  ].filter(([, ms]) => ms != null);
   let offset = 0;
   return (
     <>
@@ -490,7 +495,7 @@ function TimingTab({ s }) {
                   <div className="bar">
                     <span className="fill" style={{ left: left + '%', width: w + '%', background: color }} />
                   </div>
-                  <div className="val">{ms == null ? '—' : ms + ' ms'}</div>
+                  <div className="val">{ms} ms</div>
                 </div>
               );
             })}
@@ -507,8 +512,8 @@ function TimingTab({ s }) {
         <h4>Connection</h4>
         <div className="sec-body">
           <div className="kv">
-            <div className="k">Protocol</div><div className="v">{s.wireProtocol || '—'}</div>
-            <div className="k">ALPN</div><div className="v">{s.wireBucket === 'h3' ? 'h3' : s.wireBucket === 'h2' ? 'h2' : s.wireBucket === 'socks' ? 'socks5' : 'http/1.1'}</div>
+            <div className="k">Client to oproxy</div><div className="v">{s.wireProtocol || '—'}</div>
+            <div className="k">oproxy to server</div><div className="v">{s.upstreamProtocol || 'not known'}</div>
           </div>
         </div>
       </div>
@@ -595,6 +600,15 @@ function grpcResult({ status, statusMessage }) {
 
 window.grpcResult = grpcResult;
 
+/** One request may carry several operations. */
+function graphqlOperations(body) {
+  try {
+    return [].concat(JSON.parse(body)).filter(operation => typeof operation?.query === 'string');
+  } catch {
+    return [];
+  }
+}
+
 function InspectorTab({ s, raw }) {
   const i = raw ? s.inspector : redactJsonValue(s.inspector);
   if (!i) {
@@ -610,18 +624,25 @@ function InspectorTab({ s, raw }) {
     return <JwtInspectorPanel i={i} />;
   }
   if (i.kind === 'graphql') {
+    const operations = graphqlOperations(raw ? s.reqBodyRaw : s.reqBody);
     return (
-      <div className="section">
-        <h4>GraphQL Operation <span className="meta">{i.type} · {i.fields} fields</span></h4>
-        <div className="sec-body">
-          <div className="kv" style={{ gridTemplateColumns: '120px 1fr', marginBottom: 12 }}>
-            <div className="k">Operation</div><div className="v">{i.operation}</div>
-            <div className="k">Type</div><div className="v">{i.type}</div>
-            <div className="k">Variables</div><div className="v">{JSON.stringify(i.variables)}</div>
+      <>
+        <div className="section">
+          <h4>GraphQL Operation {operations.length > 1 && <span className="meta">batch of {operations.length}</span>}</h4>
+          <div className="sec-body">
+            <div className="kv" style={{ gridTemplateColumns: '120px 1fr' }}>
+              <div className="k">Operation</div><div className="v">{i.operation}</div>
+              <div className="k">Type</div><div className="v">{i.type}</div>
+            </div>
           </div>
-          <CodeBlock title="Query" lang="graphql" content={raw ? s.reqBodyRaw : s.reqBody} />
         </div>
-      </div>
+        {operations.map(({ query, variables }, idx) => (
+          <React.Fragment key={idx}>
+            <CodeBlock title={operations.length > 1 ? `Query ${idx + 1}` : 'Query'} lang="graphql" content={query} />
+            {variables && Object.keys(variables).length > 0 && <CodeBlock title="Variables" lang="json" content={variables} />}
+          </React.Fragment>
+        ))}
+      </>
     );
   }
   if (i.kind === 'grpc') {
@@ -643,7 +664,7 @@ function InspectorTab({ s, raw }) {
           </div>
         </div>
         <div className="section">
-          <h4>Message timeline <span className="meta">{messages.length} frame{messages.length === 1 ? '' : 's'}</span></h4>
+          <h4>Message timeline <span className="meta">{plural(messages.length, 'frame')}</span></h4>
           <div className="sec-body">
             {messages.length === 0 && <span className="mute">(no decoded messages)</span>}
             <GrpcMessageTimeline messages={messages} />
@@ -672,7 +693,7 @@ function GrpcMessageTimeline({ messages }) {
               <span className="grpc-idx">#{idx + 1}</span>
               <span className="grpc-label">{sent ? 'client' : 'server'}</span>
               {m.compressed && <span className="grpc-flag">gzip</span>}
-              <span className="grpc-len">{window.fmtBytes ? window.fmtBytes(m.length) : (m.length + ' B')}</span>
+              <span className="grpc-len">{fmtBytes(m.length)}</span>
               <span className="grpc-twig">{isOpen ? '▾' : '▸'}</span>
             </div>
             {isOpen && (
@@ -734,7 +755,8 @@ function FramesTab({ s, raw }) {
                   <span className="grpc-dir">{out ? '↑' : '↓'}</span>
                   <span className="grpc-idx">#{idx + 1}</span>
                   <span className={'grpc-flag' + (ctrl ? ' ws-ctrl' : '')}>{op}</span>
-                  <span className="grpc-len">{window.fmtBytes ? window.fmtBytes(f.payload_len) : (f.payload_len + ' B')}</span>
+                  <span className="grpc-len">{fmtBytes(f.payload_len)}</span>
+                  <span className="grpc-len" title={f.timestamp}>+{fmtMs(Math.max(0, Date.parse(f.timestamp) - s.ts))}</span>
                   <span className="grpc-twig">{hasPayload ? (isOpen ? '▾' : '▸') : ''}</span>
                 </div>
                 {isOpen && hasPayload && (
@@ -864,7 +886,8 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
   const redactable = React.useMemo(() => !!s && hidesAnything(s), [s]);
   // Names the view where there are two of them.
   const view = redactable ? (rawView ? 'raw' : 'redacted') : '';
-  React.useEffect(() => { setTab('overview'); }, [s?.id]);
+  // Showing the secrets of one session is no permission to show those of the next.
+  React.useEffect(() => { setTab('overview'); setRawView(false); }, [s?.id]);
 
   if (!s) {
     return (
@@ -914,7 +937,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
           <span className="cell-method" data-m={s.method} style={{ fontSize: 12, padding: '3px 7px', border: '1px solid currentColor', borderRadius: 4 }}>
             {s.method}
           </span>
-          <span className="cell-status" data-c={statusBucket(s.status)} style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
+          <span className="cell-status" data-c={statusTone(s)} title={s.grpcFailure && shownGrpcFailure(s, rawView)} style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
             {s.paused ? 'PAUSED' : s.pending ? '···' : (s.status || '—')} {STATUS_TEXT[s.status] && <span className="dim">{STATUS_TEXT[s.status]}</span>}
           </span>
           <span className="url" title={address.url}>
@@ -955,7 +978,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
           <div className="item"><span className="k">APP</span><span className="v">{s.appProtocol || s.proto}</span></div>
           <div className="item"><span className="k">WIRE</span><span className="v">{s.wireProtocol || '—'}</span></div>
           <div className="item"><span className="k">SOURCE</span><span className="v">{s.sourceLabel || 'Proxy'}</span></div>
-          <div className="item"><span className="k">REMOTE</span><span className="v">{s.remote}</span></div>
+          {s.remote && <div className="item"><span className="k">CLIENT</span><span className="v">{s.remote}</span></div>}
           <div className="item"><span className="k">STARTED</span><span className="v">{fmtTime(s.ts)}</span></div>
           <div className="item"><span className="k">TOTAL</span><span className="v">{(s.paused || s.pending) ? '—' : fmtMs(s.total)}</span></div>
         </div>

@@ -50,6 +50,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Variables may have dashes in their names or be empty, and unknown ones are pointed out.
   - Replies show images and text in any charset, and their size in bytes. `POST /admin/forward`
     returns `body_encoding` and `size` in place of `is_binary`.
+- Session details
+  - Sizes are those of the body that is shown. Compression is listed with the size on the wire,
+    and replies to `HEAD` count as empty.
+  - Timings add up to the total. Time spent in rules and at breakpoints has its own bar.
+  - gRPC calls that failed look failed, WebSockets show their size, duration and the time of each
+    frame, and GraphQL batches and the text of each query are shown.
+  - `Show raw` applies to the open session only, and the redacted view writes `[redacted]` like
+    exports do.
+  - The client's address is no longer called the remote address.
+- `alt-svc` is only sent to clients that use oproxy as a server. Browsers that use it as their
+  proxy would have looked for HTTP/3 at the site itself.
 - Pasted cURL commands keep `-u`, `-b`, `-G`, `--json`, `--url`, `--data-urlencode` and every
   `-d`. Commands copied from a browser for bash or the Windows prompt work too. What cannot be
   imported, such as files, is named.

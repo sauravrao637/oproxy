@@ -103,7 +103,11 @@ impl SentBody {
         let encoding = header_value(&response.headers, "content-encoding")?;
         let encoded = response.body.clone();
         response.body = decoded_response_body(&mut response.headers, &encoded, limit);
-        (!response.headers.contains_key("content-encoding")).then(|| Self {
+        if response.headers.contains_key("content-encoding") {
+            return None;
+        }
+        response.decoded_from = Some((encoding.clone(), encoded.len()));
+        Some(Self {
             encoding,
             encoded,
             decoded: response.body.clone(),

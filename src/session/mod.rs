@@ -67,6 +67,12 @@ pub struct InspectionMetrics {
     /// None when not captured (e.g. CONNECT tunnels, synthetic error responses).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    /// How the recorded body was compressed on its way, such as `br`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_encoding: Option<String>,
+    /// The size of the body while it was compressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_size_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -792,18 +798,24 @@ pub trait ExchangeRecorder: Send + Sync {
         let Some(mut session) = session.filter(|session| session.response.is_none()) else {
             return;
         };
+        let (content_encoding, encoded_size_bytes) = response.decoded_from.clone().unzip();
+        // These describe a body that they do not carry.
+        let bodiless = response.request_method == "HEAD" || response.status == 304;
         let metrics = InspectionMetrics {
             latency_ms: (Utc::now() - session.timestamp).num_milliseconds().max(0) as u64,
             request_size_bytes: sizes
                 .request
                 .unwrap_or_else(|| body_size(&session.request.headers, &session.request.body)),
-            response_size_bytes: sizes
-                .response
-                .unwrap_or_else(|| body_size(&response.headers, &response.body)),
+            response_size_bytes: sizes.response.unwrap_or_else(|| match bodiless {
+                true => 0,
+                false => body_size(&response.headers, &response.body),
+            }),
             status_code: response.status,
             ttfb_ms: response.ttfb_ms,
             body_ms: response.body_ms,
             protocol: response.protocol.clone(),
+            content_encoding,
+            encoded_size_bytes,
             ..Default::default()
         };
         let tags = std::mem::take(&mut response.tags);
@@ -1268,7 +1280,10 @@ impl Exchange {
     /// How the client reached oproxy, such as `HTTP/2`.
     pub fn wire_label(&self) -> String {
         if let Some(context) = &self.protocol_context {
-            return context.downstream.label().to_string();
+            // The context does not tell the two versions of HTTP/1 apart.
+            let version = self.downstream_protocol.as_deref();
+            let label = version.filter(|version| *version == "HTTP/1.0");
+            return label.unwrap_or(context.downstream.label()).to_string();
         }
         let recorded = self.downstream_protocol.clone().filter(|p| p != "admin");
         let sent = || self.metrics.as_ref().and_then(|m| m.protocol.clone());
@@ -1820,6 +1835,7 @@ mod tests {
             tcp_connect_ms: Some(15),
             tls_ms: Some(25),
             protocol: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&m).unwrap();
         let m2: InspectionMetrics = serde_json::from_str(&json).unwrap();
@@ -1858,6 +1874,7 @@ mod tests {
             tcp_connect_ms: Some(10),
             tls_ms: Some(20),
             protocol: None,
+            ..Default::default()
         };
         sm.record_response("id1".to_string(), res("/test", 200), metrics);
         sm.flush().await;

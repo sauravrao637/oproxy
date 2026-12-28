@@ -567,6 +567,7 @@ fn har_entry_metrics(entry: &HarEntry) -> Option<InspectionMetrics> {
         tcp_connect_ms: entry.timings.connect.map(|value| value as u64),
         tls_ms: entry.timings.ssl.map(|value| value as u64),
         protocol: non_empty_string(&entry.response.http_version),
+        ..Default::default()
     })
 }
 

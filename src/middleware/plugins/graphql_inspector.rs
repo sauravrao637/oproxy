@@ -27,21 +27,38 @@ impl GraphQLInspectorMiddleware {
             && ctx.body_text().contains("\"query\"")
     }
 
+    /// Describes the operation in a request body, or all of them if it is a batch.
     pub fn parse(body: &str) -> Option<GraphQLInfo> {
-        let v: serde_json::Value = serde_json::from_str(body).ok()?;
-        let query_str = v.get("query")?.as_str()?;
-        let variables = v.get("variables").cloned();
-
-        let (operation_type, operation_name) = Self::parse_operation(query_str);
-
-        Some(GraphQLInfo {
-            operation_type,
-            operation_name,
-            variables,
+        let batch = match serde_json::from_str(body).ok()? {
+            serde_json::Value::Array(batch) => batch,
+            single => return Self::parse_one(&single),
+        };
+        let operations: Vec<_> = batch.iter().map(Self::parse_one).collect::<Option<_>>()?;
+        let mut types: Vec<_> = operations.iter().map(|o| &*o.operation_type).collect();
+        types.dedup();
+        let names: Vec<_> = operations
+            .iter()
+            .filter_map(|o| o.operation_name.as_deref())
+            .collect();
+        (!operations.is_empty()).then(|| GraphQLInfo {
+            operation_type: types.join(", "),
+            operation_name: (!names.is_empty()).then(|| names.join(", ")),
+            variables: Some(operations.iter().map(|o| o.variables.clone()).collect()),
         })
     }
 
-    fn parse_operation(query_str: &str) -> (String, Option<String>) {
+    fn parse_one(request: &serde_json::Value) -> Option<GraphQLInfo> {
+        let (operation_type, name) = Self::parse_operation(request.get("query")?.as_str()?)?;
+        // A document may hold several operations, of which this one runs.
+        let chosen = request.get("operationName").and_then(|name| name.as_str());
+        Some(GraphQLInfo {
+            operation_type,
+            operation_name: chosen.map(str::to_string).or(name),
+            variables: request.get("variables").cloned(),
+        })
+    }
+
+    fn parse_operation(query_str: &str) -> Option<(String, Option<String>)> {
         if let Ok(doc) = parse_query::<String>(query_str) {
             for def in &doc.definitions {
                 match def {
@@ -60,21 +77,19 @@ impl GraphQLInspectorMiddleware {
                             ),
                             OperationDefinition::SelectionSet(_) => ("query".to_string(), None),
                         };
-                        return (op_type, op_name);
+                        return Some((op_type, op_name));
                     }
                     Definition::Fragment(_) => {}
                 }
             }
         }
-        // Accept GraphQL documents that omit the optional operation keyword.
-        let lower = query_str.trim_start().to_lowercase();
-        if lower.starts_with("mutation") {
-            ("mutation".to_string(), None)
-        } else if lower.starts_with("subscription") {
-            ("subscription".to_string(), None)
-        } else {
-            ("query".to_string(), None)
-        }
+        // Newer syntax than the parser knows is still GraphQL, unlike the `query` of
+        // a search.
+        let document = query_str.trim_start().to_lowercase();
+        ["query", "mutation", "subscription", "{"]
+            .into_iter()
+            .find(|start| document.starts_with(start))
+            .map(|start| (start.replace('{', "query"), None))
     }
 }
 
@@ -120,6 +135,22 @@ mod tests {
         let info = GraphQLInspectorMiddleware::parse(body).unwrap();
         assert_eq!(info.operation_type, "query");
         assert!(info.operation_name.is_none());
+    }
+
+    #[test]
+    fn batches_name_every_operation() {
+        let body =
+            r#"[{"query":"query A { a }","variables":{"x":1}},{"query":"mutation B { b }"}]"#;
+        let info = GraphQLInspectorMiddleware::parse(body).unwrap();
+        assert_eq!(info.operation_type, "query, mutation");
+        assert_eq!(info.operation_name.as_deref(), Some("A, B"));
+        assert_eq!(info.variables, Some(serde_json::json!([{"x": 1}, null])));
+        assert!(GraphQLInspectorMiddleware::parse("[]").is_none());
+    }
+
+    #[test]
+    fn the_query_of_a_search_is_not_graphql() {
+        assert!(GraphQLInspectorMiddleware::parse(r#"{"query":"red shoes"}"#).is_none());
     }
 
     #[test]

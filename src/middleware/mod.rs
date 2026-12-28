@@ -519,6 +519,9 @@ pub struct ResponseContext {
     /// Headers that follow the body, such as the `grpc-status` of a call.
     #[serde(skip)]
     pub trailers: HeaderMap,
+    /// The encoding that oproxy undid to read the body, and the size before that.
+    #[serde(skip)]
+    pub decoded_from: Option<(String, usize)>,
 }
 
 impl ResponseContext {

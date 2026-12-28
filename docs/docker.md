@@ -109,7 +109,7 @@ available out of the box. The Compose file enables it on UDP port 8443; with
 host networking it is reachable directly. For bridge networking (or
 `docker run`), publish the UDP port explicitly, e.g. `-p 127.0.0.1:8443:8443/udp`.
 Clients must trust the oproxy root CA (`/admin/ca`) for QUIC TLS, and forwarded
-responses advertise the listener via `alt-svc: h3=":8443"`.
+responses to clients that call it directly advertise the listener via `alt-svc: h3=":8443"`.
 
 ## Protocol Fixtures
 
