@@ -173,7 +173,7 @@ test.describe('P1 developer workflows', () => {
     await page.getByRole('button', { name: 'DNS Override', exact: true }).click();
     await page.getByRole('button', { name: 'Add override' }).click();
     await expect(page.locator('.ui-dialog')).toContainText('Hostname');
-    await expect(page.locator('.ui-dialog')).toContainText('Override IP');
+    await expect(page.locator('.ui-dialog')).toContainText('Address to use');
     await page.getByRole('button', { name: 'Cancel' }).click();
 
     await page.getByRole('button', { name: 'Webhooks', exact: true }).click();

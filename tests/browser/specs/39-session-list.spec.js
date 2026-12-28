@@ -108,6 +108,7 @@ test.describe('Session list', () => {
     await page.goto('/');
     const other = await context.newPage();
     await other.goto('/');
+    for (const tab of [page, other]) await expect(rows(tab)).toHaveCount(2);
     await page.getByLabel('Filter requests').fill('one');
     await expect(rows(page)).toHaveCount(1);
     await other.getByLabel('Filter requests').fill('two');
