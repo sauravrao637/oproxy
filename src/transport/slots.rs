@@ -69,12 +69,21 @@ pub struct ConnectionSlot {
 
 impl ConnectionSlot {
     /// Runs a connection until it ends, or until it has to make room.
-    pub async fn serve(&self, connection: impl Future<Output = ()>) {
+    ///
+    /// It counts as waiting from this call on, not from the first poll: in a burst
+    /// of clients, the next one may arrive before the task of this one runs.
+    pub fn serve<F>(&self, connection: F) -> impl Future<Output = ()> + use<F>
+    where
+        F: Future<Output = ()>,
+    {
         lock(&self.serving).push(self.connection.clone());
-        tokio::select! {
-            _ = connection => {}
-            _ = self.connection.make_room.notified() => {
-                tracing::debug!("Closed an idle connection to make room for a new client");
+        let own = self.connection.clone();
+        async move {
+            tokio::select! {
+                _ = connection => {}
+                _ = own.make_room.notified() => {
+                    tracing::debug!("Closed an idle connection to make room for a new client");
+                }
             }
         }
     }

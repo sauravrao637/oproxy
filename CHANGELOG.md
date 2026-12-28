@@ -23,6 +23,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   servers are trusted like any other, which includes `OPROXY_INSECURE_UPSTREAM`.
 - A client that rejects oproxy's certificate shows up as a failed session.
 - Requests to `https://` servers over HTTP/3 reach them over TLS.
+- New clients are no longer refused while idle connections could make room, which happened when
+  many connected at once.
 - A request whose client gives up at a breakpoint no longer stays on hold.
 - gRPC clients accept mocked replies with messages. The status now follows them in the trailers.
 - Editing a mock keeps all of its headers, frames, messages, delays and binary payloads.

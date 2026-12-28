@@ -88,14 +88,16 @@ impl ProxyHttpService {
     }
 }
 
-pub async fn serve_http_connection<IO>(
+/// Call this as soon as the client is accepted, so that its connection can make room.
+pub fn serve_http_connection<IO>(
     io: IO,
     service: ProxyHttpService,
     shutdown: watch::Receiver<bool>,
     listener: &'static str,
     peer: Option<SocketAddr>,
     slot: ConnectionSlot,
-) where
+) -> impl Future<Output = ()> + Send + use<IO>
+where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let request_shutdown = shutdown.clone();
@@ -115,18 +117,17 @@ pub async fn serve_http_connection<IO>(
         request_slot.track(service.handle(req, shutdown))
     });
 
-    let builder = auto::Builder::new(TokioExecutor::new());
-    let connection = drive_connection(
-        builder.serve_connection_with_upgrades(io, svc),
-        |connection| connection.graceful_shutdown(),
-        shutdown,
-    );
-    slot.serve(async {
+    slot.serve(async move {
+        let builder = auto::Builder::new(TokioExecutor::new());
+        let connection = drive_connection(
+            builder.serve_connection_with_upgrades(io, svc),
+            |connection| connection.graceful_shutdown(),
+            shutdown,
+        );
         if let Err(e) = connection.await {
             tracing::debug!(error=%e, listener, "HTTP connection closed");
         }
     })
-    .await;
 }
 
 #[cfg(test)]
@@ -141,6 +142,19 @@ mod tests {
     use crate::transport::slots::ConnectionSlots;
 
     const IDLE_LIMIT: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn a_connection_can_make_room_before_its_task_runs() {
+        let slots = ConnectionSlots::new(1);
+        let slot = slots.take().await.unwrap();
+        let (_client, server) = tokio::io::duplex(64);
+        let (_shutdown, signal) = watch::channel(false);
+        let io = hyper_util::rt::TokioIo::new(server);
+        let connection = serve_http_connection(io, test_service(), signal, "http", None, slot);
+        // Runs once this test waits, which is after the next client asked for a place.
+        tokio::spawn(connection);
+        assert!(slots.take().await.is_some());
+    }
 
     fn test_service() -> ProxyHttpService {
         let app = Router::new().route("/ok", get(|| async { "transport-ok" }));
