@@ -152,9 +152,10 @@ async fn assert_intercepted_tls(
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        engine.clients.write().await.default = clients::ClientPair {
+        engine.clients.write().await.default = clients::ClientSet {
             timed: client.clone(),
-            streaming: client,
+            streaming: client.clone(),
+            upgrading: client,
         };
     }
 
@@ -171,7 +172,11 @@ async fn assert_intercepted_tls(
     let (client_io, server_io) = tokio::io::duplex(16_384);
     let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
     let intercepted_client = crate::transport::tls::InterceptedClient {
-        transport: None,
+        transport: crate::transport::TransportContext {
+            engine,
+            handshake_timeout: Duration::from_secs(5),
+            ..crate::transport::TransportContext::for_tests()
+        },
         peer: None,
         slot: None,
         shutdown,
@@ -180,9 +185,7 @@ async fn assert_intercepted_tls(
         server_io,
         "localhost".into(),
         address.to_string(),
-        engine,
         proxy_ca,
-        Duration::from_secs(5),
         intercepted_client,
     ));
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
@@ -229,7 +232,7 @@ async fn assert_intercepted_tls(
             successful,
             "rejected TLS must not send an HTTP request"
         );
-        interceptor.await.unwrap();
+        interceptor.await.unwrap().unwrap();
     })
     .await
     .expect("TLS fixture timed out");
@@ -343,7 +346,11 @@ async fn downstream_tls_rejects_unknown_ca_and_wrong_hostname_without_capture() 
         let (client, server) = tokio::io::duplex(16_384);
         let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
         let intercepted_client = crate::transport::tls::InterceptedClient {
-            transport: None,
+            transport: crate::transport::TransportContext {
+                engine,
+                handshake_timeout: Duration::from_secs(5),
+                ..crate::transport::TransportContext::for_tests()
+            },
             peer: None,
             slot: None,
             shutdown,
@@ -352,9 +359,7 @@ async fn downstream_tls_rejects_unknown_ca_and_wrong_hostname_without_capture() 
             server,
             "localhost".into(),
             "127.0.0.1:1".into(),
-            engine,
             ca.clone(),
-            Duration::from_secs(5),
             intercepted_client,
         ));
         let name = if trusted {
@@ -381,10 +386,9 @@ async fn downstream_tls_rejects_unknown_ca_and_wrong_hostname_without_capture() 
             format!("{error:?}").contains(expected),
             "unexpected verification failure: {error:?}"
         );
-        tokio::time::timeout(Duration::from_secs(5), interceptor)
-            .await
-            .unwrap()
-            .unwrap();
+        let intercepted = tokio::time::timeout(Duration::from_secs(5), interceptor).await;
+        let reason = intercepted.unwrap().unwrap().unwrap_err();
+        assert!(reason.contains("may not trust"), "{reason}");
         sessions.flush().await;
         assert!(sessions.get_all_sessions().is_empty());
     }

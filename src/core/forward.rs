@@ -154,14 +154,14 @@ impl ProtocolContext {
         }
     }
 
-    /// Protocol identity for a raw SOCKS5 tunnel (opaque bytes, no HTTP).
-    pub fn socks5_tunnel() -> Self {
+    /// Protocol identity for a tunnel (opaque bytes, no HTTP).
+    pub fn tunnel(downstream: WireProtocol, scheme: impl Into<String>) -> Self {
         Self {
-            downstream: WireProtocol::Socks5,
+            downstream,
             upstream: None,
             application: ApplicationProtocol::Binary,
             body_mode: BodyMode::Tunnel,
-            scheme: "socks5".to_string(),
+            scheme: scheme.into(),
             connection_id: None,
             stream_id: None,
         }

@@ -13,6 +13,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tag marks them.
 
 ### Fixed
+- Access rules apply to SOCKS5 and `CONNECT` tunnels and to WebSockets. They could be bypassed.
+- Plain HTTP and WebSockets inside tunnels are read, and TLS is found on any port. Tunnels that
+  stay unread are recorded as such, for `CONNECT` as well as SOCKS5.
+- Tunnel mocks apply to `CONNECT`, and tunnel breakpoints hold connections.
+- WebSockets that do not open are recorded with the server's reply or the reason, and `wss://`
+  servers are trusted like any other, which includes `OPROXY_INSECURE_UPSTREAM`.
+- A client that rejects oproxy's certificate shows up as a failed session.
+- Requests to `https://` servers over HTTP/3 reach them over TLS.
+- A request whose client gives up at a breakpoint no longer stays on hold.
+- The scheme in a rule matches replies and WebSockets, host names match in any case, and a host
+  in a rule may include a port.
 - With no rule in the way, traffic passes through unchanged:
   - Compressed replies reach the client as the server sent them. Sessions still show them decoded.
   - Bodies of GET and HEAD requests are no longer lost, and uploads keep their `Content-Length`.

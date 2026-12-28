@@ -2,7 +2,7 @@
 
 use super::{
     Ended, InFlight, PreparedUpstream, ProxyEngine, RequestBody, SharedObservers,
-    clients::ClientPair, upstream_body::UpstreamBody, wire::protocol_label,
+    clients::ClientSet, upstream_body::UpstreamBody, wire::protocol_label,
     wire::strip_hop_by_hop_response_headers,
 };
 use crate::middleware::{HeaderMap, ResponseContext, header_value};
@@ -49,7 +49,9 @@ impl ProxyEngine {
         patience: Patience,
     ) -> Result<UpstreamReply, Ended> {
         debug!(url = %loggable_url(&upstream.url), "Forwarding request");
-        let ClientPair { timed, streaming } = self.clients_for(&upstream).await;
+        let ClientSet {
+            timed, streaming, ..
+        } = self.clients_for(&upstream).await;
         let client = match patience {
             Patience::Unlimited => streaming,
             Patience::Limited => timed,
@@ -113,15 +115,7 @@ impl ProxyEngine {
         error: &reqwest::Error,
         ttfb_ms: u64,
     ) -> Ended {
-        let mut chain = error.to_string();
-        let mut source = std::error::Error::source(error);
-        while let Some(next) = source {
-            chain.push_str(&format!(": {next}"));
-            source = next.source();
-        }
-        tracing::error!(error = %loggable_error(&chain), "Proxy error");
-
-        let cause = classify_forward_error(error, &chain);
+        let cause = explain(error);
         let message = format!("Proxy error: {cause}");
         let mut response = ResponseContext {
             body: Bytes::from(message.clone()),
@@ -143,6 +137,18 @@ impl ProxyEngine {
         }
         Ended::Failed(message)
     }
+}
+
+/// Logs why a request failed, and says it in words for the client.
+pub(super) fn explain(error: &reqwest::Error) -> String {
+    let mut chain = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(next) = source {
+        chain.push_str(&format!(": {next}"));
+        source = next.source();
+    }
+    tracing::error!(error = %loggable_error(&chain), "Proxy error");
+    classify_forward_error(error, &chain)
 }
 
 /// Shows each piece of a request body to the observers before it is sent.

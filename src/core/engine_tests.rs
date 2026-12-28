@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::core::engine::{ProxyEngine, ProxyEngineConfig};
+    use crate::core::engine::{ProxyEngine, ProxyEngineConfig, TunnelSession};
     use crate::middleware::chain::MiddlewareChain;
     use crate::middleware::matcher::Location;
     use crate::middleware::plugins::inspection::InspectionMiddleware;
@@ -10,7 +10,6 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::{Router, routing::get};
-    use bytes::Bytes;
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::RwLock;
@@ -49,92 +48,67 @@ mod tests {
         assert!(engine.mitm_enabled);
     }
 
-    #[tokio::test]
-    async fn socks5_tunnel_close_completes_session_with_metrics() {
-        let session_manager = Arc::new(SessionManager::new(10_000));
-        let engine = ProxyEngine::new(ProxyEngineConfig {
-            middleware_chain: Arc::new(RwLock::new(MiddlewareChain::new())),
-            mitm_enabled: false,
-            bind_host: "127.0.0.1".to_string(),
+    fn tunnel_request() -> RequestContext {
+        use crate::core::forward::{ProtocolContext, WireProtocol};
+        RequestContext {
+            method: "CONNECT".to_string(),
+            uri: "socks5://example.com:443".to_string(),
+            host: "example.com".to_string(),
+            protocol_context: Some(ProtocolContext::tunnel(WireProtocol::Socks5, "socks5")),
+            downstream_protocol: Some("SOCKS5".to_string()),
             ..Default::default()
-        });
-        engine
-            .set_short_circuit_session_manager(session_manager.clone())
-            .await;
+        }
+    }
 
-        let id = engine
-            .record_socks5_tunnel_opened("example.com", 443)
-            .await
-            .expect("session id");
-        engine.record_socks5_tunnel_closed(&id, 12, 34).await;
-        session_manager.flush().await;
+    #[tokio::test]
+    async fn closed_tunnels_have_metrics() {
+        use crate::session::SessionEvent::{TunnelClosed, TunnelOpened};
+        let sessions = Arc::new(SessionManager::new(10));
+        let tunnel = TunnelSession::open(sessions.clone(), tunnel_request());
+        let id = tunnel.id().to_string();
+        tunnel.closed(12, 34);
+        sessions.flush().await;
 
-        let session = session_manager.get_session(&id).expect("session");
-        assert_eq!(session.request.method, "CONNECT");
-        assert_eq!(session.request.uri, "socks5://example.com:443");
-        assert_eq!(session.downstream_protocol.as_deref(), Some("SOCKS5"));
-        let expected_connection_id = format!("socks5:{id}");
-        assert_eq!(
-            session.connection_id.as_deref(),
-            Some(expected_connection_id.as_str())
-        );
-        assert_eq!(session.stream_id, Some(1));
-        let response = session.response.as_ref().expect("tunnel close response");
+        let session = sessions.get_session(&id).unwrap();
+        assert_eq!(session.connection_id, Some(format!("tunnel:{id}")));
+        let response = session.response.unwrap();
         assert_eq!(response.status, 200);
-        assert_eq!(response.body, Bytes::from_static(b"up=12 down=34"));
-        let metrics = session.metrics.as_ref().expect("tunnel metrics");
-        assert_eq!(metrics.status_code, 200);
+        assert_eq!(response.body, "up=12 down=34");
+        assert_eq!(response.request_uri, "socks5://example.com:443");
+        let metrics = session.metrics.unwrap();
         assert_eq!(metrics.request_size_bytes, 12);
         assert_eq!(metrics.response_size_bytes, 34);
         assert_eq!(metrics.protocol.as_deref(), Some("SOCKS5"));
-        assert_eq!(session.events.len(), 2);
         assert!(matches!(
-            session.events[0],
-            crate::session::SessionEvent::TunnelOpened
-        ));
-        assert!(matches!(
-            session.events[1],
-            crate::session::SessionEvent::TunnelClosed {
-                bytes_up: 12,
-                bytes_down: 34
-            }
+            session.events[..],
+            [
+                TunnelOpened,
+                TunnelClosed {
+                    bytes_up: 12,
+                    bytes_down: 34
+                }
+            ]
         ));
     }
 
     #[tokio::test]
-    async fn dropped_socks5_tunnel_records_terminal_499() {
-        let session_manager = Arc::new(SessionManager::new(10_000));
-        let engine = ProxyEngine::new(ProxyEngineConfig {
-            middleware_chain: Arc::new(RwLock::new(MiddlewareChain::new())),
-            mitm_enabled: false,
-            bind_host: "127.0.0.1".to_string(),
-            ..Default::default()
-        });
-        engine
-            .set_short_circuit_session_manager(session_manager.clone())
-            .await;
-
-        let id = engine
-            .record_socks5_tunnel_opened("example.com", 443)
-            .await
-            .expect("session id");
-        let guard = engine
-            .terminal_guard_for_socks5_tunnel(&id)
-            .await
-            .expect("terminal guard");
-        drop(guard);
-        session_manager.flush().await;
-
-        let session = session_manager.get_session(&id).expect("session");
-        let response = session.response.as_ref().expect("terminal response");
-        assert_eq!(response.status, 499);
-        let metrics = session.metrics.as_ref().expect("terminal metrics");
-        assert_eq!(metrics.status_code, 499);
-        assert_eq!(metrics.protocol.as_deref(), Some("SOCKS5"));
-        assert!(matches!(
-            session.flow.last(),
-            Some(crate::session::RequestFlowEvent::Failed { .. })
-        ));
+    async fn tunnels_that_do_not_close_have_a_reason() {
+        for (end, status) in [(None, 499), (Some(axum::http::StatusCode::FORBIDDEN), 403)] {
+            let sessions = Arc::new(SessionManager::new(10));
+            let tunnel = TunnelSession::open(sessions.clone(), tunnel_request());
+            let id = tunnel.id().to_string();
+            match end {
+                Some(status) => tunnel.failed(status, "refused"),
+                None => drop(tunnel),
+            }
+            sessions.flush().await;
+            let session = sessions.get_session(&id).unwrap();
+            assert_eq!(session.response.unwrap().status, status);
+            assert!(matches!(
+                session.flow.last(),
+                Some(crate::session::RequestFlowEvent::Failed { .. })
+            ));
+        }
     }
 
     #[tokio::test]

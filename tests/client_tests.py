@@ -31,8 +31,6 @@ from fixtures.isolated_proxy import IsolatedProxy
 
 CLIENTS = Path(__file__).parent / "clients"
 HOST = "origin.test"
-# Node also sends plain HTTP through a CONNECT tunnel, which oproxy passes on unread.
-UNREAD = {("node", "http")}
 TEXT = "Grüße, 世界 🌍\n" * 5_000
 
 
@@ -135,8 +133,7 @@ def check(name, command, proxy, ports):
                                   capture_output=True, timeout=120)
             assert done.returncode == 0, f"{scheme}: {done.stderr.decode(errors='replace')}"
             assert done.stdout.decode() == TEXT, f"{scheme}: got {done.stdout[:200]}"
-            if (name, scheme) not in UNREAD:
-                assert recorded(proxy, url) == (TEXT, TEXT), f"{scheme}: the session differs"
+            assert recorded(proxy, url) == (TEXT, TEXT), f"{scheme}: the session differs"
     except (AssertionError, OSError, subprocess.SubprocessError) as error:
         print(f"[FAIL] {name}: {error}")
         return False

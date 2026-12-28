@@ -385,7 +385,7 @@ function applyTrafficKind(loc, kind) {
     next.application_protocol = 'grpc';
     next.body_mode = 'stream_messages';
   } else if (kind === 'tunnel') {
-    next.wire_protocol = 'socks5';
+    next.wire_protocol = null;
     next.application_protocol = null;
     next.body_mode = 'tunnel';
   }

@@ -272,37 +272,22 @@ fn build_control_plane_app(state: Arc<super::state::AppState>) -> axum::Router {
         ))
 }
 
-fn build_http_service(
-    state: Arc<super::state::AppState>,
+fn build_transport_context(
+    state: &super::state::AppState,
     config: &crate::config::Config,
     timeouts: &RuntimeTimeouts,
     supervisor: &super::supervisor::RuntimeSupervisor,
-) -> ProxyHttpService {
-    let app = build_control_plane_app(state.clone());
-
-    let context = TransportContext {
+) -> TransportContext {
+    TransportContext {
         session_manager: state.session_manager.clone(),
         breakpoint_manager: state.breakpoint_manager.clone(),
         mock_rules: state.mock_rules.clone(),
+        access_rules: state.access_rules.clone(),
+        capture_filter: state.capture_filter.clone(),
         engine: state.proxy_engine.clone(),
         dns_overrides: state.dns_overrides.clone(),
         connections: supervisor.connections(),
         inspect_ws_frames: config.inspect_ws_frames,
-        connect_timeout: timeouts.connect,
-        handshake_timeout: timeouts.handshake,
-    };
-
-    ProxyHttpService::new(app, context)
-}
-
-fn build_socks5_service(
-    state: Arc<super::state::AppState>,
-    timeouts: &RuntimeTimeouts,
-) -> ProxySocks5Service {
-    ProxySocks5Service {
-        engine: state.proxy_engine.clone(),
-        dns: state.dns_overrides.clone(),
-        mock_rules: state.mock_rules.clone(),
         connect_timeout: timeouts.connect,
         handshake_timeout: timeouts.handshake,
     }
@@ -322,8 +307,10 @@ fn spawn_runtime_listeners(
         std::sync::atomic::Ordering::Relaxed,
     );
 
-    let http_service = build_http_service(state.clone(), config, timeouts, supervisor);
-    let socks5_service = build_socks5_service(state.clone(), timeouts);
+    let context = build_transport_context(&state, config, timeouts, supervisor);
+    let http_service =
+        ProxyHttpService::new(build_control_plane_app(state.clone()), context.clone());
+    let socks5_service = ProxySocks5Service { context };
 
     super::listeners::spawn_http_listener(
         listeners.http,

@@ -5,12 +5,14 @@ use reqwest::{Client, ClientBuilder, redirect::Policy};
 use std::{collections::HashMap, net::IpAddr, time::Duration};
 
 #[derive(Clone)]
-pub(crate) struct ClientPair {
+pub(crate) struct ClientSet {
     /// Gives up after the configured timeout. For requests that oproxy makes.
     pub(crate) timed: Client,
     /// Waits as long as the client does. For proxied requests, such as large
     /// downloads and event streams.
     pub(crate) streaming: Client,
+    /// Speaks HTTP/1.1 alone, which WebSockets start with.
+    pub(crate) upgrading: Client,
 }
 
 /// Settings that stay the same while oproxy runs.
@@ -22,11 +24,11 @@ pub(super) struct ClientSettings {
 
 pub(super) struct UpstreamClients {
     settings: ClientSettings,
-    pub(super) default: ClientPair,
+    pub(super) default: ClientSet,
     /// Clients for hosts with a DNS override, and the address they connect to.
     /// They are separate so that a changed override never reuses a connection
     /// to the previous address.
-    overridden: HashMap<String, (IpAddr, ClientPair)>,
+    overridden: HashMap<String, (IpAddr, ClientSet)>,
 }
 
 impl UpstreamClients {
@@ -42,18 +44,18 @@ impl UpstreamClients {
         self.default = build(&self.settings, Route::Usual { upstream_proxy });
     }
 
-    pub(super) fn known(&self, host: &str, address: IpAddr) -> Option<ClientPair> {
-        let (known, pair) = self.overridden.get(host)?;
-        (*known == address).then(|| pair.clone())
+    pub(super) fn known(&self, host: &str, address: IpAddr) -> Option<ClientSet> {
+        let (known, set) = self.overridden.get(host)?;
+        (*known == address).then(|| set.clone())
     }
 
     /// Clients that connect to `address` for `host`.
-    pub(super) fn connecting_to(&mut self, host: &str, address: IpAddr) -> ClientPair {
+    pub(super) fn connecting_to(&mut self, host: &str, address: IpAddr) -> ClientSet {
         self.known(host, address).unwrap_or_else(|| {
-            let pair = build(&self.settings, Route::Direct { host, address });
+            let set = build(&self.settings, Route::Direct { host, address });
             self.overridden
-                .insert(host.to_string(), (address, pair.clone()));
-            pair
+                .insert(host.to_string(), (address, set.clone()));
+            set
         })
     }
 }
@@ -65,7 +67,7 @@ enum Route<'a> {
     Direct { host: &'a str, address: IpAddr },
 }
 
-fn build(settings: &ClientSettings, route: Route<'_>) -> ClientPair {
+fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
     // Skips upstream TLS verification, for debugging servers with self-signed
     // certificates.
     let insecure = insecure_upstream_enabled();
@@ -98,9 +100,10 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientPair {
             }
         }
     };
-    ClientPair {
+    ClientSet {
         timed: finish(builder().timeout(settings.timeout)),
         streaming: finish(builder()),
+        upgrading: finish(builder().http1_only()),
     }
 }
 

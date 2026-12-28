@@ -144,6 +144,25 @@ pub fn apply_template(template: &str, captures: &regex::Captures<'_>) -> String 
 
 pub type SharedMockRules = Arc<RwLock<Vec<MockRule>>>;
 
+/// Counts a use of the first rule that matches, among those with a `wanted`
+/// behaviour, and returns its id and what `wanted` made of it.
+pub async fn serve_first<T>(
+    rules: &SharedMockRules,
+    ctx: &RequestContext,
+    wanted: impl Fn(&MockBehavior) -> Option<T>,
+) -> Option<(String, T)> {
+    let target = MatchTarget::from_request(ctx);
+    let mut rules = rules.write().await;
+    rules
+        .iter_mut()
+        .filter(|rule| rule.enabled && rule.location.matches(&target))
+        .find_map(|rule| {
+            let behavior = wanted(rule.behavior.as_ref()?)?;
+            rule.call_count = rule.call_count.saturating_add(1);
+            Some((rule.id.clone(), behavior))
+        })
+}
+
 pub struct MockMiddleware {
     pub rules: SharedMockRules,
 }

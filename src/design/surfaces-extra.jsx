@@ -162,7 +162,6 @@ function MockModal({ rule, onClose, onSave }) {
       nextLoc.body_mode = nextLoc.body_mode || 'stream_messages';
     } else if (type === 'tunnel_decision') {
       behavior = { type, decision: { allow: tunnelAllow, delay_ms: Math.max(0, Number(delay || 0)) } };
-      nextLoc.wire_protocol = nextLoc.wire_protocol || 'socks5';
       nextLoc.body_mode = nextLoc.body_mode || 'tunnel';
     }
     try { await onSave({ name, loc: nextLoc, responses, behavior }); }

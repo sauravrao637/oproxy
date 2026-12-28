@@ -2,7 +2,7 @@
 
 use super::{
     Ended, InFlight, ProxyEngine,
-    clients::ClientPair,
+    clients::ClientSet,
     wire::{sanitize_forwarded_request_headers, target_url, upstream_headers, upstream_path},
 };
 use crate::middleware::{RequestContext, plugins::dns_override::overridden};
@@ -80,10 +80,10 @@ impl ProxyEngine {
         );
         let mut headers = upstream_headers(&request.headers);
         let bad_gateway = |message| (StatusCode::BAD_GATEWAY, message);
-        let mut address = match host_of(&url) {
-            Some(host) => self.overridden_address(&host).await.map_err(bad_gateway)?,
-            None => None,
-        };
+        let address = self
+            .apply_dns_override(&mut url, &mut headers)
+            .await
+            .map_err(bad_gateway)?;
         let selected = match address {
             Some(address) => Some((FlowTargetSource::DnsOverride, address.to_string())),
             None if destination.is_none() => Some((FlowTargetSource::OriginalHost, url.clone())),
@@ -96,19 +96,6 @@ impl ProxyEngine {
                 rule_id: None,
                 rule_name: None,
             });
-        }
-        // Clients do not look up a host that is an address already.
-        if let Some(ip) = address
-            && let Ok(mut parsed) = reqwest::Url::parse(&url)
-            && parsed.domain().is_none()
-        {
-            if let Ok(host) = parsed.authority().parse() {
-                headers.insert(reqwest::header::HOST, host);
-            }
-            if parsed.set_ip_host(ip).is_ok() {
-                url = parsed.into();
-                address = None;
-            }
         }
         if self.is_self_proxy(&url, address) {
             tracing::warn!(url = %loggable_url(&url), "Proxy loop detected");
@@ -125,15 +112,41 @@ impl ProxyEngine {
         })
     }
 
+    /// The address that a DNS override gives for the host of a URL, if there is one.
+    pub(super) async fn apply_dns_override(
+        &self,
+        url: &mut String,
+        headers: &mut reqwest::header::HeaderMap,
+    ) -> Result<Option<IpAddr>, String> {
+        let Some(host) = host_of(url) else {
+            return Ok(None);
+        };
+        let Some(address) = self.overridden_address(&host).await? else {
+            return Ok(None);
+        };
+        // Clients do not look up a host that is an address already.
+        if let Ok(mut parsed) = reqwest::Url::parse(url)
+            && parsed.domain().is_none()
+        {
+            if let Ok(host) = parsed.authority().parse() {
+                headers.insert(reqwest::header::HOST, host);
+            }
+            if parsed.set_ip_host(address).is_ok() {
+                *url = parsed.into();
+            }
+        }
+        Ok(Some(address))
+    }
+
     /// The clients to send a prepared request with.
-    pub(super) async fn clients_for(&self, upstream: &PreparedUpstream) -> ClientPair {
+    pub(super) async fn clients_for(&self, upstream: &PreparedUpstream) -> ClientSet {
         let host = host_of(&upstream.url);
         let (Some(address), Some(host)) = (upstream.address, host) else {
             return self.clients.read().await.default.clone();
         };
         let known = self.clients.read().await.known(&host, address);
         match known {
-            Some(pair) => pair,
+            Some(set) => set,
             None => self.clients.write().await.connecting_to(&host, address),
         }
     }
@@ -155,7 +168,8 @@ impl ProxyEngine {
         }
     }
 
-    fn is_self_proxy(&self, target_url: &str, address: Option<IpAddr>) -> bool {
+    /// Whether a URL leads back to oproxy.
+    pub(crate) fn is_self_proxy(&self, target_url: &str, address: Option<IpAddr>) -> bool {
         let Ok(url) = reqwest::Url::parse(target_url) else {
             return false;
         };

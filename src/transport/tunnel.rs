@@ -1,0 +1,415 @@
+//! Connections that a client asks for by host and port, with `CONNECT` or SOCKS5.
+//!
+//! oproxy reads what they carry if it can: TLS, with a certificate of its own, and
+//! plain HTTP/1. Those requests go through the same rules as any other. Everything
+//! else passes through unread, and only the rules for tunnels apply to it.
+
+// This module reads bytes that others choose.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
+use std::net::Ipv6Addr;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+
+use crate::core::engine::TunnelSession;
+use crate::core::forward::{ProtocolContext, WireProtocol};
+use crate::middleware::RequestContext;
+use crate::middleware::matcher::MatchTarget;
+use crate::middleware::plugins::access_control::is_blocked;
+use crate::middleware::plugins::breakpoints::{
+    BreakpointContext, BreakpointResolution, BreakpointTier,
+};
+use crate::middleware::plugins::dns_override::overridden;
+use crate::middleware::plugins::mock::{MockBehavior, TunnelDecision, serve_first};
+use crate::transport::TransportContext;
+use crate::transport::lifecycle::wait_for_shutdown;
+use crate::transport::prefixed_io::PrefixedIo;
+use crate::transport::tls::{InterceptedClient, mitm_intercept, serve_intercepted_http};
+
+/// The first byte of a TLS connection: a record that carries a handshake.
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+/// How long a client may stay silent before oproxy asks the server whether it is
+/// the one to speak first, as mail and database servers are.
+const CLIENT_SPEAKS_FIRST: Duration = Duration::from_millis(300);
+
+/// A connection to a client, whatever watches over it.
+pub trait ClientStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ClientStream for S {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Connect,
+    Socks5,
+}
+
+/// Where a client wants to go.
+#[derive(Debug, Clone)]
+pub struct TunnelTarget {
+    pub via: Via,
+    /// A name or an address, without brackets.
+    pub host: String,
+    pub port: u16,
+}
+
+impl TunnelTarget {
+    pub fn authority(&self) -> String {
+        authority(&self.host, self.port)
+    }
+
+    fn request(&self, peer: Option<std::net::SocketAddr>) -> RequestContext {
+        let (scheme, wire) = match self.via {
+            Via::Connect => ("https", WireProtocol::Http1),
+            Via::Socks5 => ("socks5", WireProtocol::Socks5),
+        };
+        RequestContext {
+            method: "CONNECT".to_string(),
+            uri: format!("{scheme}://{}", self.authority()),
+            host: self.host.clone(),
+            remote_addr: peer.map(|peer| peer.to_string()),
+            protocol_context: Some(ProtocolContext::tunnel(wire, scheme)),
+            downstream_protocol: Some(wire.label().to_string()),
+            ..Default::default()
+        }
+    }
+}
+
+fn authority(host: &str, port: u16) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Why a client does not get its tunnel.
+#[derive(Debug)]
+pub struct Refusal {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl Refusal {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+/// A tunnel that the client may use.
+pub struct Tunnel {
+    context: TransportContext,
+    target: TunnelTarget,
+    request: RequestContext,
+    /// Tunnels whose requests are read have one only if a tunnel rule applied.
+    session: Option<TunnelSession>,
+    /// Set if the server must answer before the client is told that all is well.
+    upstream: Option<TcpStream>,
+}
+
+impl Tunnel {
+    /// Applies the rules for tunnels, and connects to the server if oproxy does not
+    /// read tunnels.
+    pub async fn open(
+        context: TransportContext,
+        target: TunnelTarget,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Result<Self, Refusal> {
+        let mut tunnel = Self {
+            request: target.request(peer),
+            context,
+            target,
+            session: None,
+            upstream: None,
+        };
+        match tunnel.admit().await {
+            Ok(()) => Ok(tunnel),
+            Err(refusal) => {
+                tunnel.record_failure(&refusal).await;
+                Err(refusal)
+            }
+        }
+    }
+
+    async fn admit(&mut self) -> Result<(), Refusal> {
+        self.apply_mock().await?;
+        self.apply_breakpoint().await?;
+        if self.context.engine.interceptor().is_none() {
+            self.apply_access_rules().await?;
+            self.upstream = Some(self.connect().await?);
+        }
+        Ok(())
+    }
+
+    async fn apply_mock(&mut self) -> Result<(), Refusal> {
+        let served = serve_first(
+            &self.context.mock_rules,
+            &self.request,
+            |behavior| match behavior {
+                MockBehavior::TunnelDecision { decision } => Some(decision.clone()),
+                _ => None,
+            },
+        );
+        let Some((rule_id, TunnelDecision { allow, delay_ms })) = served.await else {
+            return Ok(());
+        };
+        if let Some(session) = self.session().await {
+            session.mock_served(rule_id);
+        }
+        sleep(Duration::from_millis(delay_ms)).await;
+        if allow {
+            Ok(())
+        } else {
+            let message = "Refused by a tunnel mock rule";
+            Err(Refusal::new(StatusCode::FORBIDDEN, message))
+        }
+    }
+
+    async fn apply_breakpoint(&mut self) -> Result<(), Refusal> {
+        let breakpoints = self.context.breakpoint_manager.clone();
+        let paused = BreakpointContext::Request(Box::new(self.request.clone()));
+        let tier = BreakpointTier::Tunnel;
+        if !breakpoints.pauses(tier, &paused).await {
+            return Ok(());
+        }
+        let session_id = match self.session().await {
+            Some(session) => session.id().to_string(),
+            None => String::new(),
+        };
+        let sessions = &self.context.session_manager;
+        match breakpoints.pause(sessions, &session_id, tier, paused).await {
+            BreakpointResolution::Drop => {
+                let message = "Dropped at a tunnel breakpoint";
+                Err(Refusal::new(StatusCode::FORBIDDEN, message))
+            }
+            BreakpointResolution::Continue | BreakpointResolution::Modify(_) => Ok(()),
+        }
+    }
+
+    async fn apply_access_rules(&self) -> Result<(), Refusal> {
+        let rules = self.context.access_rules.read().await;
+        // Whether unread traffic is HTTP or HTTPS is unknown, so a rule for either
+        // counts.
+        let blocked = ["http", "https"].into_iter().any(|scheme| {
+            let target = MatchTarget {
+                protocol: Some(scheme.to_string()),
+                ..MatchTarget::from_request(&self.request)
+            };
+            is_blocked(&rules, &target)
+        });
+        if blocked {
+            let message = "Blocked by access control rule";
+            return Err(Refusal::new(StatusCode::FORBIDDEN, message));
+        }
+        Ok(())
+    }
+
+    /// Passes the client's connection on until it ends.
+    pub async fn serve(mut self, mut io: impl ClientStream, client: InterceptedClient) {
+        let mut shutdown = client.shutdown.clone();
+        let Some(ca) = self.context.engine.interceptor().cloned() else {
+            return self.pass_on(io, &mut shutdown).await;
+        };
+
+        let access = self.apply_access_rules().await;
+        let first = tokio::select! {
+            first = self.who_speaks_first(&mut io, access.is_ok()) => first,
+            _ = wait_for_shutdown(&mut shutdown) => return,
+        };
+        let sent = match first {
+            First::Client(sent) => sent,
+            First::Server(upstream) => {
+                self.upstream = Some(upstream);
+                Vec::new()
+            }
+        };
+        let traffic = Traffic::of(&sent);
+        let io = PrefixedIo::new(sent, io);
+        let authority = self.target.authority();
+        match traffic {
+            Traffic::Tls => {
+                let host = self.target.host.clone();
+                match mitm_intercept(io, host, authority, ca, client).await {
+                    Ok(()) => self.record_interception(),
+                    Err(message) => self.record_client_failure(&message).await,
+                }
+            }
+            // A client that reaches the web UI through a tunnel must not get proxied
+            // requests to oproxy itself.
+            Traffic::Http if !self.leads_back() => {
+                serve_intercepted_http(io, format!("http://{authority}"), false, client).await;
+                self.record_interception();
+            }
+            Traffic::Http | Traffic::Other => {
+                if self.target.via == Via::Connect {
+                    self.request.uri = format!("http://{authority}");
+                }
+                match access {
+                    Ok(()) => self.pass_on(io, &mut shutdown).await,
+                    Err(refusal) => self.record_failure(&refusal).await,
+                }
+            }
+        }
+    }
+
+    /// Waits for the first bytes. A silent client may be waiting for the server.
+    async fn who_speaks_first(&self, io: &mut impl ClientStream, may_connect: bool) -> First {
+        let server_speaks = async {
+            sleep(CLIENT_SPEAKS_FIRST).await;
+            if may_connect
+                && let Ok(upstream) = self.connect().await
+                && upstream.peek(&mut [0]).await.is_ok_and(|read| read > 0)
+            {
+                return upstream;
+            }
+            std::future::pending().await
+        };
+        let mut sent = vec![0; 8192];
+        tokio::select! {
+            read = io.read(&mut sent) => {
+                sent.truncate(read.unwrap_or(0));
+                First::Client(sent)
+            }
+            upstream = server_speaks => First::Server(upstream),
+        }
+    }
+
+    fn leads_back(&self) -> bool {
+        let url = format!("http://{}", self.target.authority());
+        self.context.engine.is_self_proxy(&url, None)
+    }
+
+    /// Copies bytes both ways. An unread tunnel cannot tell when it is idle, so a
+    /// shutdown stops it at once.
+    async fn pass_on(mut self, mut io: impl ClientStream, shutdown: &mut watch::Receiver<bool>) {
+        self.session().await;
+        let mut upstream = match self.upstream.take() {
+            Some(upstream) => upstream,
+            None => match self.connect().await {
+                Ok(upstream) => upstream,
+                Err(refusal) => return self.record_failure(&refusal).await,
+            },
+        };
+        tokio::select! {
+            copied = tokio::io::copy_bidirectional(&mut io, &mut upstream) => {
+                let (up, down) = copied.unwrap_or_else(|error| {
+                    tracing::debug!(%error, host = %self.target.host, "Tunnel broke off");
+                    (0, 0)
+                });
+                if let Some(session) = self.session.take() {
+                    session.closed(up, down);
+                }
+            }
+            _ = wait_for_shutdown(shutdown) => {
+                tracing::debug!(host = %self.target.host, "Tunnel stopped by shutdown");
+            }
+        }
+    }
+
+    async fn connect(&self) -> Result<TcpStream, Refusal> {
+        // Only the connection uses an overridden address. Rules, sessions and
+        // certificates need the name that the client asked for.
+        let host = overridden(&self.context.dns_overrides, &self.target.host).await;
+        let host = host.as_deref().unwrap_or(&self.target.host);
+        let connecting = TcpStream::connect((host, self.target.port));
+        match timeout(self.context.connect_timeout, connecting).await {
+            Ok(Ok(upstream)) => Ok(upstream),
+            Ok(Err(error)) => {
+                let message = format!("The server could not be reached: {error}");
+                Err(Refusal::new(StatusCode::BAD_GATEWAY, message))
+            }
+            Err(_) => {
+                let message = "The server did not accept the connection in time";
+                Err(Refusal::new(StatusCode::GATEWAY_TIMEOUT, message))
+            }
+        }
+    }
+
+    /// The session of this tunnel, unless its host is not to be recorded.
+    async fn session(&mut self) -> Option<&TunnelSession> {
+        if self.session.is_none() && self.context.records(&self.target.host).await {
+            let sessions = self.context.session_manager.clone();
+            self.session = Some(TunnelSession::open(sessions, self.request.clone()));
+        }
+        self.session.as_ref()
+    }
+
+    async fn record_failure(&mut self, refusal: &Refusal) {
+        self.session().await;
+        if let Some(session) = self.session.take() {
+            session.failed(refusal.status, &refusal.message);
+        }
+    }
+
+    async fn record_client_failure(mut self, message: &str) {
+        // Logs commonly use this status for clients that hang up.
+        let status = StatusCode::from_u16(499).expect("a valid status");
+        self.record_failure(&Refusal::new(status, message)).await;
+    }
+
+    /// The requests in the tunnel have sessions of their own.
+    fn record_interception(self) {
+        if let Some(session) = self.session {
+            session.closed(0, 0);
+        }
+    }
+}
+
+enum First {
+    Client(Vec<u8>),
+    Server(TcpStream),
+}
+
+/// What a client sends through a tunnel.
+#[derive(Debug, PartialEq, Eq)]
+enum Traffic {
+    Tls,
+    Http,
+    Other,
+}
+
+impl Traffic {
+    /// Tells from the first bytes that arrived together.
+    fn of(sent: &[u8]) -> Self {
+        match sent.first() {
+            Some(&TLS_HANDSHAKE_RECORD) => Self::Tls,
+            Some(_) if starts_http1(sent) => Self::Http,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Whether a request line of HTTP/1 comes first, for a path on the server. The line
+/// may be longer than what has arrived.
+fn starts_http1(sent: &[u8]) -> bool {
+    let line = sent.split(|&byte| byte == b'\n').next().unwrap_or(sent);
+    let complete = line.len() < sent.len();
+    let mut parts = line.trim_ascii_end().split(|&byte| byte == b' ');
+    let is_method = |method: &[u8]| {
+        !method.is_empty()
+            && method
+                .iter()
+                .all(|byte| byte.is_ascii_uppercase() || *byte == b'-')
+    };
+    parts.next().is_some_and(is_method)
+        && parts.next().is_some_and(|path| path.starts_with(b"/"))
+        && (!complete
+            || parts
+                .next()
+                .is_some_and(|version| version.starts_with(b"HTTP/1.")))
+}

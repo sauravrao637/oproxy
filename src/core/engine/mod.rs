@@ -13,15 +13,18 @@ mod recording;
 mod reply;
 mod rules;
 mod send;
-mod socks5_sessions;
 mod target;
+mod tunnel_sessions;
 mod upstream_body;
+mod websocket;
 mod wire;
 
 pub(crate) use in_flight::{Ended, InFlight, RequestBody};
 pub(crate) use recording::{TerminalSessionGuard, end_of_response};
 pub(crate) use send::{Patience, UpstreamReply};
 pub(crate) use target::PreparedUpstream;
+pub(crate) use tunnel_sessions::TunnelSession;
+pub(crate) use websocket::{NotOpened, UpstreamWebSocket};
 pub use wire::{is_binary_content_type, protocol_label};
 
 use crate::middleware::{
@@ -213,6 +216,12 @@ impl ProxyEngine {
     pub async fn set_upstream_proxy(&self, proxy_url: Option<&str>) {
         let proxy_url = proxy_url.map(str::to_string);
         self.clients.write().await.set_upstream_proxy(proxy_url);
+    }
+
+    /// The authority that signs certificates for TLS in tunnels. Without it, oproxy
+    /// does not read what tunnels carry.
+    pub(crate) fn interceptor(&self) -> Option<&Arc<crate::certs::CertificateAuthority>> {
+        self.ca.as_ref().filter(|_| self.mitm_enabled)
     }
 
     /// Returns the current max body buffer size.

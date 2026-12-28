@@ -56,8 +56,20 @@ For Java, first make a trust store:
 keytool -importcert -noprompt -alias oproxy -file oproxy-ca.crt -keystore oproxy.p12 -storepass changeit
 ```
 
-Set `http_proxy`, or `-Dhttp.proxyHost` and `-Dhttp.proxyPort`, for `http://` URLs. Node.js
-sends those through a `CONNECT` tunnel, which oproxy passes on without showing what is inside.
+Set `http_proxy`, or `-Dhttp.proxyHost` and `-Dhttp.proxyPort`, for `http://` URLs.
+
+## What oproxy reads in a tunnel
+
+Clients open a tunnel with `CONNECT` or through [SOCKS5](socks5.md). oproxy looks at what they
+send first:
+
+- TLS, on any port, and plain HTTP/1 are read. Every request has its own session, and all rules
+  apply to it.
+- Anything else passes through unread. The session shows how much went each way, and only access
+  rules, tunnel mocks and tunnel breakpoints apply.
+
+If a client ends the TLS handshake, for example because it does not trust the CA, its tunnel is
+recorded with status `499` and the reason.
 
 ## Limitations
 
@@ -66,7 +78,7 @@ sends those through a `CONNECT` tunnel, which oproxy passes on without showing w
 - Certificate-pinned applications may reject the generated certificate.
 - Deleting `root.key` or `root.crt` changes the CA and invalidates previously installed trust.
 - The CA endpoint returns `404` only if CA initialization is unavailable; runtime initialization normally creates the CA even when MITM is disabled.
-- SOCKS5 captures sessions only when MITM is active and the target port is treated as TLS.
+- Without MITM, tunnels pass through unread.
 
 ## Security Considerations
 

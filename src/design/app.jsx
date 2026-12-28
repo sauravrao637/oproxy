@@ -38,7 +38,7 @@ const APP_FILTERS = [
   { key: 'http', label: 'HTTP', title: 'HTTP requests' },
   { key: 'ws', label: 'WS', title: 'WebSocket' },
   { key: 'grpc', label: 'gRPC', title: 'gRPC' },
-  { key: 'tunnel', label: 'Tunnel', title: 'TCP/SOCKS tunnels' },
+  { key: 'tunnel', label: 'Tunnel', title: 'CONNECT and SOCKS5 tunnels that are not read' },
 ];
 
 function protocolToken(value) {

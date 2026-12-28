@@ -153,7 +153,7 @@ pub(crate) fn end_of_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::forward::{ApplicationProtocol, BodyMode, ProtocolContext};
+    use crate::core::forward::{ApplicationProtocol, BodyMode, ProtocolContext, WireProtocol};
     use crate::session::SessionManager;
     use axum::http::Version;
     use std::sync::Arc;
@@ -192,7 +192,11 @@ mod tests {
                 ),
             ),
             ("websocket", "GET", ProtocolContext::websocket("ws")),
-            ("socks5", "CONNECT", ProtocolContext::socks5_tunnel()),
+            (
+                "socks5",
+                "CONNECT",
+                ProtocolContext::tunnel(WireProtocol::Socks5, "socks5"),
+            ),
         ];
 
         for (name, method, context) in cases {

@@ -13,7 +13,7 @@ use bytes::Bytes;
 
 use crate::core::forward::encode_grpc_frame;
 use crate::middleware::plugins::breakpoints::{
-    BreakpointContext, BreakpointManager, BreakpointResolution,
+    BreakpointContext, BreakpointManager, BreakpointResolution, BreakpointTier,
 };
 use crate::middleware::{
     BodyObserver, HeaderMap, Middleware, MiddlewareAction, RequestContext, ResponseContext,
@@ -395,7 +395,12 @@ impl GrpcStreamObserver {
             BreakpointContext::Response(Box::new(self.message_response_context(compressed, proto)))
         };
         self.breakpoint_manager
-            .pause_frame(&self.session_manager, &self.session_id, context)
+            .pause(
+                &self.session_manager,
+                &self.session_id,
+                BreakpointTier::Frame,
+                context,
+            )
             .await
     }
 
@@ -467,7 +472,7 @@ impl GrpcStreamObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::middleware::plugins::breakpoints::{BreakpointTier, BreakpointType};
+    use crate::middleware::plugins::breakpoints::BreakpointType;
     fn make_ctx(content_type: &str, uri: &str) -> RequestContext {
         let mut headers = crate::middleware::HeaderMap::new();
         headers.insert("content-type", content_type.to_string());
@@ -786,16 +791,8 @@ mod tests {
         resolution: BreakpointResolution,
     ) {
         tokio::spawn(async move {
-            loop {
-                let pending = manager.pending.read().await;
-                if let Some(id) = pending.keys().next().cloned() {
-                    drop(pending);
-                    let _ = manager.resolve_breakpoint(&id, resolution).await;
-                    return;
-                }
-                drop(pending);
-                tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
-            }
+            let (id, _) = manager.next_held().await;
+            let _ = manager.resolve_breakpoint(&id, resolution).await;
         });
     }
 
@@ -1010,23 +1007,13 @@ mod tests {
         let modified_proto = Bytes::from_static(b"\x0a\x03new");
         let manager_for_task = manager.clone();
         tokio::spawn(async move {
-            loop {
-                let pending = manager_for_task.pending.read().await;
-                if let Some((id, bp)) = pending.iter().next() {
-                    let mut context = bp.context.clone();
-                    let id = id.clone();
-                    drop(pending);
-                    if let BreakpointContext::Response(res) = &mut context {
-                        res.body = modified_proto.clone();
-                    }
-                    let _ = manager_for_task
-                        .resolve_breakpoint(&id, BreakpointResolution::Modify(Box::new(context)))
-                        .await;
-                    return;
-                }
-                drop(pending);
-                tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+            let (id, mut context) = manager_for_task.next_held().await;
+            if let BreakpointContext::Response(res) = &mut context {
+                res.body = modified_proto;
             }
+            let _ = manager_for_task
+                .resolve_breakpoint(&id, BreakpointResolution::Modify(Box::new(context)))
+                .await;
         });
 
         let mw = make_mw_with_breakpoints(sm.clone(), manager);

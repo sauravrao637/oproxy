@@ -532,33 +532,28 @@ def _run_socks5_cases(host, port, base_url, admin_token):
         from fixtures.socks_checks import wait_tunnel_capture
         from uuid import uuid4
         # A fresh destination distinguishes this tunnel from prior captures.
-        origin = HTTPServer(("127.0.0.1", 0), EchoHandler)
-        worker = threading.Thread(target=origin.serve_forever, daemon=True)
+        marker = uuid4().bytes
+        origin = socket.create_server(("127.0.0.1", 0))
+        port = origin.getsockname()[1]
+
+        def echo():
+            with origin.accept()[0] as peer:
+                peer.sendall(peer.recv(4096))
+
+        worker = threading.Thread(target=echo, daemon=True)
         worker.start()
-        port = origin.server_address[1]
-        marker = uuid4().hex
         try:
             with socks5_connect_raw("127.0.0.1", port) as sock:
-                sock.sendall((f"GET /{marker} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
-                              "Connection: close\r\n\r\n").encode())
-                response = b""
-                while True:
-                    chunk = sock.recv(4096)
-                    if not chunk:
-                        break
-                    response += chunk
-            headers, body = response.split(b"\r\n\r\n", 1)
-            assert headers.split(b"\r\n", 1)[0].endswith(b" 200 OK"), headers
-            payload = json.loads(body)
-            assert payload["method"] == "GET" and payload["path"] == f"/{marker}", payload
+                # Not HTTP or TLS, so oproxy cannot read it.
+                sock.sendall(b"\0" + marker)
+                assert sock.recv(4096) == b"\0" + marker
             def capture_api(method, path):
                 headers = {"x-oproxy-admin-token": admin_token} if admin_token else {}
                 return requests.request(method, base_url + path, headers=headers, timeout=10)
             wait_tunnel_capture(capture_api, "127.0.0.1", port)
             record(name, PASS, "unique destination, terminal SOCKS5 tunnel and bidirectional bytes verified")
         finally:
-            origin.shutdown()
-            origin.server_close()
+            origin.close()
             worker.join(timeout=3)
 
     def t_socks5_refuses_invalid_version(name):

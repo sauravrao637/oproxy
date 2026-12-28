@@ -3,14 +3,12 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest,
-    protocol::{CloseFrame, Message},
-};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
 use crate::AppState;
 use crate::core::engine::{
-    Ended, InFlight, Patience, PreparedUpstream, RequestBody, is_binary_content_type,
+    Ended, InFlight, NotOpened, Patience, PreparedUpstream, RequestBody, UpstreamWebSocket,
+    is_binary_content_type,
 };
 use crate::core::forward::{
     ApplicationProtocol, BodyMode, ProtocolContext, WireProtocol, encode_grpc_frame,
@@ -23,7 +21,6 @@ use crate::middleware::{HeaderMap, RequestContext, ResponseContext, header_value
 use crate::redaction::loggable_url;
 use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
 use crate::session::{InspectionMetrics, SessionSource, WsDirection, WsFrame};
-use crate::transport::websocket::open_websocket;
 
 use super::admin_egress_policy_response;
 
@@ -167,7 +164,7 @@ struct ForwardFrameCollector<'a> {
 }
 
 struct PreparedWebSocketForward {
-    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    headers: HeaderMap,
     session_id: String,
     url: String,
     frames: Vec<ForwardWsFrameReq>,
@@ -494,19 +491,23 @@ pub(super) async fn forward_websocket_exchange(
 ) -> Result<ForwardWsResp, ForwardWsFailure> {
     let prepared = prepare_websocket_forward(state, req).await?;
     let PreparedWebSocketForward {
-        request,
+        headers,
         session_id,
         url,
         frames,
         protocol,
     } = prepared;
     let started = std::time::Instant::now();
-    let mut ws = open_websocket(request, &state.dns_overrides)
-        .await
-        .map_err(|error| {
-            record_ws_failure(state, session_id.clone(), &url, started, error.to_string())
-        })?
-        .0;
+    let opened = state.proxy_engine.open_websocket(&url, &headers).await;
+    let (mut ws, _) = opened.map_err(|error| {
+        let error = match error {
+            NotOpened::Declined(status, ..) => {
+                format!("The server answered {status} and did not open a WebSocket")
+            }
+            NotOpened::Failed(error) => error,
+        };
+        record_ws_failure(state, session_id.clone(), &url, started, error)
+    })?;
 
     let mut collector = ForwardFrameCollector::new(state, &session_id);
     for frame in frames {
@@ -596,25 +597,8 @@ async fn prepare_websocket_forward(
             .await;
     }
 
-    let mut request = match req.url.as_str().into_client_request() {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(ForwardWsFailure::BadRequest(e.to_string()));
-        }
-    };
-    for (name, value) in req.headers {
-        if is_ws_forward_header(&name)
-            && let (Ok(name), Ok(value)) = (
-                axum::http::HeaderName::from_bytes(name.as_bytes()),
-                axum::http::HeaderValue::from_bytes(value.as_bytes()),
-            )
-        {
-            request.headers_mut().append(name, value);
-        }
-    }
-
     Ok(PreparedWebSocketForward {
-        request,
+        headers: req.headers,
         session_id,
         url: req.url,
         frames: req.frames,
@@ -645,9 +629,7 @@ async fn collect_websocket_replies(
     session_id: &str,
     url: &str,
     started: std::time::Instant,
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    ws: &mut UpstreamWebSocket,
     collector: &mut ForwardFrameCollector<'_>,
 ) -> Result<(), ForwardWsFailure> {
     while let Ok(Some(next)) = tokio::time::timeout(WS_FORWARD_REPLY_TIMEOUT, ws.next()).await {
@@ -812,19 +794,6 @@ fn ws_url_to_http(url: &reqwest::Url) -> Result<reqwest::Url, String> {
     Ok(out)
 }
 
-fn is_ws_forward_header(name: &str) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "host"
-            | "connection"
-            | "upgrade"
-            | "sec-websocket-key"
-            | "sec-websocket-version"
-            | "sec-websocket-accept"
-            | "content-length"
-    )
-}
-
 fn record_ws_message(
     state: &Arc<AppState>,
     session_id: &str,
@@ -899,15 +868,6 @@ mod tests {
             ws_url_to_http(&wss).unwrap().as_str(),
             "https://example.test/socket"
         );
-    }
-
-    #[test]
-    fn websocket_forward_header_filter_blocks_handshake_headers() {
-        assert!(!is_ws_forward_header("Connection"));
-        assert!(!is_ws_forward_header("sec-websocket-key"));
-        assert!(!is_ws_forward_header("content-length"));
-        assert!(is_ws_forward_header("authorization"));
-        assert!(is_ws_forward_header("x-trace-id"));
     }
 
     #[test]

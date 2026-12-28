@@ -78,10 +78,9 @@ impl ProxyHttpService {
         }
 
         if is_websocket_upgrade(&req) {
-            let session_id = uuid::Uuid::new_v4().to_string();
             // Not MITM'd - the request's own URI/Host already reflect the
             // real upstream, so no destination override is needed here.
-            return Ok(handle_websocket(req, self.context, session_id, peer, shutdown, None).await);
+            return Ok(handle_websocket(req, self.context, peer, shutdown, None).await);
         }
 
         let req = req.map(Body::new);
@@ -137,40 +136,15 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::RwLock;
 
-    use crate::core::engine::{ProxyEngine, ProxyEngineConfig};
     use crate::transport::idle_timeout::IdleTimeout;
-    use crate::transport::lifecycle::ConnectionSupervisor;
     use crate::transport::slots::ConnectionSlots;
 
     const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
     fn test_service() -> ProxyHttpService {
         let app = Router::new().route("/ok", get(|| async { "transport-ok" }));
-        let engine = Arc::new(ProxyEngine::new(ProxyEngineConfig {
-            middleware_chain: Arc::new(RwLock::new(
-                crate::middleware::chain::MiddlewareChain::new(),
-            )),
-            mitm_enabled: false,
-            bind_host: "127.0.0.1".to_string(),
-            ..Default::default()
-        }));
-        let context = TransportContext {
-            session_manager: Arc::new(crate::session::SessionManager::new(10_000)),
-            breakpoint_manager: Arc::new(
-                crate::middleware::plugins::breakpoints::BreakpointManager::new(),
-            ),
-            mock_rules: Arc::new(RwLock::new(Vec::new())),
-            connections: ConnectionSupervisor::new(100),
-            engine,
-            dns_overrides: Arc::new(RwLock::new(
-                crate::middleware::plugins::dns_override::DnsOverrides::new(),
-            )),
-            inspect_ws_frames: true,
-            connect_timeout: Duration::from_millis(50),
-            handshake_timeout: Duration::from_millis(50),
-        };
+        let context = TransportContext::for_tests();
         ProxyHttpService::new(app, context)
     }
 
@@ -256,7 +230,7 @@ mod tests {
             }
         }
         let response = String::from_utf8_lossy(&response);
-        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
     }
 
     /// Serves one connection over a pipe, so the paused clock can jump ahead.

@@ -200,7 +200,7 @@ impl ApiHandler {
     }
 
     pub async fn list_pending(&self) -> Vec<PendingBreakpointInfo> {
-        let pending = self.breakpoint_manager.pending.read().await;
+        let pending = self.breakpoint_manager.pending();
         pending
             .values()
             .map(|bp| PendingBreakpointInfo {

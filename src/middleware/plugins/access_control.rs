@@ -38,6 +38,19 @@ impl AccessRule {
 
 pub type SharedAccessRules = Arc<RwLock<Vec<AccessRule>>>;
 
+/// Whether the rules keep a request from its server: a block rule matches it, or
+/// there are allow rules and none does.
+pub fn is_blocked(rules: &[AccessRule], target: &MatchTarget) -> bool {
+    let of = |action| {
+        rules
+            .iter()
+            .filter(move |rule| rule.enabled && rule.action == action)
+    };
+    let applies = |rule: &AccessRule| rule.location.matches(target);
+    of(AccessAction::Block).any(applies)
+        || (of(AccessAction::Allow).next().is_some() && !of(AccessAction::Allow).any(applies))
+}
+
 pub struct AccessControlMiddleware {
     pub rules: SharedAccessRules,
 }
@@ -79,35 +92,10 @@ impl Middleware for AccessControlMiddleware {
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
-        let rules = self.rules.read().await;
-        let enabled: Vec<&AccessRule> = rules.iter().filter(|r| r.enabled).collect();
-        if enabled.is_empty() {
-            return MiddlewareAction::Continue;
+        if is_blocked(&self.rules.read().await, &MatchTarget::from_request(ctx)) {
+            ctx.mock_response = Some(Self::block_response(403));
+            return MiddlewareAction::StopAndReturn;
         }
-
-        let target = MatchTarget::from_request(ctx);
-
-        // Block rules: any match → 403 immediately.
-        for rule in enabled.iter().filter(|r| r.action == AccessAction::Block) {
-            if rule.location.matches(&target) {
-                ctx.mock_response = Some(Self::block_response(403));
-                return MiddlewareAction::StopAndReturn;
-            }
-        }
-
-        // Allow rules: if any exist, the request must match at least one.
-        let allow_rules: Vec<&&AccessRule> = enabled
-            .iter()
-            .filter(|r| r.action == AccessAction::Allow)
-            .collect();
-        if !allow_rules.is_empty() {
-            let allowed = allow_rules.iter().any(|r| r.location.matches(&target));
-            if !allowed {
-                ctx.mock_response = Some(Self::block_response(403));
-                return MiddlewareAction::StopAndReturn;
-            }
-        }
-
         MiddlewareAction::Continue
     }
 }

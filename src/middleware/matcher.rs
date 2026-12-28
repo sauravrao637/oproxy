@@ -107,14 +107,16 @@ pub struct MatchTarget {
 impl Location {
     /// Returns `true` if every set condition matches `target`.
     pub fn matches(&self, target: &MatchTarget) -> bool {
-        if let Some(proto) = self.protocol.as_deref().filter(|p| !p.is_empty()) {
-            match &target.protocol {
-                Some(actual) if actual.eq_ignore_ascii_case(proto) => {}
-                _ => return false,
-            }
+        if let Some(expected) = self.protocol.as_deref().filter(|p| !p.is_empty())
+            && !target.protocol.as_deref().is_some_and(|actual| {
+                actual.eq_ignore_ascii_case(expected)
+                    || http_scheme(actual).eq_ignore_ascii_case(expected)
+            })
+        {
+            return false;
         }
         if let Some(port) = self.port
-            && Some(port) != target.port
+            && Some(port) != target.effective_port()
         {
             return false;
         }
@@ -145,7 +147,7 @@ impl Location {
             return false;
         }
         if let Some(host) = self.host.as_deref().filter(|h| !h.is_empty())
-            && !self.match_str(host, &target.host)
+            && !self.matches_host(host, target)
         {
             return false;
         }
@@ -180,6 +182,19 @@ impl Location {
         })
     }
 
+    /// Host names have no case. A pattern may include the port.
+    fn matches_host(&self, pattern: &str, target: &MatchTarget) -> bool {
+        let pattern = match self.mode {
+            MatchMode::Glob => pattern.to_ascii_lowercase(),
+            MatchMode::Regex => format!("(?i){pattern}"),
+        };
+        let host = target.host.to_ascii_lowercase();
+        self.match_str(&pattern, &host)
+            || target
+                .effective_port()
+                .is_some_and(|port| self.match_str(&pattern, &format!("{host}:{port}")))
+    }
+
     fn match_str(&self, pattern: &str, value: &str) -> bool {
         match self.mode {
             MatchMode::Glob => glob_match(pattern, value),
@@ -198,6 +213,16 @@ impl Location {
 }
 
 impl MatchTarget {
+    /// The port, also if the URL leaves it to the scheme.
+    fn effective_port(&self) -> Option<u16> {
+        self.port
+            .or_else(|| match http_scheme(self.protocol.as_deref()?) {
+                "http" => Some(80),
+                "https" => Some(443),
+                _ => None,
+            })
+    }
+
     /// Build a target from a proxied request. Parses host/port from
     /// [`RequestContext::host`] and path/query from
     /// [`RequestContext::uri`] (which may be origin-form `/p?q` or
@@ -208,7 +233,9 @@ impl MatchTarget {
         // Prefer host parsed from an absolute URI; otherwise the Host header.
         let host_authority = uri_host.unwrap_or_else(|| ctx.host.clone());
         let (host, port) = split_host_port(&host_authority);
-        let protocol = protocol.or_else(|| ctx.destination.as_deref().and_then(|d| parse_uri(d).0));
+        let protocol = protocol
+            .or_else(|| ctx.destination.as_deref().and_then(|d| parse_uri(d).0))
+            .or_else(|| scheme_of(ctx.protocol_context.as_ref()));
         let (wire_protocol, application_protocol, body_mode) =
             protocol_tokens(ctx.protocol_context.as_ref());
         MatchTarget {
@@ -227,30 +254,22 @@ impl MatchTarget {
     /// Build a target for matching against a response. Uses the originating
     /// request metadata injected by the engine into [`ResponseContext`]:
     /// `request_host` (authority) and `request_method`. Path/query are parsed
-    /// from `request_uri`. Protocol is not reliably available on responses and
-    /// is left as `None` (a Location with `protocol` set will not match).
+    /// from `request_uri`.
     pub fn from_response(ctx: &crate::middleware::ResponseContext) -> Self {
-        let (_, _, path, query) = parse_uri(&ctx.request_uri);
+        let (protocol, _, path, query) = parse_uri(&ctx.request_uri);
         let (host, port) = split_host_port(&ctx.request_host);
+        let (wire_protocol, application_protocol, body_mode) =
+            protocol_tokens(ctx.protocol_context.as_ref());
         MatchTarget {
-            protocol: None,
+            protocol: protocol.or_else(|| scheme_of(ctx.protocol_context.as_ref())),
             method: ctx.request_method.clone(),
             host,
             port,
             path,
             query,
-            wire_protocol: ctx
-                .protocol_context
-                .as_ref()
-                .map(|p| p.downstream.match_value().to_string()),
-            application_protocol: ctx
-                .protocol_context
-                .as_ref()
-                .map(|p| p.application.match_value().to_string()),
-            body_mode: ctx
-                .protocol_context
-                .as_ref()
-                .map(|p| p.body_mode.match_value().to_string()),
+            wire_protocol,
+            application_protocol,
+            body_mode,
         }
     }
 }
@@ -266,6 +285,21 @@ fn protocol_tokens(
         ),
         None => (None, None, None),
     }
+}
+
+/// WebSockets start as HTTP, so rules for `http` and `https` cover them.
+fn http_scheme(scheme: &str) -> &str {
+    match scheme {
+        "ws" => "http",
+        "wss" => "https",
+        other => other,
+    }
+}
+
+fn scheme_of(protocol: Option<&crate::core::forward::ProtocolContext>) -> Option<String> {
+    protocol
+        .map(|protocol| protocol.scheme.clone())
+        .filter(|scheme| !scheme.is_empty())
 }
 
 fn matches_token(actual: &Option<String>, expected: &str) -> bool {
@@ -456,6 +490,66 @@ mod tests {
         assert!(!loc.matches(&target("GET", "api.example.com", None, "/v1/users", "")));
         // path matches but host does not
         assert!(!loc.matches(&target("GET", "other.com", None, "/v2/users", "")));
+    }
+
+    #[test]
+    fn hosts_match_in_any_case_and_with_a_port() {
+        for (pattern, mode, host, port, expected) in [
+            (
+                "API.Example.com",
+                MatchMode::Glob,
+                "api.example.COM",
+                None,
+                true,
+            ),
+            ("^API", MatchMode::Regex, "api.example.com", None, true),
+            ("api.test:443", MatchMode::Glob, "api.test", None, true),
+            (
+                "api.test:8443",
+                MatchMode::Glob,
+                "api.test",
+                Some(8443),
+                true,
+            ),
+            ("api.test:8443", MatchMode::Glob, "api.test", None, false),
+            (
+                r"api\.test:8443$",
+                MatchMode::Regex,
+                "api.test",
+                Some(8443),
+                true,
+            ),
+        ] {
+            let location = Location {
+                host: Some(pattern.into()),
+                mode,
+                ..Default::default()
+            };
+            let target = target("GET", host, port, "/", "");
+            assert_eq!(location.matches(&target), expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn schemes_match_websockets_and_responses() {
+        let https = Location {
+            protocol: Some("https".into()),
+            port: Some(443),
+            ..Default::default()
+        };
+        let response = |uri: &str| crate::middleware::ResponseContext {
+            request_uri: uri.into(),
+            request_host: "a.test".into(),
+            ..Default::default()
+        };
+        for (uri, expected) in [
+            ("https://a.test/", true),
+            ("wss://a.test/", true),
+            ("http://a.test/", false),
+        ] {
+            let target = MatchTarget::from_response(&response(uri));
+            assert_eq!(https.matches(&target), expected, "{uri}");
+        }
     }
 
     #[test]

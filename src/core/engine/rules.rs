@@ -5,9 +5,30 @@ use crate::middleware::{
     InterceptedResponse, MiddlewareAction, RequestContext, ResponseContext, chain::MiddlewareChain,
     plugins::inspection::strip_internal_headers,
 };
-use crate::session::{BodySizes, FlowStage, SessionEvent};
+use crate::session::{BodySizes, FlowStage, SessionEvent, SharedSessionManager};
 use axum::http::StatusCode;
 use tracing::info;
+
+/// An exchange whose rules are running. A breakpoint or a delay can outlast the
+/// client's patience, and then its session shows that.
+struct Waiting<'a> {
+    /// `None` once the rules are done.
+    sessions: Option<SharedSessionManager>,
+    exchange: &'a mut InFlight,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some(sessions) = self.sessions.take() {
+            drop(TerminalSessionGuard::new(
+                Some(sessions),
+                &self.exchange.request,
+                self.exchange.started_at,
+                "Client closed the connection while rules held the request.",
+            ));
+        }
+    }
+}
 
 impl ProxyEngine {
     /// Lets rules change the request or answer it themselves.
@@ -15,7 +36,13 @@ impl ProxyEngine {
         if exchange.applies_rules {
             let received = exchange.request.clone();
             let chain = self.chain().await;
-            let action = chain.execute_request(&mut exchange.request).await;
+            let mut waiting = Waiting {
+                sessions: self.sessions().await,
+                exchange,
+            };
+            let action = chain.execute_request(&mut waiting.exchange.request).await;
+            waiting.sessions = None;
+            drop(waiting);
             if !exchange.request.same_message(&received) {
                 self.record_changed_request(&exchange.request).await;
             }

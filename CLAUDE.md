@@ -181,9 +181,9 @@ Key env vars: `OPROXY_PORT`, `OPROXY_BIND_HOST`, `OPROXY_MITM_ENABLED`, `OPROXY_
 
 `SessionManager` is an `RwLock<IndexMap<String, Exchange>>` with a cap-based eviction (oldest dropped when `max_sessions` is reached) and a `broadcast::Sender<()>` that fires on every change (SSE + webhook dispatcher).
 
-### SOCKS5 listener
+### Tunnels
 
-`transport/socks5.rs` implements RFC 1928 no-auth handshake. Integrated in `main.rs` when `config.socks5_port` is set — second `TcpListener` calls `transport::socks5::handshake()` then either `tunnel()` (plain TCP) or MITM path.
+`transport/tunnel.rs` serves what `CONNECT` (`transport/connect.rs`) and the optional SOCKS5 listener (`transport/socks5.rs`, RFC 1928 without authentication, on `config.socks5_port`) open. `Tunnel::open` applies the rules for tunnels; `Tunnel::serve` looks at the first bytes: TLS goes to `transport/tls.rs`, plain HTTP/1 is served directly, and anything else is copied unread and recorded by `core/engine/tunnel_sessions.rs`. WebSockets (`transport/websocket.rs`) use the engine's clients to connect, so trust, DNS overrides and the upstream proxy apply to them.
 
 ### Lua scripting
 

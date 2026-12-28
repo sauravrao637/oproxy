@@ -96,7 +96,7 @@ impl ProxyEngine {
             headers,
             host,
             // Rules may choose another one.
-            destination: mitm_destination,
+            destination: mitm_destination.or_else(|| secure_origin(uri)),
             connection_id,
             stream_id,
             downstream_protocol: Some(protocol_label(request.version()).to_string()),
@@ -120,6 +120,14 @@ impl ProxyEngine {
         debug!(?plan, "Forwarding capability plan decided");
         plan.forward_class == ForwardClass::Streaming
     }
+}
+
+/// The server of an `https://` URL, which HTTP/3 clients and some others ask for
+/// without a tunnel.
+fn secure_origin(uri: &axum::http::Uri) -> Option<String> {
+    let secure = uri.scheme() == Some(&axum::http::uri::Scheme::HTTPS);
+    let authority = uri.authority().filter(|_| secure)?;
+    Some(format!("https://{authority}"))
 }
 
 fn is_length_limit(error: &axum::Error) -> bool {
