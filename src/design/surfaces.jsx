@@ -61,113 +61,105 @@ function notifyOk(message) {
   setTimeout(() => el.remove(), 3000);
 }
 
-function ask(label, value = '') {
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+/** Tab moves around inside a dialog, never to the page behind it. */
+function keepFocusInside(dialog, event) {
+  if (event.key !== 'Tab') return;
+  const items = [...dialog.querySelectorAll('a[href], button, input, select, textarea, summary')]
+    .filter(item => !item.disabled && item.getClientRects().length > 0);
+  const edge = event.shiftKey ? items[0] : items.at(-1);
+  const atEdge = document.activeElement === edge || (event.shiftKey && document.activeElement === dialog);
+  if (!atEdge) return;
+  event.preventDefault();
+  (event.shiftKey ? items.at(-1) : items[0])?.focus();
+}
+
+/**
+ * Shows a form over the page. Resolves to `read(form)` once submitted, or to
+ * `dismissed`. `fields` is HTML, so callers escape what they put in it.
+ */
+function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role = 'dialog', className = '', dismissed = null, read }) {
   return new Promise(resolve => {
+    const previous = document.activeElement;
     const overlay = document.createElement('div');
     overlay.className = 'ui-dialog-backdrop';
     overlay.innerHTML = `
-      <form class="ui-dialog">
-        <h3>${label}</h3>
-        <input class="cmp-input" value="${String(value || '').replace(/"/g, '&quot;')}" />
+      <form class="ui-dialog ${className}" role="${role}" aria-modal="true" aria-label="${escapeHtml(title)}">
+        <h3>${escapeHtml(title)}</h3>
+        ${fields}
         <div class="ui-dialog-actions">
           <button type="button" class="btn ghost" data-cancel>Cancel</button>
-          <button type="submit" class="btn primary">Save</button>
+          <button type="submit" class="btn ${tone}">${escapeHtml(submit)}</button>
         </div>
       </form>`;
     document.body.appendChild(overlay);
-    const input = overlay.querySelector('input');
-    const close = (result) => { overlay.remove(); resolve(result); };
-    overlay.querySelector('[data-cancel]').addEventListener('click', () => close(null));
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(null); });
-    overlay.querySelector('form').addEventListener('submit', e => { e.preventDefault(); close(input.value.trim()); });
-    input.focus(); input.select();
+    const form = overlay.querySelector('form');
+    const close = (result) => { overlay.remove(); previous?.focus?.(); resolve(result); };
+    form.addEventListener('submit', e => { e.preventDefault(); close(read(form)); });
+    overlay.querySelector('[data-cancel]').addEventListener('click', () => close(dismissed));
+    overlay.addEventListener('click', e => { if (e.target === overlay) close(dismissed); });
+    overlay.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') close(dismissed);
+      keepFocusInside(form, e);
+    });
+    const first = form.querySelector('input, textarea, select, [data-cancel]');
+    first.focus();
+    first.select?.();
   });
 }
 
+function ask(label, value = '') {
+  return showForm({
+    title: label,
+    fields: `<input class="cmp-input" aria-label="${escapeHtml(label)}" value="${escapeHtml(value)}" />`,
+    read: form => form.querySelector('input').value.trim(),
+  });
+}
+
+function formField(field) {
+  const name = escapeHtml(field.name);
+  const label = `<span>${escapeHtml(field.label || field.name)}</span>`;
+  const options = (field.options || []).map(({ value, label: text }) => ({ value: escapeHtml(value), text: escapeHtml(text || value), raw: value }));
+  switch (field.type) {
+    case 'select': {
+      const items = options.map(o => `<option value="${o.value}"${String(o.raw) === String(field.value || '') ? ' selected' : ''}>${o.text}</option>`);
+      return `<label class="ui-field">${label}<select class="cmp-input" name="${name}">${items.join('')}</select></label>`;
+    }
+    case 'textarea':
+      return `<label class="ui-field">${label}<textarea class="cmp-input" name="${name}" rows="${field.rows || 4}">\n${escapeHtml(field.value)}</textarea></label>`;
+    case 'checkboxGroup': {
+      const items = options.map(o => `<label class="ui-cb-row"><input type="checkbox" name="${name}" value="${o.value}"${(field.value || []).includes(o.raw) ? ' checked' : ''} />${o.text}</label>`);
+      return `<div class="ui-field">${label}<div class="ui-cb-group">${items.join('')}</div></div>`;
+    }
+    default:
+      return `<label class="ui-field">${label}<input class="cmp-input" name="${name}" value="${escapeHtml(field.value)}" placeholder="${escapeHtml(field.placeholder)}" /></label>`;
+  }
+}
+
 function formDialog(title, fields) {
-  return new Promise(resolve => {
-    const overlay = document.createElement('div');
-    overlay.className = 'ui-dialog-backdrop';
-    const fieldHtml = fields.map(f => {
-      const value = String(f.value || '').replace(/"/g, '&quot;');
-      const label = String(f.label || f.name);
-      if (f.type === 'select') {
-        const options = (f.options || []).map(opt => {
-          const selected = String(opt.value) === String(f.value || '') ? ' selected' : '';
-          return `<option value="${String(opt.value).replace(/"/g, '&quot;')}"${selected}>${String(opt.label || opt.value)}</option>`;
-        }).join('');
-        return `<label class="ui-field"><span>${label}</span><select class="cmp-input" name="${f.name}">${options}</select></label>`;
-      }
-      if (f.type === 'textarea') {
-        return `<label class="ui-field"><span>${label}</span><textarea class="cmp-input" name="${f.name}" rows="${f.rows || 4}">${String(f.value || '')}</textarea></label>`;
-      }
-      if (f.type === 'checkboxGroup') {
-        const checks = (f.options || []).map(opt => {
-          const checked = (f.value || []).includes(opt.value) ? ' checked' : '';
-          return `<label class="ui-cb-row"><input type="checkbox" name="${f.name}" value="${String(opt.value).replace(/"/g, '&quot;')}"${checked} />${String(opt.label || opt.value)}</label>`;
-        }).join('');
-        return `<div class="ui-field"><span>${label}</span><div class="ui-cb-group">${checks}</div></div>`;
-      }
-      return `<label class="ui-field"><span>${label}</span><input class="cmp-input" name="${f.name}" value="${value}" placeholder="${String(f.placeholder || '').replace(/"/g, '&quot;')}" /></label>`;
-    }).join('');
-    overlay.innerHTML = `
-      <form class="ui-dialog ui-form-dialog">
-        <h3>${title}</h3>${fieldHtml}
-        <div class="ui-dialog-actions">
-          <button type="button" class="btn ghost" data-cancel>Cancel</button>
-          <button type="submit" class="btn primary">Save</button>
-        </div>
-      </form>`;
-    document.body.appendChild(overlay);
-    const close = (result) => { overlay.remove(); resolve(result); };
-    overlay.querySelector('[data-cancel]').addEventListener('click', () => close(null));
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(null); });
-    overlay.querySelector('form').addEventListener('submit', e => {
-      e.preventDefault();
-      const data = {};
-      fields.forEach(f => {
-        if (f.type === 'checkboxGroup') {
-          data[f.name] = Array.from(overlay.querySelectorAll(`[name="${f.name}"]:checked`)).map(el => el.value);
-        } else {
-          const el = overlay.querySelector(`[name="${f.name}"]`);
-          data[f.name] = el ? el.value.trim() : '';
-        }
-      });
-      close(data);
-    });
-    const first = overlay.querySelector('input, textarea, select');
-    first?.focus(); first?.select?.();
+  return showForm({
+    title,
+    className: 'ui-form-dialog',
+    fields: fields.map(formField).join(''),
+    read: form => {
+      const data = new FormData(form);
+      return Object.fromEntries(fields.map(({ name, type }) => [
+        name, type === 'checkboxGroup' ? data.getAll(name) : String(data.get(name) ?? '').trim(),
+      ]));
+    },
   });
 }
 
 function confirmAction(message, confirmLabel = 'Confirm', tone = 'primary') {
-  return new Promise(resolve => {
-    const overlay = document.createElement('div');
-    overlay.className = 'ui-dialog-backdrop';
-    const buttonClass = tone === 'danger' ? 'btn danger' : 'btn primary';
-    overlay.innerHTML = `
-      <form class="ui-dialog" role="alertdialog" aria-modal="true">
-        <h3></h3>
-        <div class="ui-dialog-actions">
-          <button type="button" class="btn ghost" data-cancel>Cancel</button>
-          <button type="submit" class="${buttonClass}">${confirmLabel}</button>
-        </div>
-      </form>`;
-    // Messages can hold rule and file names, so never treat them as HTML.
-    overlay.querySelector('h3').textContent = message;
-    overlay.querySelector('form').setAttribute('aria-label', message);
-    document.body.appendChild(overlay);
-    const previous = document.activeElement;
-    const close = (result) => { overlay.remove(); previous?.focus?.(); resolve(result); };
-    const cancel = overlay.querySelector('[data-cancel]');
-    cancel.focus();
-    cancel.addEventListener('click', () => close(false));
-    overlay.addEventListener('keydown', e => {
-      e.stopPropagation();
-      if (e.key === 'Escape') close(false);
-    });
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(false); });
-    overlay.querySelector('form').addEventListener('submit', e => { e.preventDefault(); close(true); });
+  return showForm({
+    title: message,
+    submit: confirmLabel,
+    tone: tone === 'danger' ? 'danger' : 'primary',
+    role: 'alertdialog',
+    dismissed: false,
+    read: () => true,
   });
 }
 
@@ -302,21 +294,9 @@ function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, childr
     return () => previous?.focus?.();
   }, []);
 
-  /** Tab moves around inside the dialog, never to the page behind it. */
-  const keepFocus = (event) => {
-    if (event.key !== 'Tab') return;
-    const items = [...ref.current.querySelectorAll('a[href], button, input, select, textarea, summary')]
-      .filter(item => !item.disabled && item.getClientRects().length > 0);
-    const edge = event.shiftKey ? items[0] : items.at(-1);
-    const atEdge = document.activeElement === edge || (event.shiftKey && document.activeElement === ref.current);
-    if (!atEdge) return;
-    event.preventDefault();
-    (event.shiftKey ? items.at(-1) : items[0])?.focus();
-  };
-
   return (
     <div className="ui-dialog-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div ref={ref} tabIndex={-1} onKeyDown={keepFocus} className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
+      <div ref={ref} tabIndex={-1} onKeyDown={event => keepFocusInside(ref.current, event)} className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
         style={{ maxWidth: width, width: '92vw', maxHeight: '92vh', outline: 'none', display: 'flex', flexDirection: 'column' }}
         onClick={e => e.stopPropagation()}>
         <h3 style={{ margin: '0 0 12px', flexShrink: 0 }}>{title}</h3>
@@ -1759,7 +1739,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                   <div className="url">
                     {/* Proxied requests carry the full URL, others only the path. */}
                     {!/^\w+:\/\//.test(ctx.uri || ctx.request_uri) && <span className="host">{ctx.host || ''}</span>}
-                    <span className="path">{ctx.uri || ctx.request_uri || ''}</span>
+                    <span className="path">{window.redactText(ctx.uri || ctx.request_uri || '')}</span>
                   </div>
                   <div className="when">
                     {isReq ? 'request' : `response ${ctx.status || ''}`} · held · {s.bp_type || ''} {isExpanded ? '▾' : '▸'}

@@ -124,7 +124,7 @@ function saveColWidths(widths) {
 // ── Context menu for creating rules/mocks/breakpoints from sessions ───────────
 
 function sessionMenuTitle(s) {
-  return `${s.displayMethod || s.method} ${s.host || ''} ${s.path || '/'}`.trim();
+  return `${s.displayMethod || s.method} ${s.host || ''} ${s.shownPath || '/'}`.trim();
 }
 
 function buildSessionMenu(session, actions = {}) {
@@ -287,7 +287,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                 {hasBulk && (
                   <td className="cell-check" onClick={(e) => e.stopPropagation()}>
                     <input type="checkbox"
-                           aria-label={`Select session ${s.displayMethod || s.method} ${s.status || 'pending'} ${s.host}${s.path}`}
+                           aria-label={`Select session ${s.displayMethod || s.method} ${s.status || 'pending'} ${s.host}${s.shownPath}`}
                            checked={bulkSel?.has(s.id) || false}
                            onChange={() => onBulkToggle(s.id)} />
                   </td>
@@ -299,8 +299,8 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                   </span>
                 </td>
                 <td className="cell-host" title={s.host}>{s.host}</td>
-                <td className="cell-path" title={s.path + s.query}>
-                  {s.path}{s.query && <span className="dim">{s.query}</span>}
+                <td className="cell-path" title={s.shownPath + s.shownQuery}>
+                  {s.shownPath}{s.shownQuery && <span className="dim">{s.shownQuery}</span>}
                   {s.tags.includes('replay')   && <span className="tag-badge replay">REPLAY</span>}
                   {s.tags.includes('mock')     && <span className="tag-badge mock">MOCK</span>}
                   {s.tags.includes('rewrite')  && <span className="tag-badge rewrite">REWRITE</span>}
@@ -351,7 +351,7 @@ function StructureView({ sessions, selectedId, onSelect, emptyState, sessionActi
   const tree = React.useMemo(() => {
     const t = {};
     sessions.forEach(s => {
-      const segs = s.path.split('/').filter(Boolean);
+      const segs = s.shownPath.split('/').filter(Boolean);
       const seg = segs[0] || '/';
       t[s.host] = t[s.host] || {};
       t[s.host][seg] = t[s.host][seg] || [];
@@ -416,7 +416,7 @@ function StructureView({ sessions, selectedId, onSelect, emptyState, sessionActi
                              if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) openSessionMenu(e, s, true);
                            }}>
                         <span className="cell-method" data-m={s.method}>{s.method}</span>
-                        <span className="path">{s.path}{s.query && <span className="dim">{s.query}</span>}</span>
+                        <span className="path">{s.shownPath}{s.shownQuery && <span className="dim">{s.shownQuery}</span>}</span>
                         <span className="status cell-status" data-c={statusBucket(s.status)}>{s.status || '⏸'}</span>
                       </div>
                     ))}

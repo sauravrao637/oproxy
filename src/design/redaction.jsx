@@ -16,6 +16,9 @@ const SENSITIVE_PAIR = new RegExp([
   String.raw`(\\"[^"\\]+|"(?:[^"\\]|\\.)+|'(?:[^'\\]|\\.)+|[^&\r\n"'<>\\]+)`,
 ].join(''), 'gi');
 
+// `scheme://user:password@host`
+const URL_PASSWORD = /(\b[a-z][a-z0-9+.-]{0,20}:\/\/[^\s:/?#@]{0,256}:)[^\s/?#]+@/gi;
+
 function isSensitiveKey(key) {
   const name = String(key || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   return /^(set)?cookie$|(authorization|token)$|password|passwd|secret|apikey/.test(name);
@@ -36,8 +39,10 @@ function redactMultipart(text) {
 }
 
 function redactText(text) {
-  return redactMultipart(text).replace(SENSITIVE_PAIR, (_, key, separator, value) =>
-    key + separator + /^(\\"|"|')?/.exec(value)[0] + REDACTED);
+  return redactMultipart(text)
+    .replace(URL_PASSWORD, `$1${REDACTED}@`)
+    .replace(SENSITIVE_PAIR, (_, key, separator, value) =>
+      key + separator + /^(\\"|"|')?/.exec(value)[0] + REDACTED);
 }
 
 function redactValueByKey(key, value) {
@@ -74,5 +79,7 @@ Object.assign(window, {
   isSensitiveKey,
   redactHeaders,
   redactBodyText,
+  redactJsonValue,
+  redactText,
   redactValueByKey,
 });

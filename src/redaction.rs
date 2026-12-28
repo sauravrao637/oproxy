@@ -27,6 +27,12 @@ static SENSITIVE_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
+/// `scheme://user:password@host`
+static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\b[a-z][a-z0-9+.-]{0,20}://[^\s:/?#@]{0,256}:)[^\s/?#]+@")
+        .expect("valid regex")
+});
+
 pub fn is_sensitive_key(key: &str) -> bool {
     let key: String = key
         .chars()
@@ -45,6 +51,7 @@ pub fn is_sensitive_key(key: &str) -> bool {
 /// URLs, form bodies and JSON cut short by the capture limit.
 pub fn redact_text(text: &str) -> String {
     let text = redact_multipart(text);
+    let text = URL_PASSWORD.replace_all(&text, format!("${{1}}{REDACTED}@"));
     SENSITIVE_PAIR
         .replace_all(&text, |pair: &Captures| {
             let quote = opening_quote(&pair[3]);

@@ -250,7 +250,7 @@ function normalizeInspectorData(data) {
       kind: 'jwt',
       header: data.jwt.header || {},
       payload: data.jwt.claims || {},
-      valid: !data.jwt.alg_none_warning,
+      unsigned: !!data.jwt.alg_none_warning,
       expired: !!data.jwt.expired,
       expAt: data.jwt.expired ? null : (data.jwt.claims?.exp || null),
       expiresIn: (() => {
@@ -347,6 +347,10 @@ function adaptExchange(exchange, idx) {
     host: parts.host,
     path: parts.path,
     query: parts.query,
+    // The address without its secrets, for display.
+    shownUrl: redactText(parts.url),
+    shownPath: redactText(parts.path),
+    shownQuery: redactText(parts.query),
     status,
     statusText: STATUS_TEXT[status] || '',
     type: inferredType,
@@ -472,7 +476,7 @@ function buildCurlFromSession(s) {
   } else if (s.reqBody) {
     parts.push('--data-raw', shellQuote(s.reqBody));
   }
-  parts.push(shellQuote(s.url));
+  parts.push(shellQuote(s.shownUrl));
   return parts.join(' ');
 }
 
@@ -482,6 +486,7 @@ function buildRawCurlFromSession(s) {
   if (bucket === 'tunnel') return '';
   return buildCurlFromSession({
     ...s,
+    shownUrl: s.url,
     reqHeaders: s.reqHeadersRaw ?? s.reqHeaders,
     reqBody: s.reqBodyRaw ?? s.reqBody,
   });
@@ -493,7 +498,7 @@ function buildWebsocketCommandFromSession(s, raw = false) {
   Object.entries(headers || {})
     .filter(([k]) => isReplayableHeader(k))
     .forEach(([k, v]) => parts.push('-H', shellQuote(`${k}: ${v}`)));
-  parts.push(shellQuote(s.url));
+  parts.push(shellQuote(raw ? s.url : s.shownUrl));
   return parts.join(' ');
 }
 
@@ -1505,7 +1510,7 @@ function App() {
     setActiveRail('compose');
   };
 
-  const sessionContextLabel = (s) => `${s.displayMethod || s.method} ${s.host || ''} ${s.path || '/'}`.trim();
+  const sessionContextLabel = (s) => `${s.displayMethod || s.method} ${s.host || ''} ${s.shownPath || '/'}`.trim();
 
   const askAssistantAboutSession = (s) => {
     if (!s) return;
@@ -1518,10 +1523,10 @@ function App() {
         id: s.id,
         method: s.displayMethod || s.method,
         status: s.status || null,
-        url: s.url,
+        url: s.shownUrl,
         host: s.host,
-        path: s.path,
-        query: s.query,
+        path: s.shownPath,
+        query: s.shownQuery,
         app_protocol: s.appProtocol,
         wire_protocol: s.wireProtocol,
         type: s.type,
