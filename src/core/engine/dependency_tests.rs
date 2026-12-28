@@ -152,7 +152,7 @@ async fn assert_intercepted_tls(
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        engine.clients.write().await.default = ClientPair {
+        engine.clients.write().await.default = clients::ClientPair {
             timed: client.clone(),
             streaming: client,
         };

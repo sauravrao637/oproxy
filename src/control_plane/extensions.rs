@@ -6,10 +6,10 @@ use crate::middleware::plugins::lua_engine::LuaScript;
 use crate::middleware::plugins::mock::MockRule;
 use crate::storage;
 
-use super::storage_error_response;
+use super::{forward::replay_sessions, storage_error_response};
 
 pub(super) async fn start_playback(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.api_handler.start_playback().await;
+    replay_sessions(&state).await;
     axum::http::StatusCode::OK
 }
 

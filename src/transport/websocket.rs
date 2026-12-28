@@ -321,7 +321,7 @@ pub async fn handle_websocket(
 
     // Record the session request head.
     sm.record_request(session_id.clone(), request_context);
-    sm.record_response_with_metrics(
+    sm.record_response(
         session_id.clone(),
         prepared.response_context(negotiated_subprotocol.as_deref()),
         ws_upgrade_metrics(),
@@ -383,7 +383,7 @@ async fn handle_mock_websocket(
     } = context;
     let subprotocol = first_offered_subprotocol(&prepared.headers);
     session_manager.record_request(session_id.clone(), request_context);
-    session_manager.record_response_with_metrics(
+    session_manager.record_response(
         session_id.clone(),
         prepared.response_context(subprotocol.as_deref()),
         ws_upgrade_metrics(),

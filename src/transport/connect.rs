@@ -88,7 +88,7 @@ fn record_tunnel_outcome(
         TunnelOutcome::Unreachable(error) => (502, format!("upstream unreachable: {error}"), 0, 0),
         TunnelOutcome::TimedOut => (504, "upstream connect timed out".to_string(), 0, 0),
     };
-    session_manager.record_response_with_metrics(
+    session_manager.record_response(
         session_id.clone(),
         crate::middleware::ResponseContext {
             status,

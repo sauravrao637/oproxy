@@ -423,17 +423,23 @@ impl Proxy {
         .await;
     }
 
-    /// The only session, as the API returns it once it is complete. Recording
-    /// happens in the background, so it can finish after the reply arrives.
+    /// The only session.
     async fn session(&self) -> Value {
+        self.sessions(1).await.remove(0)
+    }
+
+    /// The sessions, as the API returns them once they are complete. Recording
+    /// happens in the background, so it can finish after the reply arrives.
+    async fn sessions(&self, count: usize) -> Vec<Value> {
         let list = "/admin/sessions?include_bodies=true";
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let mut sessions = self.admin(Method::GET, list, Value::Null).await;
-            if sessions["total"] == 1 && sessions["sessions"][0]["response"].is_object() {
-                return sessions["sessions"][0].take();
+            let mut answer = self.admin(Method::GET, list, Value::Null).await;
+            let sessions = answer["sessions"].as_array_mut().unwrap();
+            if sessions.len() == count && sessions.iter().all(|s| s["response"].is_object()) {
+                return std::mem::take(sessions);
             }
-            assert!(tokio::time::Instant::now() < deadline, "{sessions:#}");
+            assert!(tokio::time::Instant::now() < deadline, "{answer:#}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -583,6 +589,59 @@ async fn replies_too_large_to_change_are_passed_on_and_marked() {
         proxy.send(Sender::Client, &url).await;
         assert_eq!(proxy.session().await["tags"], json!(["streamed"]));
         proxy.clear(list).await;
+    }
+}
+
+/// Nothing looks at an upload that is too large to hold, but its session must
+/// still tell how large it was.
+#[tokio::test]
+async fn uploads_too_large_to_hold_are_marked_with_their_size() {
+    const SIZE: usize = 200_000;
+    let proxy = Proxy::start().await;
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/upload", origin.local_addr().unwrap());
+    let count = |body: axum::body::Bytes| async move { body.len().to_string() };
+    let app = Router::new().route("/upload", axum::routing::post(count));
+    tokio::spawn(async move { axum::serve(origin, app).await });
+
+    let reply = proxy.client.post(&url).body("x".repeat(SIZE)).send().await;
+    assert_eq!(reply.unwrap().text().await.unwrap(), SIZE.to_string());
+    let session = proxy.session().await;
+    assert_eq!(session["tags"], json!(["streamed"]));
+    assert_eq!(session["metrics"]["request_size_bytes"], json!(SIZE));
+}
+
+/// A replay repeats what was sent, so rules must not change it a second time.
+#[tokio::test]
+async fn replays_send_the_recorded_request_again() {
+    let proxy = Proxy::start().await;
+    let mut origin = Origin::start(false).await;
+    let double = json!({"type": "replace_body", "pattern": "body", "replacement": "body body"});
+    let list = proxy.add(Side::Request, &By::Rule(double), "").await;
+    let url = format!("http://{}/api/old?a=1&b=", origin.address);
+    let first = proxy.send(Sender::Client, &url).await;
+    let sent = origin.received.recv().await.unwrap();
+    assert_eq!(sent.body, "old body body");
+
+    let playback = "/admin/playback";
+    proxy.admin(Method::POST, playback, Value::Null).await;
+    assert_eq!(origin.received.recv().await.unwrap(), sent);
+    let sessions = proxy.sessions(2).await;
+    let of_kind = |kind| sessions.iter().find(|session| session["source"] == kind);
+    let replay = of_kind("playback").expect("a replay");
+    assert_eq!(recorded(replay), sent);
+    assert_eq!(reply_in(&replay["response"]), first);
+    assert_eq!(replay["tags"], json!(["replay"]));
+    proxy.clear(list).await;
+
+    // A replay that fails shows why, like any other request.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+    proxy.send(Sender::Client, &url).await;
+    proxy.admin(Method::POST, playback, Value::Null).await;
+    for session in proxy.sessions(2).await {
+        assert_eq!(session["response"]["status"], 502);
     }
 }
 

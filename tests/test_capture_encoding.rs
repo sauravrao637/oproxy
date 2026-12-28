@@ -149,6 +149,7 @@ async fn mixed_session_storage_uses_decoded_budget_and_rejects_corruption_atomic
                 Some("text/plain"),
                 (id == "marked").then_some("gzip"),
             ),
+            Default::default(),
         );
     }
     let path = std::env::temp_dir().join(format!("capture-{}.json", uuid::Uuid::new_v4()));

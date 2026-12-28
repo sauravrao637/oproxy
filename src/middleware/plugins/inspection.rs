@@ -1,23 +1,16 @@
-use crate::core::engine::end_of_response;
+use crate::core::{decompression::SentBody, engine::end_of_response};
 use crate::middleware::{
     BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext, StreamEnd, is_grpc,
 };
-use crate::session::SharedSessionManager;
+use crate::session::{BodySizes, SharedSessionManager};
 use async_trait::async_trait;
 use bytes::Bytes;
 use uuid::Uuid;
 
-/// Fallback cap on the streamed-response body retained for session recording
-/// when a middleware chain is built without an explicit value (matches
-/// `Config::default().max_body_bytes` / `ProxyEngineConfig`'s own default).
-/// Production wiring (`runtime/state.rs`) passes the real configured value via
-/// `with_max_retained_body_bytes` instead of relying on this constant.
-const DEFAULT_MAX_RETAINED_BODY_BYTES: usize = 10 * 1024 * 1024;
-
 pub struct InspectionMiddleware {
     session_manager: SharedSessionManager,
     label: &'static str,
-    max_retained_body_bytes: usize,
+    observes: bool,
 }
 
 impl InspectionMiddleware {
@@ -25,7 +18,7 @@ impl InspectionMiddleware {
         Self {
             session_manager,
             label: "InspectionMiddleware",
-            max_retained_body_bytes: DEFAULT_MAX_RETAINED_BODY_BYTES,
+            observes: true,
         }
     }
 
@@ -35,18 +28,8 @@ impl InspectionMiddleware {
         Self {
             session_manager,
             label: "InspectionMiddleware:response-pass",
-            max_retained_body_bytes: DEFAULT_MAX_RETAINED_BODY_BYTES,
+            observes: false,
         }
-    }
-
-    /// Caps how much of a streamed response body `InspectionObserver` retains
-    /// for the session record (the client still receives every byte
-    /// regardless of this cap - only what's kept in the in-memory log is
-    /// bounded). Mirrors the equivalent cap the engine's own manual
-    /// SSE/chunked-buffering path enforces via `max_body_bytes`.
-    pub fn with_max_retained_body_bytes(mut self, max: usize) -> Self {
-        self.max_retained_body_bytes = max;
-        self
     }
 }
 
@@ -62,8 +45,12 @@ impl Middleware for InspectionMiddleware {
         }
     }
 
-    fn stream_observer(&self, req: &RequestContext) -> Option<Box<dyn BodyObserver>> {
-        if req.skip_recording {
+    fn stream_observer(
+        &self,
+        req: &RequestContext,
+        body_limit: usize,
+    ) -> Option<Box<dyn BodyObserver>> {
+        if req.skip_recording || !self.observes {
             return None;
         }
         let session_id = req.session_id.clone()?;
@@ -75,8 +62,8 @@ impl Middleware for InspectionMiddleware {
             byte_count: 0,
             retained: Vec::new(),
             request: Vec::new(),
-            request_cut: false,
-            max_retained_body_bytes: self.max_retained_body_bytes,
+            request_byte_count: 0,
+            body_limit,
         }))
     }
 
@@ -121,82 +108,15 @@ impl Middleware for InspectionMiddleware {
         if ctx.response_body_observer_pending || ctx.terminal_recording_pending {
             return MiddlewareAction::Continue;
         }
-        let tags = std::mem::take(&mut ctx.tags);
-        // Use the session ID injected during on_request for exact lookup.
-        // This fixes correlation when multiple concurrent requests target the same URI.
-        let session = match ctx.session_id {
-            Some(ref id) => self.session_manager.get_recorded_session(id).await,
-            None => {
-                // No correlated request session. The previous URI-match fallback was
-                // removed because it mis-attributed responses under concurrent
-                // same-URI requests; dropping the record is safer than corrupting one.
-                tracing::warn!(
-                    uri = %crate::redaction::loggable_url(&ctx.request_uri),
-                    "response has no session_id; skipping correlation"
-                );
-                None
-            }
-        };
-
-        if let Some(session) = session {
-            if session.response.is_some() {
-                return MiddlewareAction::Continue;
-            }
-
-            let latency_ms = (chrono::Utc::now() - session.timestamp).num_milliseconds() as u64;
-            // `body` is now the canonical decoded bytes, so its length is the real
-            // response size. Fall back to Content-Length only when the body wasn't
-            // buffered (e.g. streamed responses leave it empty).
-            let response_size_bytes = if ctx.body.is_empty() {
-                content_length(&ctx.headers).unwrap_or(0)
-            } else {
-                ctx.body.len()
-            };
-            let metrics = crate::session::InspectionMetrics {
-                latency_ms,
-                request_size_bytes: session.request.body.len(),
-                response_size_bytes,
-                status_code: ctx.status,
-                ttfb_ms: ctx.ttfb_ms,
-                body_ms: ctx.body_ms,
-                protocol: ctx.protocol.clone(),
-                ..Default::default()
-            };
-            // Telemetry: emit a per-exchange OTel span. Gated to the
-            // `otel` feature — the finalized-exchange clone only happens when the
-            // feature is on, so default builds pay nothing.
-            #[cfg(feature = "otel")]
-            {
-                let mut finalized = session.clone();
-                finalized.response = Some(ctx.clone());
-                finalized.metrics = Some(metrics.clone());
-                crate::telemetry::export_exchange(&finalized);
-            }
-            self.session_manager.record_response_with_metrics(
-                session.id.clone(),
-                ctx.clone(),
-                metrics,
-            );
-            if !tags.is_empty() {
-                let mut merged = session.tags.clone();
-                for tag in tags {
-                    if !merged.iter().any(|existing| existing == &tag) {
-                        merged.push(tag);
-                    }
-                }
-                self.session_manager
-                    .annotate(&session.id, None, Some(merged))
-                    .await;
-            }
-        }
-
+        self.session_manager
+            .finish_exchange(ctx.clone(), BodySizes::default())
+            .await;
         MiddlewareAction::Continue
     }
 }
 
 /// Per-stream observer that records an exchange after the response body has
-/// been fully streamed. Created by [`InspectionMiddleware::stream_observer`];
-/// driven by `forward_stream` in the engine.
+/// been fully streamed. Created by [`InspectionMiddleware::stream_observer`].
 struct InspectionObserver {
     session_manager: SharedSessionManager,
     session_id: String,
@@ -205,13 +125,13 @@ struct InspectionObserver {
     start: Option<std::time::Instant>,
     byte_count: u64,
     /// Body bytes retained so far for the session record. Bounded by
-    /// `max_retained_body_bytes`; the client still receives every byte
+    /// `body_limit`; the client still receives every byte
     /// regardless (this only caps what's kept in memory for the log).
     retained: Vec<u8>,
     /// The same for the request, saved when the exchange ends for any reason.
     request: Vec<u8>,
-    request_cut: bool,
-    max_retained_body_bytes: usize,
+    request_byte_count: u64,
+    body_limit: usize,
 }
 
 fn retain(kept: &mut Vec<u8>, chunk: &[u8], limit: usize) {
@@ -232,8 +152,8 @@ impl Drop for InspectionObserver {
 #[async_trait]
 impl BodyObserver for InspectionObserver {
     async fn on_request_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
-        self.request_cut |= self.request.len() + chunk.len() > self.max_retained_body_bytes;
-        retain(&mut self.request, &chunk, self.max_retained_body_bytes);
+        self.request_byte_count += chunk.len() as u64;
+        retain(&mut self.request, &chunk, self.body_limit);
         Some(chunk)
     }
 
@@ -244,7 +164,7 @@ impl BodyObserver for InspectionObserver {
 
     async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
         self.byte_count += chunk.len() as u64;
-        retain(&mut self.retained, &chunk, self.max_retained_body_bytes);
+        retain(&mut self.retained, &chunk, self.body_limit);
         Some(chunk)
     }
 
@@ -253,38 +173,27 @@ impl BodyObserver for InspectionObserver {
             return;
         };
         let start = self.start.unwrap_or_else(std::time::Instant::now);
-        let latency_ms = start.elapsed().as_millis() as u64;
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        res_ctx.body_ms = elapsed_ms.saturating_sub(res_ctx.ttfb_ms);
         res_ctx.body = Bytes::from(std::mem::take(&mut self.retained));
         res_ctx.push_flow(end_of_response(&end.error, res_ctx.status, start));
-        let metrics = crate::session::InspectionMetrics {
-            latency_ms,
-            request_size_bytes: self.request.len(),
-            response_size_bytes: self.byte_count as usize,
-            status_code: res_ctx.status,
-            ttfb_ms: res_ctx.ttfb_ms,
-            body_ms: latency_ms.saturating_sub(res_ctx.ttfb_ms),
-            protocol: res_ctx.protocol.clone(),
-            ..Default::default()
+        let request_seen = self.request_byte_count as usize;
+        let response_seen = self.byte_count as usize;
+        if response_seen == res_ctx.body.len() {
+            // The tag warns that the capture is partial and that rules could not act
+            // on it. Neither holds for a complete gRPC call.
+            if is_grpc(&res_ctx.headers) && request_seen == self.request.len() {
+                res_ctx.tags.retain(|tag| tag != "streamed");
+            }
+            // People want to read the body; the client got it as the server sent it.
+            SentBody::decode(&mut res_ctx, self.body_limit);
+        }
+        let sizes = BodySizes {
+            // Otherwise the engine held the body, and has recorded it.
+            request: (request_seen > 0).then_some(request_seen),
+            response: Some(response_seen),
         };
-        // The tag warns that the capture is partial and that rules could not act on
-        // it. Neither holds for a complete gRPC call.
-        if is_grpc(&res_ctx.headers)
-            && self.byte_count as usize == res_ctx.body.len()
-            && !self.request_cut
-        {
-            res_ctx.tags.retain(|tag| tag != "streamed");
-        }
-        let tags = res_ctx.tags.clone();
-        self.session_manager.record_response_with_metrics(
-            self.session_id.clone(),
-            res_ctx,
-            metrics,
-        );
-        if !tags.is_empty() {
-            self.session_manager
-                .annotate(&self.session_id, None, Some(tags))
-                .await;
-        }
+        self.session_manager.finish_exchange(res_ctx, sizes).await;
     }
 }
 
@@ -309,13 +218,6 @@ pub(crate) fn strip_internal_headers(headers: &mut crate::middleware::HeaderMap)
         let name = name.trim().to_ascii_lowercase();
         !INTERNAL_HEADERS.contains(&name.as_str())
     });
-}
-
-fn content_length(headers: &crate::middleware::HeaderMap) -> Option<usize> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
 }
 
 #[cfg(test)]
@@ -568,7 +470,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         let mut obs = mw
-            .stream_observer(&rq)
+            .stream_observer(&rq, usize::MAX)
             .expect("stream_observer must return Some");
         obs.on_response_head(&rs, start).await;
         let chunk1 = bytes::Bytes::from_static(b"hello ");

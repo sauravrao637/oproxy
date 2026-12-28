@@ -233,6 +233,7 @@ pub(super) fn upstream_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::Uri;
 
     fn headers_with_content_length(len: u64) -> crate::middleware::HeaderMap {
         let mut headers = crate::middleware::HeaderMap::new();
@@ -278,5 +279,49 @@ mod tests {
             infer_body_mode(&axum::http::Method::GET, &headers, 512 * 1024),
             BodyMode::Empty
         );
+    }
+
+    #[test]
+    fn display_request_uri_uses_mitm_destination_for_origin_form_requests() {
+        let uri: Uri = "/login?next=1".parse().unwrap();
+
+        assert_eq!(
+            display_request_uri(&uri, Some("https://example.com"), "example.com"),
+            "https://example.com/login?next=1"
+        );
+    }
+
+    #[test]
+    fn display_request_uri_preserves_absolute_forward_proxy_uri() {
+        let uri: Uri = "http://api.example.test/v1?q=1".parse().unwrap();
+
+        assert_eq!(
+            display_request_uri(&uri, None, "api.example.test"),
+            "http://api.example.test/v1?q=1"
+        );
+    }
+
+    #[test]
+    fn display_request_uri_keeps_root_path_for_mitm_requests() {
+        let uri: Uri = "/".parse().unwrap();
+
+        assert_eq!(
+            display_request_uri(&uri, Some("https://example.com"), "example.com"),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn upstream_path_is_what_follows_the_host() {
+        for (uri, path) in [
+            ("http://h/a?b=1", "/a?b=1"),
+            ("http://h", "/"),
+            ("http://h?b=1", "/?b=1"),
+            ("https://h:1/a?u=http://x/y", "/a?u=http://x/y"),
+            ("/a?u=http://x/y", "/a?u=http://x/y"),
+            ("http://h/a#part", "/a"),
+        ] {
+            assert_eq!(upstream_path(uri), path, "{uri}");
+        }
     }
 }

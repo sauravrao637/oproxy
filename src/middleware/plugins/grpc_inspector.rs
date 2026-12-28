@@ -296,7 +296,11 @@ impl Middleware for GrpcInspectorMiddleware {
         }
     }
 
-    fn stream_observer(&self, req: &RequestContext) -> Option<Box<dyn BodyObserver>> {
+    fn stream_observer(
+        &self,
+        req: &RequestContext,
+        _body_limit: usize,
+    ) -> Option<Box<dyn BodyObserver>> {
         if !Self::is_grpc(req) {
             return None;
         }
@@ -890,7 +894,7 @@ mod tests {
         record_call(&sm, grpc_ctx("/pkg.Svc/Method")).await;
         let mw = make_mw(sm.clone());
         let req = grpc_ctx("/pkg.Svc/Method");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
 
         let req_frame = grpc_frame(false, &[0x0a, 0x03, b'r', b'e', b'q']); // "req"
         let forwarded_req = obs.on_request_chunk(Bytes::from(req_frame.clone())).await;
@@ -922,7 +926,7 @@ mod tests {
         record_call(&sm, grpc_ctx("/pkg.Svc/Bidi")).await;
         let mw = make_mw(sm.clone());
         let req = grpc_ctx("/pkg.Svc/Bidi");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
         obs.on_response_head(&empty_res(), std::time::Instant::now())
             .await;
 
@@ -956,7 +960,7 @@ mod tests {
         record_call(&sm, grpc_ctx("/pkg.Svc/Unary")).await;
         let mw = make_mw(sm.clone());
         let req = grpc_ctx("/pkg.Svc/Unary");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
 
         let mut res = empty_res();
         res.headers
@@ -978,7 +982,9 @@ mod tests {
         let sm = make_sm();
         record_call(&sm, grpc_ctx("/pkg.Svc/Unary")).await;
         let mw = make_mw(sm.clone());
-        let mut obs = mw.stream_observer(&grpc_ctx("/pkg.Svc/Unary")).unwrap();
+        let mut obs = mw
+            .stream_observer(&grpc_ctx("/pkg.Svc/Unary"), usize::MAX)
+            .unwrap();
         obs.on_response_head(&empty_res(), std::time::Instant::now())
             .await;
         let mut trailers = HeaderMap::new();
@@ -1003,7 +1009,9 @@ mod tests {
         record_call(&sm, grpc_ctx("/pkg.Svc/Bidi")).await;
         let manager = std::sync::Arc::new(BreakpointManager::new());
         let mw = make_mw_with_breakpoints(sm.clone(), manager.clone());
-        let mut obs = mw.stream_observer(&grpc_ctx("/pkg.Svc/Bidi")).unwrap();
+        let mut obs = mw
+            .stream_observer(&grpc_ctx("/pkg.Svc/Bidi"), usize::MAX)
+            .unwrap();
         let frame = grpc_frame(false, b"message");
         let (a, b) = frame.split_at(6);
 
@@ -1036,7 +1044,7 @@ mod tests {
         auto_resolve(manager.clone(), BreakpointResolution::Drop).await;
         let mw = make_mw_with_breakpoints(sm.clone(), manager);
         let req = grpc_ctx("/pkg.Svc/Drop");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
 
         let frame = grpc_frame(false, &[0x0a, 0x03, b'd', b'r', b'p']);
         assert_eq!(
@@ -1087,7 +1095,7 @@ mod tests {
 
         let mw = make_mw_with_breakpoints(sm.clone(), manager);
         let req = grpc_ctx("/pkg.Svc/Modify");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
         obs.on_response_head(&empty_res(), std::time::Instant::now())
             .await;
 

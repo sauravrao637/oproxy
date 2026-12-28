@@ -1,0 +1,272 @@
+//! Takes a server's reply back to the client.
+
+use super::{
+    Ended, InFlight, ProxyEngine, SharedObservers, TerminalSessionGuard, UpstreamReply,
+    upstream_body::body_with_trailers, wire::is_live_stream,
+};
+use crate::core::decompression::SentBody;
+use crate::middleware::{HeaderMap, ResponseContext, StreamEnd, header_value};
+use crate::redaction::loggable_url;
+use crate::session::{BodySizes, RequestFlowEvent};
+use axum::{
+    body::Body,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use bytes::Bytes;
+use http_body::Frame;
+use http_body_util::StreamBody;
+use tracing::info;
+
+/// Tags a session whose body passed through oproxy without being held.
+const STREAMED: &str = "streamed";
+
+/// Tags a session whose body rules could not run, because the body was too large
+/// to hold or never ends.
+const BODY_RULES_SKIPPED: &str = "body-rules-skipped";
+
+/// How the body of a reply gets to the client.
+pub(super) enum Delivery {
+    /// Once all of it has arrived.
+    Whole,
+    /// As it arrives. `rules_skipped` tells whether a rule wanted the body.
+    AsItArrives { rules_skipped: bool },
+}
+
+impl ProxyEngine {
+    /// Large, chunked and live replies are passed on as they arrive, unless a
+    /// rule needs to change their body.
+    pub(super) async fn choose_delivery(
+        &self,
+        exchange: &InFlight,
+        reply: &mut UpstreamReply,
+    ) -> Delivery {
+        if exchange.takes_turns {
+            return Delivery::AsItArrives {
+                rules_skipped: false,
+            };
+        }
+        let mime = header_value(&reply.headers, "content-type").unwrap_or_default();
+        let live = is_live_stream(&mime);
+        let large = (reply.length).is_some_and(|length| length > self.stream_threshold_bytes());
+        if !live && !reply.chunked && !large {
+            return Delivery::Whole;
+        }
+        let head = exchange.reply_from(reply);
+        if !self.chain().await.wants_response_body(&head).await {
+            return Delivery::AsItArrives {
+                rules_skipped: false,
+            };
+        }
+        let limit = self.max_body_bytes();
+        let fits = reply.length.is_none_or(|length| length <= limit as u64);
+        if !live && fits && reply.body.hold(limit).await {
+            Delivery::Whole
+        } else {
+            Delivery::AsItArrives {
+                rules_skipped: true,
+            }
+        }
+    }
+
+    /// Waits for the whole reply, then lets rules change it.
+    ///
+    /// Returns the reply as rules and people see it, and the body as the server
+    /// encoded it.
+    pub(crate) async fn receive_whole(
+        &self,
+        exchange: &mut InFlight,
+        reply: UpstreamReply,
+    ) -> Result<(ResponseContext, Option<SentBody>), Ended> {
+        let mut response = self.begin_reply(exchange, &reply).await;
+        let started_at = std::time::Instant::now();
+        (response.body, response.trailers) = match reply.body.collect().await {
+            Ok(complete) => complete,
+            Err(error) => {
+                exchange.request.flow = response.flow;
+                return Err(self.fail(exchange, &error, reply.ttfb_ms).await);
+            }
+        };
+        response.body_ms = started_at.elapsed().as_millis() as u64;
+        let sent_body = SentBody::decode(&mut response, self.max_body_bytes());
+        self.apply_response_rules(exchange, &mut response).await?;
+        Ok((response, sent_body))
+    }
+
+    /// Passes the reply on as it arrives.
+    pub(super) async fn relay(
+        &self,
+        mut exchange: InFlight,
+        reply: UpstreamReply,
+        observers: SharedObservers,
+        rules_skipped: bool,
+    ) -> Result<Response, Ended> {
+        let mut response = self.begin_reply(&mut exchange, &reply).await;
+        response.response_body_observer_pending = true;
+        if !exchange.unread {
+            response.tags.push(STREAMED.to_string());
+        }
+        if rules_skipped {
+            response.tags.push(BODY_RULES_SKIPPED.to_string());
+        }
+        self.apply_response_rules(&mut exchange, &mut response)
+            .await?;
+        if !response.body.is_empty() {
+            // Replaced without needing the original.
+            response
+                .tags
+                .retain(|tag| tag != BODY_RULES_SKIPPED && (exchange.unread || tag != STREAMED));
+            self.record_reply(&mut exchange, &mut response).await;
+            return Ok(self.respond(response));
+        }
+
+        let mut unread = reply.length;
+        if exchange.takes_turns {
+            // A breakpoint may drop or change messages.
+            response.headers.remove("content-length");
+            unread = None;
+        }
+        for observer in observers.lock().await.iter_mut() {
+            observer
+                .on_response_head(&response, exchange.started_at)
+                .await;
+        }
+        info!(
+            method = %response.request_method,
+            uri = %loggable_url(&response.request_uri),
+            status = response.status,
+            latency_ms = exchange.started_at.elapsed().as_millis() as u64,
+            "Reply started"
+        );
+        let mut end = ReplyEnd {
+            observers,
+            guard: exchange.guard,
+        };
+        let mut body = reply.body;
+        if body.is_finished() {
+            end.record(&HeaderMap::new(), None).await;
+            return Ok(self.respond(response));
+        }
+        let relayed = StreamBody::new(async_stream::stream! {
+            let failure = loop {
+                let chunk = match body.chunk().await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break None,
+                    Err(error) => break Some(error),
+                };
+                if let Some(unread) = &mut unread {
+                    *unread = unread.saturating_sub(chunk.len() as u64);
+                }
+                let chunk = end.show(chunk).await;
+                // Once a client has the length it was promised, nobody asks for
+                // the end of the body.
+                if unread == Some(0) {
+                    end.record(&HeaderMap::new(), None).await;
+                }
+                if let Some(chunk) = chunk.filter(|chunk| !chunk.is_empty()) {
+                    yield Ok::<_, reqwest::Error>(Frame::data(chunk));
+                }
+            };
+            let trailers = body.into_trailers();
+            let error = failure.as_ref().map(ToString::to_string);
+            end.record(&trailers, error).await;
+            match failure {
+                Some(error) => yield Err(error),
+                None if !trailers.is_empty() => yield Ok(Frame::trailers(trailers.to_http())),
+                None => {}
+            }
+        });
+        let (head, _) = self.respond(response).into_parts();
+        Ok(Response::from_parts(head, Body::new(relayed)))
+    }
+
+    async fn begin_reply(&self, exchange: &mut InFlight, reply: &UpstreamReply) -> ResponseContext {
+        let mut response = exchange.reply_from(reply);
+        response.terminal_recording_pending = self.records().await;
+        if exchange.unread {
+            response.tags.push(STREAMED.to_string());
+        }
+        response.flow = exchange.request.take_flow();
+        response.push_flow(RequestFlowEvent::ResponseReceived {
+            status: reply.status,
+            ttfb_ms: reply.ttfb_ms,
+        });
+        if let Some(guard) = &mut exchange.guard {
+            guard.follow(&response);
+        }
+        response
+    }
+
+    /// Records a reply that is complete.
+    pub(crate) async fn record_reply(
+        &self,
+        exchange: &mut InFlight,
+        response: &mut ResponseContext,
+    ) {
+        let latency_ms = exchange.started_at.elapsed().as_millis() as u64;
+        info!(
+            method = %response.request_method,
+            uri = %loggable_url(&response.request_uri),
+            status = response.status,
+            latency_ms,
+            "Request completed"
+        );
+        response.push_flow(RequestFlowEvent::Completed {
+            status: response.status,
+            latency_ms,
+        });
+        self.record(response.clone(), BodySizes::default()).await;
+        if let Some(guard) = &mut exchange.guard {
+            guard.disarm();
+        }
+    }
+
+    /// Turns a finished reply into what the client gets.
+    pub(super) fn respond(&self, response: ResponseContext) -> Response {
+        let Ok(status) = StatusCode::from_u16(response.status) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let mut reply = Response::new(body_with_trailers(response.body, &response.trailers));
+        *reply.status_mut() = status;
+        *reply.headers_mut() = response.headers.to_http();
+        let alt_svc = self.alt_svc_header.get();
+        if let Some(alt_svc) = alt_svc.and_then(|value| value.parse().ok()) {
+            reply.headers_mut().append("alt-svc", alt_svc);
+        }
+        reply
+    }
+}
+
+/// What is left to do when the last of a passing reply has arrived.
+///
+/// If the client hangs up first, it is dropped, and the guard reports that.
+struct ReplyEnd {
+    observers: SharedObservers,
+    guard: Option<TerminalSessionGuard>,
+}
+
+impl ReplyEnd {
+    /// Shows a piece of the body to the observers, which may change or drop it.
+    async fn show(&self, chunk: Bytes) -> Option<Bytes> {
+        // A breakpoint that holds a message keeps this lock, and so pauses both
+        // directions of the call.
+        let mut observers = self.observers.lock().await;
+        let mut next = Some(chunk);
+        for observer in observers.iter_mut() {
+            next = observer.on_chunk(next?).await;
+        }
+        next
+    }
+
+    async fn record(&mut self, trailers: &HeaderMap, error: Option<String>) {
+        // A request body that is still arriving finds no observers from now on.
+        let observers = std::mem::take(&mut *self.observers.lock().await);
+        let end = StreamEnd { trailers, error };
+        for observer in observers {
+            observer.finish(&end).await;
+        }
+        if let Some(guard) = &mut self.guard {
+            guard.disarm();
+        }
+    }
+}

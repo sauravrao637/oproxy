@@ -79,7 +79,7 @@ mod tests {
                     ..Default::default()
                 };
                 self.session_manager
-                    .record_response_with_metrics(id, ctx.clone(), metrics);
+                    .record_response(id, ctx.clone(), metrics);
             }
             crate::middleware::MiddlewareAction::Continue
         }
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn encoded_stream_too_large_records_terminal_413() {
+    async fn encoded_stream_over_the_limit_still_passes() {
         for encoding in ["gzip", "zstd"] {
             assert_encoded_stream_limit(encoding, false).await;
         }
@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn encoded_stream_at_limit_decodes_and_records_success() {
+    async fn encoded_stream_passes_as_sent_and_is_shown_decoded() {
         for encoding in ["gzip", "zstd"] {
             assert_encoded_stream_limit(encoding, true).await;
         }
@@ -546,7 +546,6 @@ mod tests {
         } else {
             encoded.len() - 1
         };
-        let expected_status = if at_limit { 200 } else { 413 };
 
         let upstream = Router::new().route(
             "/encoded",
@@ -582,26 +581,22 @@ mod tests {
             )
             .await;
 
-        assert_eq!(response.status().as_u16(), expected_status);
-        if at_limit {
-            assert_eq!(response.headers()[header::CONTENT_ENCODING], encoding);
-        }
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], encoding);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        if at_limit {
-            assert_eq!(body, sent);
-        } else {
-            assert!(
-                String::from_utf8_lossy(&body).contains("encoded response exceeded max_body_bytes")
-            );
-        }
+        assert_eq!(body, sent);
 
         sessions.flush().await;
         let recorded = sessions.get_all_sessions();
         assert_eq!(recorded.len(), 1);
         let exchange = &recorded[0];
-        let shown = if at_limit { payload.into() } else { body };
+        let shown = if at_limit {
+            Bytes::from(payload)
+        } else {
+            sent.slice(..cap)
+        };
         assert_eq!(exchange.response.as_ref().unwrap().body, shown);
         let path =
             std::env::temp_dir().join(format!("encoded-session-{}.json", uuid::Uuid::new_v4()));
@@ -620,7 +615,7 @@ mod tests {
         assert!(origin.await.unwrap_err().is_cancelled());
         assert_eq!(
             exchange.response.as_ref().map(|response| response.status),
-            Some(expected_status)
+            Some(200)
         );
         assert!(
             exchange.flow.iter().any(|event| matches!(
@@ -631,7 +626,7 @@ mod tests {
         );
         assert!(matches!(
             exchange.flow.last(),
-            Some(crate::session::RequestFlowEvent::Completed { status, .. }) if *status == expected_status
+            Some(crate::session::RequestFlowEvent::Completed { status: 200, .. })
         ));
     }
 

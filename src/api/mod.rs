@@ -1,4 +1,3 @@
-use crate::core::playback::PlaybackEngine;
 use crate::middleware::plugins::breakpoints::{
     BreakpointContext, BreakpointManager, BreakpointResolution, BreakpointRule, BreakpointType,
 };
@@ -87,20 +86,16 @@ pub struct PendingBreakpointInfo {
 pub struct ApiHandler {
     pub session_manager: SharedSessionManager,
     breakpoint_manager: Arc<BreakpointManager>,
-    playback_engine: PlaybackEngine,
 }
 
 impl ApiHandler {
     pub fn new(
         session_manager: SharedSessionManager,
         breakpoint_manager: Arc<BreakpointManager>,
-        egress_policy: crate::security::AdminEgressPolicy,
     ) -> Self {
-        let playback_engine = PlaybackEngine::new(session_manager.clone(), egress_policy);
         Self {
             session_manager,
             breakpoint_manager,
-            playback_engine,
         }
     }
 
@@ -116,11 +111,6 @@ impl ApiHandler {
             .load_from_file(std::path::Path::new(&path))
             .await
             .map_err(|e| e.to_string())
-    }
-
-    pub async fn start_playback(&self) {
-        let sessions = self.session_manager.get_all_sessions();
-        self.playback_engine.replay(sessions).await;
     }
 
     /// List sessions with typed backend filtering, sorting, facets, and pagination.
@@ -465,11 +455,7 @@ mod tests {
 
     fn make_handler() -> ApiHandler {
         let sm = Arc::new(SessionManager::new(10_000));
-        ApiHandler::new(
-            sm,
-            Arc::new(BreakpointManager::new()),
-            crate::security::AdminEgressPolicy::default(),
-        )
+        ApiHandler::new(sm, Arc::new(BreakpointManager::new()))
     }
 
     fn req(uri: &str) -> RequestContext {
@@ -542,6 +528,7 @@ mod tests {
                 request_uri: "/a".to_string(),
                 ..Default::default()
             },
+            Default::default(),
         );
         h.session_manager.flush().await;
         let future = chrono::Utc::now() + chrono::Duration::hours(1);
@@ -595,6 +582,7 @@ mod tests {
                 request_uri: "/large".to_string(),
                 ..Default::default()
             },
+            Default::default(),
         );
         h.session_manager.flush().await;
 
@@ -670,6 +658,7 @@ mod tests {
                 request_uri: "/ok".to_string(),
                 ..Default::default()
             },
+            Default::default(),
         );
         h.session_manager
             .record_request("bad".to_string(), req_with("POST", "api.test.com", "/bad"));
@@ -682,6 +671,7 @@ mod tests {
                 request_uri: "/bad".to_string(),
                 ..Default::default()
             },
+            Default::default(),
         );
         h.session_manager.record_request(
             "other".to_string(),
@@ -716,7 +706,7 @@ mod tests {
         let h = make_handler();
         h.session_manager
             .record_request("slow".to_string(), req_with("GET", "b.test.com", "/b"));
-        h.session_manager.record_response_with_metrics(
+        h.session_manager.record_response(
             "slow".to_string(),
             ResponseContext {
                 status: 200,
@@ -732,7 +722,7 @@ mod tests {
         );
         h.session_manager
             .record_request("fast".to_string(), req_with("GET", "a.test.com", "/a"));
-        h.session_manager.record_response_with_metrics(
+        h.session_manager.record_response(
             "fast".to_string(),
             ResponseContext {
                 status: 200,
@@ -772,7 +762,7 @@ mod tests {
         for (id, proto) in [("h2sess", "HTTP/2"), ("h1sess", "HTTP/1.1")] {
             h.session_manager
                 .record_request(id.to_string(), req_with("GET", "x.test.com", "/x"));
-            h.session_manager.record_response_with_metrics(
+            h.session_manager.record_response(
                 id.to_string(),
                 ResponseContext {
                     status: 200,

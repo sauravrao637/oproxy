@@ -509,7 +509,7 @@ pub(super) async fn execute_action_payload(
             ))
         }
         Some(DirectActionRoute::Playback) => {
-            state.api_handler.start_playback().await;
+            super::forward::replay_sessions(state).await;
             Ok((
                 json!({ "ok": true }),
                 action_refresh_resources(&action, &["sessions"]),

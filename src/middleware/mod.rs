@@ -544,12 +544,6 @@ impl ResponseContext {
     pub fn push_flow(&mut self, event: RequestFlowEvent) {
         push_flow_event(&mut self.flow, event);
     }
-
-    pub fn extend_flow(&mut self, events: Vec<RequestFlowEvent>) {
-        for event in events {
-            self.push_flow(event);
-        }
-    }
 }
 
 fn push_flow_event(events: &mut Vec<RequestFlowEvent>, event: RequestFlowEvent) {
@@ -857,7 +851,11 @@ pub trait Middleware: Send + Sync {
     /// The engine then drives the observer through four lifecycle stages — see
     /// [`BodyObserver`]. The observer must own all state it needs; it must NOT
     /// borrow from `&self`.
-    fn stream_observer(&self, _req: &RequestContext) -> Option<Box<dyn BodyObserver>> {
+    fn stream_observer(
+        &self,
+        _req: &RequestContext,
+        _body_limit: usize,
+    ) -> Option<Box<dyn BodyObserver>> {
         None
     }
 }
