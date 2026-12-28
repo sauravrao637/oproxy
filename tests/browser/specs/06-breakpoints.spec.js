@@ -69,7 +69,7 @@ test.describe('Breakpoints', () => {
     await gotoRail(page, 'Breakpoints');
     await page.getByRole('button', { name: /Add breakpoint/ }).click();
     await page.getByPlaceholder('example.com').fill('ui-break.example.com');
-    await page.getByRole('button', { name: 'Save' }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(page.getByText('ui-break.example.com')).toBeVisible();
 
     const rules = await (await request.get('/admin/breakpoints')).json();

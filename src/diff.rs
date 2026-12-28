@@ -1,6 +1,12 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
+use crate::middleware::{HeaderMap, RequestContext, ResponseContext, body};
+use crate::redaction::redact_exchange;
 use crate::session::Exchange;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,11 +54,45 @@ pub struct LineDiff {
     pub hunks: Vec<String>,
 }
 
-fn unified_diff(old: &str, new: &str) -> Option<LineDiff> {
-    if old == new {
-        return None;
+/// Comparing huge bodies line by line can take minutes, so settle for a coarser
+/// result after this long.
+const TIME_LIMIT: Duration = Duration::from_secs(1);
+
+/// Shown when two values differ but there is nothing to display.
+const UNSEEN: &str = "Differs only in hidden values or formatting\n";
+
+/// A request or response, both as captured and as it may be shown.
+struct Side<'a> {
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    shown_headers: &'a HeaderMap,
+    shown_body: Cow<'a, str>,
+}
+
+impl<'a> Side<'a> {
+    fn request(captured: &'a RequestContext, shown: &'a RequestContext) -> Self {
+        Self {
+            headers: &captured.headers,
+            body: &captured.body,
+            shown_headers: &shown.headers,
+            shown_body: shown.body_text(),
+        }
     }
-    let diff = TextDiff::from_lines(old, new);
+
+    fn response(captured: &'a ResponseContext, shown: &'a ResponseContext) -> Self {
+        Self {
+            headers: &captured.headers,
+            body: &captured.body,
+            shown_headers: &shown.headers,
+            shown_body: shown.body_text(),
+        }
+    }
+}
+
+fn line_diff(old: &str, new: &str) -> LineDiff {
+    let diff = TextDiff::configure()
+        .timeout(TIME_LIMIT)
+        .diff_lines(old, new);
     let mut hunks = Vec::new();
     for group in diff.grouped_ops(3) {
         let mut hunk = String::new();
@@ -70,83 +110,105 @@ fn unified_diff(old: &str, new: &str) -> Option<LineDiff> {
                 }
             }
         }
-        if !hunk.is_empty() {
-            hunks.push(hunk);
-        }
+        hunks.push(hunk);
     }
     if hunks.is_empty() {
-        None
-    } else {
-        Some(LineDiff { hunks })
+        hunks.push(UNSEEN.to_string());
     }
+    LineDiff { hunks }
 }
 
-fn diff_headers(
-    a: &crate::middleware::HeaderMap,
-    b: &crate::middleware::HeaderMap,
-) -> (Vec<String>, Vec<String>, Vec<HeaderChange>) {
+/// One JSON field per line, so a change points at the field.
+fn one_field_per_line(body: &str) -> Cow<'_, str> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .and_then(|value| serde_json::to_string_pretty(&value))
+        .map_or(Cow::Borrowed(body), Cow::Owned)
+}
+
+fn diff_bodies(a: &Side, b: &Side) -> Option<LineDiff> {
+    if a.body == b.body {
+        return None;
+    }
+    if !(body::is_text(a.body, a.headers) && body::is_text(b.body, b.headers)) {
+        let summary = format!(
+            "Binary bodies differ: {} and {} bytes\n",
+            a.body.len(),
+            b.body.len()
+        );
+        return Some(LineDiff {
+            hunks: vec![summary],
+        });
+    }
+    Some(line_diff(
+        &one_field_per_line(&a.shown_body),
+        &one_field_per_line(&b.shown_body),
+    ))
+}
+
+/// All values of a header, because some, such as `Set-Cookie`, repeat.
+fn joined(headers: &HeaderMap, name: &str) -> String {
+    let values: Vec<_> = headers.get_all(name).map(String::as_str).collect();
+    values.join(", ")
+}
+
+fn diff_headers(a: &Side, b: &Side) -> (Vec<String>, Vec<String>, Vec<HeaderChange>) {
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut changed = Vec::new();
-
-    for (k, bv) in b.iter() {
-        match a.get(k) {
-            None => added.push(format!("{}: {}", k, bv)),
-            Some(av) if av != bv => changed.push(HeaderChange {
-                name: k.clone(),
-                old_value: av.clone(),
-                new_value: bv.clone(),
+    let names: BTreeSet<&String> = a.headers.iter().chain(b.headers).map(|(k, _)| k).collect();
+    for name in names {
+        let old_value = joined(a.shown_headers, name);
+        let new_value = joined(b.shown_headers, name);
+        match (a.headers.contains_key(name), b.headers.contains_key(name)) {
+            (false, _) => added.push(format!("{name}: {new_value}")),
+            (_, false) => removed.push(format!("{name}: {old_value}")),
+            _ if joined(a.headers, name) != joined(b.headers, name) => changed.push(HeaderChange {
+                name: name.clone(),
+                old_value,
+                new_value,
             }),
             _ => {}
-        }
-    }
-    for (k, av) in a.iter() {
-        if !b.contains_key(k) {
-            removed.push(format!("{}: {}", k, av));
         }
     }
     (added, removed, changed)
 }
 
-pub fn diff_exchanges(a: &Exchange, b: &Exchange) -> SessionDiff {
-    let req_a = &a.request;
-    let req_b = &b.request;
+/// Compares two sessions. With `redact`, secrets are hidden in the result, but a
+/// secret that differs still counts as a difference.
+pub fn diff_exchanges(a: &Exchange, b: &Exchange, redact: bool) -> SessionDiff {
+    let shown = |exchange: &Exchange| match redact {
+        true => redact_exchange(exchange.clone()),
+        false => exchange.clone(),
+    };
+    let (shown_a, shown_b) = (shown(a), shown(b));
 
-    let method_changed = req_a.method != req_b.method;
-    let uri_diff = unified_diff(&req_a.uri, &req_b.uri);
-    let (headers_added, headers_removed, headers_changed) =
-        diff_headers(&req_a.headers, &req_b.headers);
-    let body_diff = unified_diff(&req_a.body_text(), &req_b.body_text());
-
+    let side_a = Side::request(&a.request, &shown_a.request);
+    let side_b = Side::request(&b.request, &shown_b.request);
+    let (headers_added, headers_removed, headers_changed) = diff_headers(&side_a, &side_b);
     let request_diff = ContextDiff {
-        method_changed,
-        uri_diff,
+        method_changed: a.request.method != b.request.method,
+        uri_diff: (a.request.uri != b.request.uri)
+            .then(|| line_diff(&shown_a.request.uri, &shown_b.request.uri)),
         headers_added,
         headers_removed,
         headers_changed,
-        body_diff,
+        body_diff: diff_bodies(&side_a, &side_b),
     };
 
-    let response_diff = match (&a.response, &b.response) {
-        (Some(ra), Some(rb)) => {
-            let status_changed = if ra.status != rb.status {
-                Some((ra.status, rb.status))
-            } else {
-                None
-            };
-            let (headers_added, headers_removed, headers_changed) =
-                diff_headers(&ra.headers, &rb.headers);
-            let body_diff = unified_diff(&ra.body_text(), &rb.body_text());
-            Some(ResponseDiff {
-                status_changed,
-                headers_added,
-                headers_removed,
-                headers_changed,
-                body_diff,
-            })
+    let responses = a.response.as_ref().zip(shown_a.response.as_ref());
+    let responses = responses.zip(b.response.as_ref().zip(shown_b.response.as_ref()));
+    let response_diff = responses.map(|((a, shown_a), (b, shown_b))| {
+        let side_a = Side::response(a, shown_a);
+        let side_b = Side::response(b, shown_b);
+        let (headers_added, headers_removed, headers_changed) = diff_headers(&side_a, &side_b);
+        ResponseDiff {
+            status_changed: (a.status != b.status).then_some((a.status, b.status)),
+            headers_added,
+            headers_removed,
+            headers_changed,
+            body_diff: diff_bodies(&side_a, &side_b),
         }
-        _ => None,
-    };
+    });
 
     let ma = a.metrics.as_ref();
     let mb = b.metrics.as_ref();
@@ -235,7 +297,7 @@ mod tests {
     fn identical_sessions_produce_empty_diff() {
         let a = make_exchange("a", "GET", "/api/v1", "", 200, "ok");
         let b = make_exchange("b", "GET", "/api/v1", "", 200, "ok");
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         assert!(!diff.request_diff.method_changed);
         assert!(diff.request_diff.uri_diff.is_none());
         assert!(diff.request_diff.body_diff.is_none());
@@ -252,7 +314,7 @@ mod tests {
     fn method_change_detected() {
         let a = make_exchange("a", "GET", "/api", "", 200, "");
         let b = make_exchange("b", "POST", "/api", "", 200, "");
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         assert!(diff.request_diff.method_changed);
     }
 
@@ -260,7 +322,7 @@ mod tests {
     fn status_change_detected() {
         let a = make_exchange("a", "GET", "/api", "", 200, "");
         let b = make_exchange("b", "GET", "/api", "", 404, "not found");
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         let rd = diff.response_diff.unwrap();
         assert_eq!(rd.status_changed, Some((200, 404)));
     }
@@ -269,7 +331,7 @@ mod tests {
     fn body_diff_has_hunks_when_different() {
         let a = make_exchange("a", "GET", "/api", "", 200, "hello world");
         let b = make_exchange("b", "GET", "/api", "", 200, "hello rust");
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         let rd = diff.response_diff.unwrap();
         assert!(rd.body_diff.is_some());
         let hunks = &rd.body_diff.unwrap().hunks;
@@ -281,7 +343,7 @@ mod tests {
     fn request_body_diff_detected() {
         let a = make_exchange("a", "POST", "/api", r#"{"x":1}"#, 200, "");
         let b = make_exchange("b", "POST", "/api", r#"{"x":2}"#, 200, "");
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         assert!(diff.request_diff.body_diff.is_some());
     }
 
@@ -292,7 +354,7 @@ mod tests {
         b.request
             .headers
             .insert("x-custom".to_string(), "value".to_string());
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         assert!(
             diff.request_diff
                 .headers_added
@@ -308,7 +370,7 @@ mod tests {
             .headers
             .insert("x-custom".to_string(), "value".to_string());
         let b = make_exchange("b", "GET", "/api", "", 200, "");
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         assert!(
             diff.request_diff
                 .headers_removed
@@ -324,7 +386,7 @@ mod tests {
         b.request
             .headers
             .insert("content-type".to_string(), "text/plain".to_string());
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         assert!(
             diff.request_diff
                 .headers_changed
@@ -341,7 +403,7 @@ mod tests {
         b.metrics.as_mut().unwrap().latency_ms = 250;
         a.metrics.as_mut().unwrap().response_size_bytes = 10;
         b.metrics.as_mut().unwrap().response_size_bytes = 30;
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         assert_eq!(diff.timing_delta.latency_delta_ms, 150);
         assert_eq!(diff.timing_delta.size_delta_bytes, 20);
     }
@@ -352,7 +414,71 @@ mod tests {
         let mut b = make_exchange("b", "GET", "/api", "", 200, "");
         a.response = None;
         b.response = None;
-        let diff = diff_exchanges(&a, &b);
+        let diff = diff_exchanges(&a, &b, false);
         assert!(diff.response_diff.is_none());
+    }
+
+    #[test]
+    fn changed_secrets_are_reported_but_not_shown() {
+        let mut a = make_exchange("a", "GET", "/api?token=old-token", "", 200, "");
+        let mut b = make_exchange("b", "GET", "/api?token=new-token", "", 200, "");
+        a.request
+            .headers
+            .insert("authorization", "Bearer old-token");
+        b.request
+            .headers
+            .insert("authorization", "Bearer new-token");
+        a.request.body = r#"{"password":"old-token"}"#.into();
+        b.request.body = r#"{"password":"new-token"}"#.into();
+
+        let diff = diff_exchanges(&a, &b, true).request_diff;
+        assert_eq!(diff.headers_changed.len(), 1);
+        assert_eq!(diff.uri_diff.as_ref().unwrap().hunks, [UNSEEN]);
+        assert_eq!(diff.body_diff.as_ref().unwrap().hunks, [UNSEEN]);
+        let json = serde_json::to_string(&diff).unwrap();
+        assert!(!json.contains("old-token") && !json.contains("new-token"));
+
+        let raw = serde_json::to_string(&diff_exchanges(&a, &b, false)).unwrap();
+        assert!(raw.contains("old-token") && raw.contains("new-token"));
+    }
+
+    #[test]
+    fn json_changes_point_at_the_field() {
+        let a = make_exchange("a", "GET", "/api", "", 200, r#"{"id":1,"name":"x"}"#);
+        let b = make_exchange("b", "GET", "/api", "", 200, r#"{"id":2,"name":"x"}"#);
+        let diff = diff_exchanges(&a, &b, false).response_diff.unwrap();
+        let hunk = &diff.body_diff.unwrap().hunks[0];
+        assert!(hunk.contains("-  \"id\": 1") && hunk.contains("+  \"id\": 2"));
+        assert!(!hunk.contains("-  \"name\""));
+    }
+
+    #[test]
+    fn binary_bodies_are_summarized() {
+        let mut a = make_exchange("a", "POST", "/api", "", 200, "");
+        let mut b = a.clone();
+        a.request.body = vec![0, 1, 2].into();
+        b.request.body = vec![0, 1, 2, 3].into();
+        let diff = diff_exchanges(&a, &b, false)
+            .request_diff
+            .body_diff
+            .unwrap();
+        assert_eq!(diff.hunks, ["Binary bodies differ: 3 and 4 bytes\n"]);
+    }
+
+    #[test]
+    fn repeated_headers_are_compared_whole() {
+        let mut a = make_exchange("a", "GET", "/api", "", 200, "");
+        a.request.headers.append("x-tag", "1");
+        a.request.headers.append("x-tag", "2");
+        let mut b = a.clone();
+        assert!(
+            diff_exchanges(&a, &b, false)
+                .request_diff
+                .headers_changed
+                .is_empty()
+        );
+        b.request.headers.append("x-tag", "3");
+        let changed = diff_exchanges(&a, &b, false).request_diff.headers_changed;
+        assert_eq!(changed[0].new_value, "1, 2, 3");
     }
 }

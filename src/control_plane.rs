@@ -25,6 +25,7 @@ mod forward;
 mod login;
 mod metrics;
 mod policy;
+mod saved_sessions;
 mod sessions;
 mod settings;
 mod storage_paths;
@@ -65,10 +66,11 @@ use policy::{
     update_map_remote_rule, update_rule_set, update_throttling, upload_map_local_fixture,
     upsert_dns,
 };
+use saved_sessions::{delete_saved_sessions, list_saved_sessions, load_sessions, save_sessions};
 use sessions::{
     annotate_session, clear_sessions, diff_sessions, export_har, export_session, get_session,
     get_session_timing, get_ws_frames, import_curl, import_har, import_sessions, list_connections,
-    list_sessions, load_sessions, protocol_metrics, save_sessions, sessions_stream,
+    list_sessions, protocol_metrics, sessions_stream,
 };
 use settings::{
     get_ca_cert, get_ca_qr, get_config, get_socks5_status, get_upstream_proxy, reload_config,
@@ -278,6 +280,11 @@ fn session_routes() -> Router<Arc<AppState>> {
         .route("/admin/sessions", get(list_sessions).delete(clear_sessions))
         .route("/admin/sessions/save", axum::routing::post(save_sessions))
         .route("/admin/sessions/load", axum::routing::post(load_sessions))
+        .route("/admin/sessions/saved", get(list_saved_sessions))
+        .route(
+            "/admin/sessions/saved/{name}",
+            axum::routing::delete(delete_saved_sessions),
+        )
         .route(
             "/admin/sessions/import",
             axum::routing::post(import_sessions),

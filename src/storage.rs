@@ -10,6 +10,30 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Every file oproxy keeps its own settings in, inside the storage directory.
+const SETTINGS_FILES: [&str; 13] = [
+    "access_rules.json",
+    "breakpoints.json",
+    "capture_filter.json",
+    "dns_overrides.json",
+    "hot_config.json",
+    "lua_scripts.json",
+    "map_local_rules.json",
+    "map_remote_rules.json",
+    "mock_rules.json",
+    "rule_sets.json",
+    "throttle.json",
+    "upstream_proxy.json",
+    "webhooks.json",
+];
+
+/// Whether a file name belongs to oproxy's settings, on any file system.
+pub(crate) fn is_settings_file(name: &str) -> bool {
+    SETTINGS_FILES
+        .iter()
+        .any(|settings| settings.eq_ignore_ascii_case(name))
+}
+
 fn to_io_error(error: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
@@ -19,7 +43,7 @@ fn to_io_error(error: serde_json::Error) -> io::Error {
 /// `.tmp` suffix (which would let one write silently overwrite another in flight).
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-async fn write_atomic(path: &Path, contents: String) -> io::Result<()> {
+pub(crate) async fn write_atomic(path: &Path, contents: String) -> io::Result<()> {
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     // Use a sequence-stamped hidden tmp file in the same directory so the
     // final rename is always on the same filesystem (no cross-device move).
@@ -43,6 +67,7 @@ fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path, file_name: &
 }
 
 async fn save_json<T: serde::Serialize>(path: &Path, file_name: &str, value: &T) -> io::Result<()> {
+    debug_assert!(is_settings_file(file_name), "add it to SETTINGS_FILES");
     write_pretty(&path.join(file_name), value).await
 }
 

@@ -175,7 +175,10 @@ features:
       - clear captured sessions
     notes:
       - Session reads are automatic; clearing captured sessions requires confirmation.
-      - Saving, loading, importing, and HAR export/import are UI-only actions the assistant cannot perform; direct the user to the Sessions toolbar buttons instead of proposing an action.
+      - Saving, loading, importing, and HAR export are UI-only actions the assistant cannot perform; direct the user to the toolbar buttons (Import HAR or JSON, Export as HAR, Saved sessions) instead of proposing an action.
+      - Saved sessions stores everything captured, unredacted, on the machine running oproxy. Loading a file replaces the current sessions.
+      - To compare two sessions, tick both in the list and choose Compare. Secrets are hidden until Raw is chosen, but a changed secret still shows as a difference.
+      - A request can be copied as cURL, Fetch or Python from the row's right-click menu or the detail panel.
       - The Export as HAR button offers a redacted file (default, for sharing) and a raw file with every body and secret, which asks for confirmation.
       - Bodies and sensitive headers must be redacted before model context.
       - Sessions carry protocol identity (downstream protocol, negotiated upstream protocol, connection_id, stream_id) and can be sorted by the protocol column.

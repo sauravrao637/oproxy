@@ -346,7 +346,6 @@ function OverviewTab({ s }) {
             <div className="k">Capture Source</div><div className="v">{s.sourceLabel || 'Proxy'}</div>
             <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusBucket(s.status)}>{s.status || '—'}</span> {STATUS_TEXT[s.status]}</div>
             <div className="k">Remote Address</div><div className="v">{s.remote}</div>
-            <div className="k">Referrer Policy</div><div className="v">strict-origin-when-cross-origin</div>
             <div className="k">TLS</div><div className="v">{s.cipher || '—'}</div>
             <div className="k">Started</div><div className="v">{new Date(s.ts).toISOString()}</div>
             {s.note && <><div className="k">Note</div><div className="v" style={{ color: 'var(--c-paused)' }}>{s.note}</div></>}
@@ -428,7 +427,7 @@ function RequestTab({ s, raw }) {
   }
   const body = raw ? (s.reqBodyRaw || s.reqBody) : s.reqBody;
   if (!body) {
-    if (s.tags.includes('streamed')) {
+    if (s.tags.includes('streamed') && (s.reqSize > 0 || !['GET', 'HEAD'].includes(s.method))) {
       return <div style={{ padding: 14 }}><NotCapturedNotice sizeBytes={s.reqSize} /></div>;
     }
     return <div className="mute" style={{ padding: 14 }}>(no request body)</div>;
@@ -800,7 +799,42 @@ function CookiesTab({ s, raw }) {
   );
 }
 
-function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCopyRawCurl, onReplay, onOpenInCompose }) {
+/** The formats that do not get a button of their own. */
+function SnippetMenu({ onCopy }) {
+  const [menu, setMenu] = React.useState(null);
+  const toggle = (event) => {
+    const { left, bottom } = event.currentTarget.getBoundingClientRect();
+    setMenu(menu ? null : {
+      x: left,
+      y: bottom + 4,
+      title: 'Copy request as',
+      items: [
+        { id: 'fetch', icon: 'copy', label: 'Fetch', onSelect: () => onCopy('fetch') },
+        { id: 'python', icon: 'copy', label: 'Python', onSelect: () => onCopy('python') },
+        { id: 'raw-fetch', icon: 'copy', label: 'Raw Fetch, including secrets', separatorBefore: true, onSelect: () => onCopy('fetch', true) },
+        { id: 'raw-python', icon: 'copy', label: 'Raw Python, including secrets', onSelect: () => onCopy('python', true) },
+      ],
+    });
+  };
+  return (
+    <>
+      <button
+        className="copy-btn"
+        title="Copy as Fetch or Python"
+        aria-label="Copy as Fetch or Python"
+        aria-haspopup="menu"
+        aria-expanded={!!menu}
+        onMouseDown={event => menu && event.stopPropagation()}
+        onClick={toggle}
+      >
+        <Icon name="chevronDown" size={11} stroke={1.8} />
+      </button>
+      {menu && <window.ContextMenu menu={menu} onClose={() => setMenu(null)} />}
+    </>
+  );
+}
+
+function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onReplay, onOpenInCompose }) {
   const [tab, setTab] = React.useState('overview');
   const [rawView, setRawView] = React.useState(false);
   React.useEffect(() => { setTab('overview'); }, [s?.id]);
@@ -864,15 +898,16 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
           </span>
           <div className="actions">
             {s.commandLabel && (
-              <button className="copy-btn" onClick={() => onCopyCurl?.(s)} title={`Copy as ${s.commandLabel}`}>
+              <button className="copy-btn" onClick={() => onCopyAs?.(s)} title={`Copy as ${s.commandLabel}`}>
                 <Icon name="copy" size={11} stroke={1.8} /> {s.commandLabel}
               </button>
             )}
             {s.rawCommandLabel && (
-              <button className="copy-btn" onClick={() => onCopyRawCurl?.(s)} title={`Copy ${s.rawCommandLabel} with unredacted local data`}>
+              <button className="copy-btn" onClick={() => onCopyAs?.(s, 'command', true)} title={`Copy ${s.rawCommandLabel} with unredacted local data`}>
                 {s.rawCommandLabel}
               </button>
             )}
+            {s.commandLabel === 'cURL' && s.appBucket !== 'grpc' && <SnippetMenu onCopy={(format, raw) => onCopyAs?.(s, format, raw)} />}
             {s.canReplay !== false && (
               <button className="copy-btn" onClick={() => onReplay?.(s)} title="Replay this request">
                 <Icon name="replay" size={11} stroke={1.8} /> Replay
@@ -883,7 +918,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
                 <Icon name="open" size={11} stroke={1.8} />
               </button>
             )}
-            <button className="icon-btn" onClick={onClose} title="Close panel" aria-label="Close detail panel" style={{ marginLeft: 2 }}>
+            <button className="icon-btn" onClick={onClose} title="Close panel" aria-label="Close detail panel" style={{ marginLeft: 'auto' }}>
               <Icon name="x" size={14} stroke={1.6} />
             </button>
           </div>
@@ -904,8 +939,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
               {t.count != null && t.count > 0 && <span className="count">{t.count}</span>}
             </button>
           ))}
-          <div className="spacer" />
-          <div className="segctl" style={{ marginLeft: 8 }}>
+          <div className="segctl" style={{ marginLeft: 'auto' }}>
             <button className={!rawView ? 'on' : ''} onClick={() => setBodyView(false)}>Redacted</button>
             <button className={rawView ? 'on' : ''} onClick={() => setBodyView(true)}>Raw</button>
           </div>

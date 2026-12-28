@@ -109,6 +109,7 @@ const COLUMN_DEFS = [
 
 const COL_STORAGE_KEY = 'oproxy_col_widths_v1';
 const COL_MIN_WIDTH = 36;
+const PATH_MIN_WIDTH = 160;
 
 function loadColWidths() {
   try {
@@ -133,6 +134,7 @@ function buildSessionMenu(session, actions = {}) {
   const isGrpc = app === 'grpc';
   const isWs = app === 'ws';
   const isTunnel = app === 'tunnel';
+  const hasSnippets = !isWs && !isGrpc && !isTunnel;
 
   return {
     title: sessionMenuTitle(session),
@@ -141,7 +143,9 @@ function buildSessionMenu(session, actions = {}) {
       { id: 'ask-assistant', label: 'Ask Assistant', icon: 'bolt', onSelect: () => actions.askAssistant?.(session) },
       { id: 'compose', label: isWs ? 'Open WS in Compose' : isGrpc ? 'Open gRPC in Compose' : 'Open in Compose', icon: 'open', hidden: !composable, onSelect: () => actions.openInCompose?.(session) },
       { id: 'replay', label: isWs ? 'Replay client frames' : isGrpc ? 'Replay gRPC request' : 'Replay', icon: 'replay', hidden: !replayable, onSelect: () => actions.replay?.(session) },
-      { id: 'copy-command', label: isTunnel ? 'Copy destination' : isWs ? 'Copy as websocat' : 'Copy as cURL', icon: 'copy', onSelect: () => isTunnel ? actions.copyUrl?.(session) : actions.copyCommand?.(session) },
+      { id: 'copy-command', label: isTunnel ? 'Copy destination' : isWs ? 'Copy as websocat' : 'Copy as cURL', icon: 'copy', onSelect: () => isTunnel ? actions.copyUrl?.(session) : actions.copyAs?.(session) },
+      { id: 'copy-fetch', label: 'Copy as Fetch', icon: 'copy', hidden: !hasSnippets, onSelect: () => actions.copyAs?.(session, 'fetch') },
+      { id: 'copy-python', label: 'Copy as Python', icon: 'copy', hidden: !hasSnippets, onSelect: () => actions.copyAs?.(session, 'python') },
     ],
   };
 }
@@ -158,6 +162,9 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
     COLUMN_DEFS.forEach(c => { result[c.key] = saved[c.key] ?? c.defaultWidth; });
     return result;
   });
+
+  // Scroll sideways rather than squeeze the path, which has no width of its own.
+  const minWidth = COLUMN_DEFS.reduce((sum, c) => sum + (colWidths[c.key] ?? PATH_MIN_WIDTH), hasBulk ? 28 : 0);
 
   const resizeRef = React.useRef(null); // { key, startX, startWidth }
 
@@ -237,7 +244,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
 
   return (
     <div className="table-wrap" role="grid" onClick={() => contextMenu && setContextMenu(null)}>
-      <table className="t">
+      <table className="t" style={{ minWidth }}>
         <colgroup>
           {hasBulk && <col style={{ width: '28px' }} />}
           {COLUMN_DEFS.map(c => (

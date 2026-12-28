@@ -77,3 +77,20 @@ curl "http://127.0.0.1:8080/admin/sessions/export/har?raw=true" -o session-raw.h
 ```
 
 Add `&ids=<id>,<id>` to pick sessions, and your admin token if you set one.
+
+To hand over a single request, right-click it and copy it as cURL, Fetch or
+Python. Secrets are hidden; the detail panel also offers raw versions.
+
+## Keep and Compare Sessions
+
+Captured sessions live in memory and are gone after a restart. **Saved sessions**
+in the toolbar writes them to a file on the machine running oproxy, and loads or
+deletes those files. They hold everything, including secrets, so export a
+redacted HAR when you want to share.
+
+To see why one request worked and another did not, tick both in the list and
+choose **Compare**. Secrets stay hidden until you choose **Raw**, but a token that
+changed is still reported as a difference.
+
+From a script, compare with `GET /api/sessions/diff?a=<id>&b=<id>`, adding
+`&raw=true` to include secrets.

@@ -531,7 +531,12 @@ fn redacted_har_entry(ex: &Exchange) -> HarEntry {
         .and_then(|response| take_unreadable(&mut response.body, &response.headers));
     let mime_type = ex.request.headers.get("content-type").cloned();
 
-    let mut entry = exchange_to_har_entry(&redact_exchange_for_export(ex));
+    let mut ex = crate::redaction::redact_exchange(ex);
+    strip_har_headers(&mut ex.request.headers);
+    if let Some(response) = &mut ex.response {
+        strip_har_headers(&mut response.headers);
+    }
+    let mut entry = exchange_to_har_entry(&ex);
     if let Some(size) = request_size {
         entry.request.body_size = size;
         entry.request.post_data = Some(HarPostData {
@@ -552,24 +557,6 @@ fn redacted_har_entry(ex: &Exchange) -> HarEntry {
 /// Empties a body that is not text and returns the size it had.
 fn take_unreadable(bytes: &mut Bytes, headers: &HeaderMap) -> Option<i64> {
     (!body::is_text(bytes, headers)).then(|| std::mem::take(bytes).len() as i64)
-}
-
-fn redact_exchange_for_export(mut ex: Exchange) -> Exchange {
-    let sensitive_values =
-        crate::redaction::sensitive_values(&ex.request.headers, &ex.request.body_text());
-    ex.request.uri = crate::redaction::redact_text(&ex.request.uri);
-    ex.request.headers = crate::redaction::redact_headers(&ex.request.headers);
-    strip_har_headers(&mut ex.request.headers);
-    let redacted_req = crate::redaction::redact_body_text(&ex.request.body_text());
-    ex.request.set_body_text(redacted_req);
-    if let Some(response) = &mut ex.response {
-        response.headers = crate::redaction::redact_headers(&response.headers);
-        strip_har_headers(&mut response.headers);
-        let redacted = crate::redaction::redact_body_text(&response.body_text());
-        let redacted = crate::redaction::redact_known_values(&redacted, &sensitive_values);
-        response.set_body_text(redacted);
-    }
-    ex
 }
 
 fn strip_har_headers(headers: &mut crate::middleware::HeaderMap) {
