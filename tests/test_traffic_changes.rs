@@ -87,6 +87,10 @@ impl Origin {
                         (mark, mime, Body::from_stream(body)).into_response()
                     }
                     "/api/large" => (mark, "old reply".repeat(LARGE)).into_response(),
+                    "/api/large-gzip" => {
+                        let encoding = [("content-encoding", "gzip")];
+                        (mark, encoding, "old reply".repeat(LARGE)).into_response()
+                    }
                     "/api/large-chunked" => {
                         (mark, chunks(vec!["old reply"; LARGE])).into_response()
                     }
@@ -668,6 +672,11 @@ async fn a_large_reply_can_be_replaced() {
     assert_eq!(proxy.send(Sender::Client, &url).await.body, "short");
     let session = proxy.session().await;
     assert_eq!(reply_in(&session["response"]).body, "short");
+
+    // The new body is not compressed, so the reply must not say that it is.
+    let reply = proxy.client.post(url + "-gzip").send().await.unwrap();
+    assert!(!reply.headers().contains_key("content-encoding"));
+    assert_eq!(reply.text().await.unwrap(), "short");
 }
 
 /// An override replaces the address and nothing else: the server still sees

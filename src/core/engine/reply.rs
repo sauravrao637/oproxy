@@ -112,7 +112,8 @@ impl ProxyEngine {
         self.apply_response_rules(&mut exchange, &mut response)
             .await?;
         if !response.body.is_empty() {
-            // Replaced without needing the original.
+            // Replaced without needing the original, whose encoding is gone with it.
+            response.headers.remove("content-encoding");
             response
                 .tags
                 .retain(|tag| tag != BODY_RULES_SKIPPED && (exchange.unread || tag != STREAMED));
