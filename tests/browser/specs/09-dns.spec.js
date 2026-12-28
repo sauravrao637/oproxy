@@ -21,7 +21,7 @@ test.describe('DNS overrides', () => {
     await page.getByRole('button', { name: /Add override/ }).click();
     await page.locator('[name="host"]').fill('dns-test.example.com');
     await page.locator('[name="ip"]').fill('1.2.3.4');
-    await page.getByRole('button', { name: 'Save' }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(page.getByText('dns-test.example.com')).toBeVisible();
 
     const dns = await (await request.get('/admin/dns')).json();

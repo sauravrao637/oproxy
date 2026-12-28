@@ -590,7 +590,7 @@ impl SessionManager {
             serde_json::to_string_pretty(&*guard)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
         };
-        tokio::fs::write(path, json).await
+        crate::storage::write_atomic(path, json).await
     }
 
     pub async fn load_from_file(&self, path: &Path) -> Result<(), std::io::Error> {

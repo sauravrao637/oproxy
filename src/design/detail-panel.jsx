@@ -800,7 +800,42 @@ function CookiesTab({ s, raw }) {
   );
 }
 
-function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCopyRawCurl, onReplay, onOpenInCompose }) {
+/** The formats that do not get a button of their own. */
+function SnippetMenu({ onCopy }) {
+  const [menu, setMenu] = React.useState(null);
+  const toggle = (event) => {
+    const { left, bottom } = event.currentTarget.getBoundingClientRect();
+    setMenu(menu ? null : {
+      x: left,
+      y: bottom + 4,
+      title: 'Copy request as',
+      items: [
+        { id: 'fetch', icon: 'copy', label: 'Fetch', onSelect: () => onCopy('fetch') },
+        { id: 'python', icon: 'copy', label: 'Python', onSelect: () => onCopy('python') },
+        { id: 'raw-fetch', icon: 'copy', label: 'Raw Fetch, including secrets', separatorBefore: true, onSelect: () => onCopy('fetch', true) },
+        { id: 'raw-python', icon: 'copy', label: 'Raw Python, including secrets', onSelect: () => onCopy('python', true) },
+      ],
+    });
+  };
+  return (
+    <>
+      <button
+        className="copy-btn"
+        title="Copy as Fetch or Python"
+        aria-label="Copy as Fetch or Python"
+        aria-haspopup="menu"
+        aria-expanded={!!menu}
+        onMouseDown={event => menu && event.stopPropagation()}
+        onClick={toggle}
+      >
+        <Icon name="chevronDown" size={11} stroke={1.8} />
+      </button>
+      {menu && <window.ContextMenu menu={menu} onClose={() => setMenu(null)} />}
+    </>
+  );
+}
+
+function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onReplay, onOpenInCompose }) {
   const [tab, setTab] = React.useState('overview');
   const [rawView, setRawView] = React.useState(false);
   React.useEffect(() => { setTab('overview'); }, [s?.id]);
@@ -864,15 +899,16 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
           </span>
           <div className="actions">
             {s.commandLabel && (
-              <button className="copy-btn" onClick={() => onCopyCurl?.(s)} title={`Copy as ${s.commandLabel}`}>
+              <button className="copy-btn" onClick={() => onCopyAs?.(s)} title={`Copy as ${s.commandLabel}`}>
                 <Icon name="copy" size={11} stroke={1.8} /> {s.commandLabel}
               </button>
             )}
             {s.rawCommandLabel && (
-              <button className="copy-btn" onClick={() => onCopyRawCurl?.(s)} title={`Copy ${s.rawCommandLabel} with unredacted local data`}>
+              <button className="copy-btn" onClick={() => onCopyAs?.(s, 'command', true)} title={`Copy ${s.rawCommandLabel} with unredacted local data`}>
                 {s.rawCommandLabel}
               </button>
             )}
+            {s.commandLabel === 'cURL' && s.appBucket !== 'grpc' && <SnippetMenu onCopy={(format, raw) => onCopyAs?.(s, format, raw)} />}
             {s.canReplay !== false && (
               <button className="copy-btn" onClick={() => onReplay?.(s)} title="Replay this request">
                 <Icon name="replay" size={11} stroke={1.8} /> Replay

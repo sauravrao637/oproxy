@@ -165,7 +165,7 @@ name from inside another bridge-networked container.
 - `mock_rules.json`
 - `webhooks.json`
 
-Live captured sessions are kept in memory unless you export HAR or explicitly save sessions with `/admin/sessions/save`. `POST /admin/sessions/save` and `/admin/sessions/load` both take an optional `{"path": "<name>"}` body; if omitted (or posted as `{}`), they default to `sessions.json` under `storage_path`.
+Live captured sessions are kept in memory unless you export HAR or explicitly save sessions with `/admin/sessions/save`. `POST /admin/sessions/save` and `/admin/sessions/load` both take an optional `{"path": "<name>"}` body; if omitted (or posted as `{}`), they default to `sessions.json` under `storage_path`. The UI's **Saved sessions** button keeps its files in the `sessions/` folder there.
 
 ## Upgrades
 

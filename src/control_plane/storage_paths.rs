@@ -1,5 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
+use crate::storage::is_settings_file;
+
 fn storage_root(storage_path: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(storage_path)
         .map_err(|e| format!("failed to create storage directory: {e}"))?;
@@ -48,6 +50,9 @@ pub(super) fn resolve_storage_file_for_write(
     if !parent.starts_with(&root) {
         return Err("path must stay inside storage directory".to_string());
     }
+    if parent == root && is_settings_file(&file_name.to_string_lossy()) {
+        return Err("path is one of oproxy's settings files".to_string());
+    }
 
     let file = parent.join(file_name);
     if file.exists() {
@@ -94,6 +99,16 @@ pub(super) fn resolve_storage_file_for_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_file_write_rejects_settings_files() {
+        let dir = std::env::temp_dir().join(format!("oproxy_settings_{}", uuid::Uuid::new_v4()));
+        for path in ["rule_sets.json", "./Rule_Sets.json"] {
+            assert!(resolve_storage_file_for_write(&dir, path).is_err());
+        }
+        assert!(resolve_storage_file_for_write(&dir, "sessions/rule_sets.json").is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn storage_file_write_rejects_path_traversal() {

@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 
 use crate::middleware::HeaderMap;
+use crate::session::Exchange;
 
 pub const REDACTED: &str = "[redacted]";
 
@@ -86,6 +87,22 @@ fn opening_quote(value: &str) -> &str {
         .into_iter()
         .find(|quote| value.starts_with(quote))
         .unwrap_or_default()
+}
+
+/// Hides secrets in a session, including any the response repeats back. Bodies
+/// must be text: binary ones cannot be checked.
+pub(crate) fn redact_exchange(mut ex: Exchange) -> Exchange {
+    let sensitive_values = sensitive_values(&ex.request.headers, &ex.request.body_text());
+    ex.request.uri = redact_text(&ex.request.uri);
+    ex.request.headers = redact_headers(&ex.request.headers);
+    let body = redact_body_text(&ex.request.body_text());
+    ex.request.set_body_text(body);
+    if let Some(response) = &mut ex.response {
+        response.headers = redact_headers(&response.headers);
+        let body = redact_body_text(&response.body_text());
+        response.set_body_text(redact_known_values(&body, &sensitive_values));
+    }
+    ex
 }
 
 pub fn redact_headers(headers: &HeaderMap) -> HeaderMap {

@@ -35,8 +35,14 @@ async function sendJson(url, method, body) {
     body: body == null ? undefined : JSON.stringify(body),
   });
   if (res.status === 401) { redirectToLogin(); return res; }
-  if (!res.ok) throw new Error(await res.text().catch(() => `HTTP ${res.status}`));
+  if (!res.ok) throw new Error(await errorText(res));
   return res;
+}
+
+/** Most endpoints answer `{"error": "…"}`, some plain text. */
+async function errorText(res) {
+  const text = await res.text().catch(() => '');
+  try { return JSON.parse(text).error || text; } catch { return text || `HTTP ${res.status}`; }
 }
 
 function notifyError(message) {
@@ -278,7 +284,8 @@ function summarizeLocation(loc) {
 
 // ── React modal overlay ─────────────────────────────────────────────────
 
-function Modal({ title, onClose, onSave, saveLabel = 'Save', children }) {
+/** Without `onSave` the dialog only shows things, so its one button closes it. */
+function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, children }) {
   React.useEffect(() => {
     const h = (e) => { if (e.key === 'Escape') onClose(); };
     document.addEventListener('keydown', h);
@@ -286,14 +293,14 @@ function Modal({ title, onClose, onSave, saveLabel = 'Save', children }) {
   }, [onClose]);
   return (
     <div className="ui-dialog-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="ui-dialog ui-form-dialog"
-        style={{ maxWidth: 660, width: '92vw', maxHeight: '92vh', overflowY: 'auto', display: 'flex', flexDirection: 'column' }}
+      <div className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
+        style={{ maxWidth: width, width: '92vw', maxHeight: '92vh', overflowY: 'auto', display: 'flex', flexDirection: 'column' }}
         onClick={e => e.stopPropagation()}>
         <h3 style={{ margin: '0 0 12px', flexShrink: 0 }}>{title}</h3>
         <div style={{ flex: 1, minHeight: 0 }}>{children}</div>
         <div className="ui-dialog-actions" style={{ flexShrink: 0 }}>
-          <button className="btn ghost" onClick={onClose}>Cancel</button>
-          <button className="btn primary" onClick={onSave}>{saveLabel}</button>
+          <button className="btn ghost" onClick={onClose}>{onSave ? 'Cancel' : 'Close'}</button>
+          {onSave && <button className="btn primary" onClick={onSave}>{saveLabel}</button>}
         </div>
       </div>
     </div>

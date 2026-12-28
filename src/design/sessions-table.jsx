@@ -133,6 +133,7 @@ function buildSessionMenu(session, actions = {}) {
   const isGrpc = app === 'grpc';
   const isWs = app === 'ws';
   const isTunnel = app === 'tunnel';
+  const hasSnippets = !isWs && !isGrpc && !isTunnel;
 
   return {
     title: sessionMenuTitle(session),
@@ -141,7 +142,9 @@ function buildSessionMenu(session, actions = {}) {
       { id: 'ask-assistant', label: 'Ask Assistant', icon: 'bolt', onSelect: () => actions.askAssistant?.(session) },
       { id: 'compose', label: isWs ? 'Open WS in Compose' : isGrpc ? 'Open gRPC in Compose' : 'Open in Compose', icon: 'open', hidden: !composable, onSelect: () => actions.openInCompose?.(session) },
       { id: 'replay', label: isWs ? 'Replay client frames' : isGrpc ? 'Replay gRPC request' : 'Replay', icon: 'replay', hidden: !replayable, onSelect: () => actions.replay?.(session) },
-      { id: 'copy-command', label: isTunnel ? 'Copy destination' : isWs ? 'Copy as websocat' : 'Copy as cURL', icon: 'copy', onSelect: () => isTunnel ? actions.copyUrl?.(session) : actions.copyCommand?.(session) },
+      { id: 'copy-command', label: isTunnel ? 'Copy destination' : isWs ? 'Copy as websocat' : 'Copy as cURL', icon: 'copy', onSelect: () => isTunnel ? actions.copyUrl?.(session) : actions.copyAs?.(session) },
+      { id: 'copy-fetch', label: 'Copy as Fetch', icon: 'copy', hidden: !hasSnippets, onSelect: () => actions.copyAs?.(session, 'fetch') },
+      { id: 'copy-python', label: 'Copy as Python', icon: 'copy', hidden: !hasSnippets, onSelect: () => actions.copyAs?.(session, 'python') },
     ],
   };
 }

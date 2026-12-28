@@ -12,13 +12,10 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::AppState;
-use crate::api::{
-    SessionFileRequest, SessionListFilter, SessionListOptions, SessionSort, SessionSortDirection,
-};
+use crate::api::{SessionListFilter, SessionListOptions, SessionSort, SessionSortDirection};
 use crate::diff::diff_exchanges;
 
 use super::metrics::record_endpoint_timing;
-use super::storage_paths::{resolve_storage_file_for_read, resolve_storage_file_for_write};
 use super::workspace::{SessionsViewState, SortDirection as WorkspaceSortDirection};
 
 #[derive(serde::Deserialize, Default)]
@@ -644,6 +641,7 @@ pub(super) async fn get_session_timing(
 pub(super) struct DiffQuery {
     a: String,
     b: String,
+    raw: Option<bool>,
 }
 
 pub(super) async fn diff_sessions(
@@ -670,7 +668,12 @@ pub(super) async fn diff_sessions(
                 .into_response();
         }
     };
-    axum::Json(diff_exchanges(&a, &b)).into_response()
+    let redact = !q.raw.unwrap_or(false);
+    // Large bodies take a while to compare, so stay off the async workers.
+    match tokio::task::spawn_blocking(move || diff_exchanges(&a, &b, redact)).await {
+        Ok(diff) => axum::Json(diff).into_response(),
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -728,54 +731,6 @@ pub(super) async fn annotate_session(
 pub(super) async fn clear_sessions(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     state.api_handler.clear_sessions().await;
     axum::http::StatusCode::OK
-}
-
-pub(super) async fn save_sessions(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Json(req): axum::extract::Json<SessionFileRequest>,
-) -> impl IntoResponse {
-    let path = match resolve_storage_file_for_write(&state.storage_path, &req.path) {
-        Ok(path) => path,
-        Err(e) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({ "error": e })),
-            )
-                .into_response();
-        }
-    };
-    match state
-        .api_handler
-        .save_session(path.to_string_lossy().to_string())
-        .await
-    {
-        Ok(_) => axum::http::StatusCode::OK.into_response(),
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-    }
-}
-
-pub(super) async fn load_sessions(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Json(req): axum::extract::Json<SessionFileRequest>,
-) -> impl IntoResponse {
-    let path = match resolve_storage_file_for_read(&state.storage_path, &req.path) {
-        Ok(path) => path,
-        Err(e) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({ "error": e })),
-            )
-                .into_response();
-        }
-    };
-    match state
-        .api_handler
-        .load_session(path.to_string_lossy().to_string())
-        .await
-    {
-        Ok(_) => axum::http::StatusCode::OK.into_response(),
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-    }
 }
 
 #[derive(serde::Deserialize)]

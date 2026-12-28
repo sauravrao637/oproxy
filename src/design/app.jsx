@@ -4,7 +4,7 @@ const {
   Icon, SessionsTable, DetailPanel, RulesSurface, BreakpointsSurface,
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
-  ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu,
+  ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu, SavedSessionsDialog, CompareDialog,
 } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
@@ -819,6 +819,8 @@ function App() {
   const [tinyViewport, setTinyViewport] = React.useState(false);
   const [viewMode, setViewMode] = React.useState('sequence'); // sequence | structure
   const [bulkSel, setBulkSel] = React.useState(new Set());
+  const [comparing, setComparing] = React.useState(null);
+  const [showSaved, setShowSaved] = React.useState(false);
   const [composeRequest, setComposeRequest] = React.useState(null);
   const [createFromTarget, setCreateFromTarget] = React.useState(null); // { action, prefill }
   const [runtime, setRuntime] = React.useState({ config: null, throttle: null, socks5: null, caBytes: 0, breakpointHeld: 0, errors: {} });
@@ -1528,15 +1530,22 @@ function App() {
     setAssistantOpen(true);
   };
 
-  const copySessionCommand = async (s, raw = false) => {
+  /** Copies a session as `command` (cURL or websocat), `fetch` or `python`. */
+  const copySessionAs = async (s, format = 'command', raw = false) => {
     if (raw && !await confirmAction('Copy unredacted request data to the clipboard?', 'Copy')) return;
     const source = await loadFullSession(s);
-    const command = raw ? buildRawCurlFromSession(source) : buildCurlFromSession(source);
-    if (!command) {
-      showToast('Tunnel sessions do not have a replayable shell command.', true);
+    let text;
+    if (format === 'command') {
+      text = raw ? buildRawCurlFromSession(source) : buildCurlFromSession(source);
+    } else {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}/export?format=${format}&raw=${raw}`);
+      if (res.ok) text = await res.text();
+    }
+    if (!text) {
+      showToast('This session cannot be copied as code.', true);
       return;
     }
-    copyText(command);
+    copyText(text);
     if (source.reqCapture?.body_encoding) {
       showToast('Copied. This request has a binary body: open Request, switch to Raw and download it as body.bin first.');
     }
@@ -1546,9 +1555,19 @@ function App() {
     askAssistant: askAssistantAboutSession,
     openInCompose: openSessionInCompose,
     replay: replaySession,
-    copyCommand: (s) => copySessionCommand(s),
+    copyAs: copySessionAs,
     copyUrl: (s) => copyText(s.url),
   }), [replaySession, openSessionInCompose]);
+
+  const handleSavedLoaded = async (name) => {
+    setDetailById({});
+    setSelectedId(null);
+    setBulkSel(new Set());
+    await loadSessions();
+    setActiveRail('sessions');
+    setShowSaved(false);
+    showToast(`Loaded “${name}”`);
+  };
 
   const handleImportFile = async (file) => {
     if (!file) return;
@@ -1639,6 +1658,7 @@ function App() {
         activeRail={activeRail}
         sessions={sessions}
         onImportFile={handleImportFile}
+        onSaved={() => setShowSaved(true)}
       />
 
       <div className="body">
@@ -1687,6 +1707,14 @@ function App() {
                       Export HAR
                     </HarExportButton>
                     <button className="btn sm" onClick={replaySelected}>Replay all</button>
+                    <button
+                      className="btn sm"
+                      disabled={selectedSessions().length !== 2}
+                      title={selectedSessions().length === 2 ? 'Show what differs' : 'Select two sessions to compare them'}
+                      onClick={() => setComparing(selectedSessions())}
+                    >
+                      Compare
+                    </button>
                     <button className="btn sm ghost" onClick={() => setBulkSel(new Set())}>Clear</button>
                   </div>
                 )}
@@ -1740,8 +1768,7 @@ function App() {
                 onClose={() => setSelectedId(null)}
                 onResume={() => resume(selectedId)}
                 onAbort={() => abort(selectedId)}
-                onCopyCurl={(s) => copySessionCommand(s)}
-                onCopyRawCurl={(s) => copySessionCommand(s, true)}
+                onCopyAs={copySessionAs}
                 onReplay={replaySession}
                 onOpenInCompose={openSessionInCompose}
               />
@@ -1862,12 +1889,20 @@ function App() {
       </TweaksPanel>
 
       {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+      {comparing?.length === 2 && <CompareDialog sessions={comparing} onClose={() => setComparing(null)} />}
+      {showSaved && (
+        <SavedSessionsDialog
+          count={sessionMeta.total ?? sessions.length}
+          onLoaded={handleSavedLoaded}
+          onClose={() => setShowSaved(false)}
+        />
+      )}
     </div>
   );
 }
 
 /* ===== Top bar ===== */
-function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, setRegexMode, theme, setTheme, onClear, onShortcuts, setActiveRail, activeRail, sessions, onImportFile }) {
+function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, setRegexMode, theme, setTheme, onClear, onShortcuts, setActiveRail, activeRail, sessions, onImportFile, onSaved }) {
   const importInputRef = React.useRef(null);
   return (
     <div className="topbar">
@@ -1911,6 +1946,9 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, set
         <HarExportButton className="icon-btn" name="oproxy-session" title="Export as HAR" aria-label="Export as HAR">
           <Icon name="download" size={14} />
         </HarExportButton>
+        <button className="icon-btn" onClick={onSaved} title="Saved sessions" aria-label="Saved sessions">
+          <Icon name="save" size={14} />
+        </button>
       </div>
 
       {activeRail === 'sessions' && (
