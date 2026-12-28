@@ -337,11 +337,11 @@ mod tests {
             .unwrap();
 
         let res = engine.handle_request(req).await;
-        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
         let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("Proxy loop detected"));
+        assert!(text.contains("This is oproxy itself"));
     }
 }

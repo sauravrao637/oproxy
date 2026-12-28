@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64 } = window;
+const { Icon, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64, plural, protoShort } = window;
 /* Additional surfaces: Mock / Lua / Webhooks / Settings / DNS / Capture / Shortcuts modal */
 
 function mockSummary(rule) {
@@ -266,53 +266,50 @@ function LuaSurface() {
 }
 
 // ─── Webhooks ──────────────────────────────────────────────────────────
-const INITIAL_WEBHOOKS = [];
-const WEBHOOK_EVENTS = new Set(['request_captured', 'response_captured']);
-function parseWebhookEvents(value) {
-  return String(value || '')
-    .split(',')
-    .map(e => e.trim())
-    .filter(e => WEBHOOK_EVENTS.has(e));
+const WEBHOOK_EVENTS = [
+  { value: 'request_captured', label: 'Request captured' },
+  { value: 'response_captured', label: 'Response captured' },
+];
+
+function DeliveryResult({ delivery }) {
+  if (!delivery) return <span className="mute">Never</span>;
+  const ok = delivery.status >= 200 && delivery.status < 300;
+  return (
+    <span title={delivery.error ? `Failed: ${delivery.error}` : `The receiver answered ${delivery.status}`}>
+      {new Date(delivery.at).toLocaleTimeString()}
+      {' · '}<span style={{ color: ok ? 'var(--c-2xx)' : 'var(--c-5xx)' }}>{delivery.status || 'failed'}</span>
+    </span>
+  );
 }
 
 function WebhooksSurface() {
-  const [hooks, setHooks] = React.useState(INITIAL_WEBHOOKS);
+  const [hooks, setHooks] = React.useState([]);
   const load = React.useCallback(() => fetchJson('/admin/webhooks', []).then(setHooks), []);
-  React.useEffect(() => { load(); }, [load]);
-  const addWebhook = async () => {
-    const form = await formDialog('Add webhook', [
-      { name: 'name', label: 'Name', value: '' },
-      { name: 'url', label: 'Webhook URL', value: 'http://127.0.0.1:19191/hook' },
-      { name: 'events', label: 'Events', type: 'checkboxGroup', value: ['request_captured', 'response_captured'], options: [
-        { value: 'request_captured', label: 'Request captured' },
-        { value: 'response_captured', label: 'Response captured' },
-      ]},
-      { name: 'secret', label: 'Secret', placeholder: 'optional' },
-    ]);
-    if (!form || !nonEmpty(form.url)) return;
-    const events = Array.isArray(form.events) ? form.events : parseWebhookEvents(form.events);
-    if (!events.length) return notifyError('Select at least one event');
-    await sendJson('/admin/webhooks', 'POST', { id: '', name: form.name || null, url: form.url, events, enabled: true, secret: form.secret || null }).catch(e => notifyError(e.message || e));
-    await load();
+  React.useEffect(() => {
+    load();
+    const timer = setInterval(load, 3000);
+    return () => clearInterval(timer);
+  }, [load]);
+  const hookDialog = async (title, hook, save) => {
+    const saved = await formDialog(title, [
+      { name: 'name', label: 'Name', value: hook.name, placeholder: 'optional' },
+      { name: 'url', label: 'Webhook URL', value: hook.url, placeholder: 'https://example.com/hook' },
+      { name: 'events', label: 'Events', type: 'checkboxGroup', value: hook.events, options: WEBHOOK_EVENTS },
+      { name: 'secret', label: 'Secret', value: hook.secret, placeholder: 'optional' },
+    ], ({ name, url, events, secret }) => {
+      if (!url) throw new Error('Enter the address to call');
+      if (!events.length) throw new Error('Select at least one event');
+      return save({ ...hook, name: name || null, url, events, secret: secret || null });
+    });
+    if (saved) await load();
   };
+  const addWebhook = () => hookDialog('Add webhook',
+    { id: '', enabled: true, events: WEBHOOK_EVENTS.map(event => event.value) },
+    hook => sendJson('/admin/webhooks', 'POST', hook));
+  const editHook = (h) => hookDialog('Edit webhook', h,
+    hook => sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'PUT', hook));
   const toggleHook = async (h) => {
     await sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'PUT', { ...h, enabled: !h.enabled }).catch(e => notifyError(e.message || e));
-    await load();
-  };
-  const editHook = async (h) => {
-    const form = await formDialog('Edit webhook', [
-      { name: 'name', label: 'Name', value: h.name || '' },
-      { name: 'url', label: 'Webhook URL', value: h.url },
-      { name: 'events', label: 'Events', type: 'checkboxGroup', value: h.events || [], options: [
-        { value: 'request_captured', label: 'Request captured' },
-        { value: 'response_captured', label: 'Response captured' },
-      ]},
-      { name: 'secret', label: 'Secret', value: h.secret || '', placeholder: 'optional' },
-    ]);
-    if (!form || !nonEmpty(form.url)) return;
-    const events = Array.isArray(form.events) ? form.events : parseWebhookEvents(form.events);
-    if (!events.length) return notifyError('Select at least one event');
-    await sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'PUT', { ...h, name: form.name || null, url: form.url, events, secret: form.secret || null }).catch(e => notifyError(e.message || e));
     await load();
   };
   const deleteHook = async (h) => {
@@ -322,10 +319,10 @@ function WebhooksSurface() {
   };
   return (
     <SurfaceShell title="Webhooks"
-                  sub="fire HTTP POSTs when matching sessions complete"
+                  sub="send an HTTP POST when a request or its reply is recorded"
                   actions={<button className="btn primary" onClick={addWebhook}>＋ Add webhook</button>}>
       <div className="rule-head" style={{ gridTemplateColumns: '36px 1.2fr 2fr 1fr 0.8fr 100px' }}>
-        <div></div><div>Name</div><div>URL</div><div>Events</div><div>Last fired</div><div></div>
+        <div></div><div>Name</div><div>URL</div><div>Events</div><div>Last delivery</div><div></div>
       </div>
       {hooks.length === 0 && <div className="empty">No webhooks are configured.</div>}
       {hooks.map(h => (
@@ -337,7 +334,7 @@ function WebhooksSurface() {
             {h.events.map(e => <span key={e} className="tag-badge" style={{ marginLeft: 0, marginRight: 4 }}>{e}</span>)}
           </div>
           <div className="col-meta">
-            <div className="mute">{h.last_fired ? new Date(h.last_fired).toLocaleString() : 'Never'}</div>
+            <DeliveryResult delivery={h.last_delivery} />
           </div>
           <div className="col-act">
             <button className="copy-btn" onClick={() => editHook(h)} aria-label={`Edit webhook ${h.url}`}>edit</button>
@@ -362,49 +359,36 @@ function DnsSurface() {
     }));
   }, []);
   React.useEffect(() => { load(); }, [load]);
-  const currentMap = async () => {
-    const data = await fetchJson('/admin/dns', {});
-    // GET returns strings for enabled entries, objects for disabled entries — use as-is.
-    return data || {};
-  };
-  const saveDns = async (host, ip, enabled = true) => {
-    const current = await currentMap();
-    // Send plain string for enabled entries (API contract); object for disabled.
-    const val = enabled ? ip : { ip, enabled: false };
-    await sendJson('/admin/dns', 'POST', { ...current, [host]: val });
-    await load();
-  };
+  const put = (host, ip, enabled) => sendJson(`/admin/dns/${encodeURIComponent(host)}`, 'PUT', { ip, enabled });
+  const remove = (host) => sendJson(`/admin/dns/${encodeURIComponent(host)}`, 'DELETE');
   const toggleDns = async (d) => {
-    const current = await currentMap();
-    const val = !d.on ? d.ip : { ip: d.ip, enabled: false };
-    await sendJson('/admin/dns', 'POST', { ...current, [d.host]: val });
+    await put(d.host, d.ip, !d.on).catch(e => notifyError(e.message || e));
     await load();
   };
-  const addDns = async () => {
-    const form = await formDialog('Add DNS override', [
-      { name: 'host', label: 'Hostname', value: 'example.test' },
-      { name: 'ip', label: 'Override IP', value: '127.0.0.1' },
-    ]);
-    if (!form || !nonEmpty(form.host) || !nonEmpty(form.ip)) return;
-    await saveDns(form.host, form.ip, true).catch(e => notifyError(e.message || e));
-  };
-  const editDns = async (d) => {
-    const form = await formDialog('Edit DNS override', [
-      { name: 'ip', label: 'Override IP', value: d.ip },
-    ]);
-    if (!form || !nonEmpty(form.ip)) return;
-    await saveDns(d.host, form.ip, d.on).catch(e => notifyError(e.message || e));
+  const dnsDialog = async (title, old) => {
+    const saved = await formDialog(title, [
+      { name: 'host', label: 'Hostname', value: old?.host, placeholder: 'api.example.com' },
+      { name: 'ip', label: 'Address to use', value: old?.ip, placeholder: '127.0.0.1' },
+    ], async ({ host, ip }) => {
+      if (!host || !ip) throw new Error('Enter a hostname and the address to use for it');
+      const name = host.toLowerCase();
+      const known = await (await fetch('/admin/dns')).json();
+      if (name !== old?.host && name in known) throw new Error(`${name} already has an override`);
+      await put(name, ip, old?.on ?? true);
+      if (old && name !== old.host) await remove(old.host);
+    });
+    if (saved) await load();
   };
   const deleteDns = async (d) => {
-    await fetch(`/admin/dns/${encodeURIComponent(d.host)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
+    await remove(d.host).catch(e => notifyError(e.message || e));
     await load();
   };
   return (
     <SurfaceShell title="DNS Override"
-                  sub="resolve hostnames to fixed IPs before forwarding · CONNECT tunnels included"
-                  actions={<button className="btn primary" onClick={addDns}>＋ Add override</button>}>
+                  sub="connect to fixed addresses instead of asking DNS · CONNECT tunnels included"
+                  actions={<button className="btn primary" onClick={() => dnsDialog('Add DNS override')}>＋ Add override</button>}>
       <div className="rule-head" style={{ gridTemplateColumns: '36px 1fr 160px 100px' }}>
-        <div></div><div>Hostname</div><div>Override IP</div><div></div>
+        <div></div><div>Hostname</div><div>Address</div><div></div>
       </div>
       {entries.length === 0 && <div className="empty">No DNS overrides are configured.</div>}
       {entries.map(d => (
@@ -413,7 +397,7 @@ function DnsSurface() {
           <div className="col-match">{d.host}</div>
           <div className="col-match" style={{ color: 'var(--c-3xx)' }}>{d.ip}</div>
           <div className="col-act">
-            <button className="copy-btn" onClick={() => editDns(d)} aria-label={`Edit DNS override ${d.host}`}>edit</button>
+            <button className="copy-btn" onClick={() => dnsDialog('Edit DNS override', d)} aria-label={`Edit DNS override ${d.host}`}>edit</button>
             <button className="copy-btn" onClick={() => deleteDns(d)} aria-label={`Delete DNS override ${d.host}`}>×</button>
           </div>
         </div>
@@ -424,11 +408,13 @@ function DnsSurface() {
 
 // ─── Capture Filter ────────────────────────────────────────────────────
 function CaptureFilterSurface() {
-  const [mode, setMode] = React.useState('disabled');
+  // Saving sends the whole filter, so it has to be known first.
+  const [mode, setMode] = React.useState(null);
   const [hosts, setHosts] = React.useState([]);
   const [input, setInput] = React.useState('');
   const load = React.useCallback(async () => {
-    const cfg = await fetchJson('/admin/capture-filter', { mode: 'disabled', hosts: [] });
+    const cfg = await fetchJson('/admin/capture-filter', null);
+    if (!cfg) return;
     setMode(cfg.mode || 'disabled');
     setHosts(cfg.hosts || []);
   }, []);
@@ -442,6 +428,7 @@ function CaptureFilterSurface() {
   const addHost = () => {
     const value = input.trim();
     if (!value) return;
+    if (hosts.some(host => host.toLowerCase() === value.toLowerCase())) return notifyError(`${value} is in the list already`);
     save(mode, [...hosts, value]).then(() => setInput('')).catch(e => notifyError(e.message || e));
   };
   const removeHost = (i) => save(mode, hosts.filter((_, idx) => idx !== i)).catch(e => notifyError(e.message || e));
@@ -455,11 +442,11 @@ function CaptureFilterSurface() {
             <Icon name="filter" size={14} stroke={1.6} />
             <h3>Recording mode</h3>
             <div className="right">
-              <div className="segctl">
+              <fieldset className="segctl" disabled={mode === null}>
                 <button className={mode === 'disabled' ? 'on' : ''} onClick={() => setRemoteMode('disabled')}>Record all</button>
                 <button className={mode === 'allowlist' ? 'on' : ''} onClick={() => setRemoteMode('allowlist')}>Allowlist</button>
                 <button className={mode === 'denylist' ? 'on' : ''} onClick={() => setRemoteMode('denylist')}>Denylist</button>
-              </div>
+              </fieldset>
             </div>
           </div>
           <div className="body">
@@ -471,11 +458,19 @@ function CaptureFilterSurface() {
           </div>
         </div>
 
-        {mode !== 'disabled' && (
+        {mode === 'allowlist' && (
+          <div className="warn-strip" style={{ marginBottom: 16 }}>
+            {hosts.length === 0
+              ? 'Nothing is recorded, because the list is empty.'
+              : <>Only traffic to {hosts.map((host, i) => <React.Fragment key={host}>{i > 0 && ', '}<code>{host}</code></React.Fragment>)} is recorded.</>}
+          </div>
+        )}
+
+        {mode !== null && mode !== 'disabled' && (
           <div className="insp-card" style={{ margin: 0 }}>
             <div className="head">
               <h3>Host patterns</h3>
-              <span className="meta">{hosts.length} entries · case-insensitive substring or glob</span>
+              <span className="meta">{plural(hosts.length, 'pattern')} · part of a host name, or a glob for all of it</span>
               <div className="right">
                 <input className="cmp-input" aria-label="Capture filter host pattern" value={input} onChange={e => setInput(e.target.value)}
                        onKeyDown={e => { if (e.key === 'Enter') addHost(); }}
@@ -503,6 +498,13 @@ function CaptureFilterSurface() {
 }
 
 // ─── Settings ──────────────────────────────────────────────────────────
+const PROXY_PASSWORD = /^([^/]*\/\/[^:/]*:)([^/]*)(?=@)/;
+const HIDDEN_PASSWORD = '•••';
+const hidePassword = (url) => url?.replace(PROXY_PASSWORD, `$1${HIDDEN_PASSWORD}`);
+/** The URL as edited, with the password that was hidden while editing. */
+const keepPassword = (url, before) => url.replace(PROXY_PASSWORD, (all, start, password) =>
+  password === HIDDEN_PASSWORD ? start + (PROXY_PASSWORD.exec(before)?.[2] ?? '') : all);
+
 function SettingsSurface() {
   const [cfg, setCfg] = React.useState(null);
   const [upstream, setUpstream] = React.useState(null);
@@ -544,9 +546,9 @@ function SettingsSurface() {
 
   const editUpstream = async () => {
     const current = upstream?.upstream_proxy || '';
-    const next = await ask('Upstream proxy URL, empty to disable', current);
+    const next = await ask('Upstream proxy URL, empty to disable', hidePassword(current), url =>
+      sendJson('/admin/upstream-proxy', 'POST', { upstream_proxy: keepPassword(url, current) || null }));
     if (next == null) return;
-    await sendJson('/admin/upstream-proxy', 'POST', { upstream_proxy: next || null }).catch(e => notifyError(e.message || e));
     fetch('/admin/upstream-proxy').then(r => r.ok ? r.json() : null).then(setUpstream).catch(() => setUpstream(null));
   };
 
@@ -558,7 +560,7 @@ function SettingsSurface() {
 
   return (
     <SurfaceShell title="Settings" sub="proxy runtime configuration · env vars override these">
-      <div style={{ padding: 16, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+      <div className="settings-grid">
         {Object.keys(errors).length > 0 && (
           <div className="warn-strip" style={{ gridColumn: '1 / -1' }}>
             Settings API degraded. {Object.entries(errors).map(([name, err]) => `${name}: ${err}`).join('; ')}
@@ -649,7 +651,7 @@ function SettingsSurface() {
           <div className="body">
             <div className="kv" style={{ gridTemplateColumns: '140px 1fr' }}>
               <div className="k">Use upstream</div><div className="v">{upstream?.upstream_proxy ? 'Enabled' : 'Disabled'}</div>
-              <div className="k">URL</div><div className="v">{value(upstream?.upstream_proxy)}</div>
+              <div className="k">URL</div><div className="v">{value(hidePassword(upstream?.upstream_proxy))}</div>
             </div>
           </div>
         </div>
@@ -730,7 +732,6 @@ function ShortcutsModal({ onClose }) {
 
 // ─── Connections (HTTP/2·3 multiplexing view) ──────────────────────────
 const protoBucketC = (p) => p === 'HTTP/2' ? 'h2' : p === 'HTTP/3' ? 'h3' : (p === 'HTTP/1.1' || p === 'HTTP/1.0') ? 'h1' : 'other';
-const protoShortC = (p) => !p ? '—' : p === 'HTTP/2' ? 'H2' : p === 'HTTP/3' ? 'H3' : (p === 'HTTP/1.1' || p === 'HTTP/1.0') ? '1.1' : p.replace(/^HTTP\//, '');
 const fmtClock = (iso) => { try { return new Date(iso).toTimeString().slice(0, 8); } catch { return '—'; } };
 
 function ConnectionsSurface() {
@@ -765,7 +766,7 @@ function ConnectionsSurface() {
               <div className="conn-head" onClick={() => toggle(c.connection_id)}>
                 <span className="conn-twig">{isOpen ? '▾' : '▸'}</span>
                 <span className="proto-badge" data-proto={protoBucketC(c.downstream_protocol)} title={c.downstream_protocol || 'unknown'}>
-                  {protoShortC(c.downstream_protocol)}
+                  {protoShort(c.downstream_protocol)}
                 </span>
                 <span className="conn-host" title={c.hosts.join(', ')}>{c.hosts[0] || '(unknown host)'}{c.hosts.length > 1 && <span className="dim"> +{c.hosts.length - 1}</span>}</span>
                 {multiplexed && <span className="conn-mux" title="Multiplexed streams">⇄ {c.stream_count} streams</span>}

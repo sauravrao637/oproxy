@@ -109,4 +109,6 @@ Bodies reach scripts as Lua strings holding the exact bytes, so binary traffic i
 
 Webhooks can be configured for `request_captured` and `response_captured`. Payloads include event type, session id, timestamp, request method, URI, and response status if present.
 
+The Webhooks page shows when each one was last called and what the receiver answered. Calls that do not get through are tried three times.
+
 If a webhook secret is set, oproxy sends an `x-oproxy-signature` HMAC-SHA256 header over the JSON payload.

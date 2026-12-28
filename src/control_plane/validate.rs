@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use regex::Regex;
 use serde::de::DeserializeOwned;
+use std::net::IpAddr;
 
 use crate::middleware::matcher::{Location, MatchMode};
 use crate::middleware::plugins::access_control::AccessRule;
@@ -35,8 +36,6 @@ pub(super) trait Validate {
     }
 }
 
-impl Validate for CaptureFilterConfig {}
-impl Validate for DnsOverrides {}
 impl Validate for ForwardWsReq {}
 impl Validate for ThrottlingConfig {}
 impl Validate for WebhookConfig {}
@@ -58,6 +57,46 @@ impl<S: Send + Sync, T: DeserializeOwned + Validate> FromRequest<S> for Valid<T>
 pub(super) fn unprocessable(error: String) -> Response {
     let body = Json(serde_json::json!({ "error": error }));
     (StatusCode::UNPROCESSABLE_ENTITY, body).into_response()
+}
+
+impl Validate for CaptureFilterConfig {
+    fn validate(&self) -> Result<(), String> {
+        let unusable = |host: &&String| host.is_empty() || host.contains(['/', ' ']);
+        match self.hosts.iter().find(unusable) {
+            Some(host) => Err(format!("{host:?} is not a host name, or a part of one")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Validate for DnsOverrides {
+    fn validate(&self) -> Result<(), String> {
+        for (host, entry) in self.iter().filter(|(_, entry)| entry.enabled) {
+            if !names_a_host(host) {
+                return Err(format!(
+                    "{host:?} is not a host name. Leave out the scheme, port and path; wildcards do not work here"
+                ));
+            }
+            if !names_a_host(&entry.ip) {
+                return Err(format!(
+                    "{:?} is neither an IP address nor a host name",
+                    entry.ip
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An IP address or a host name. A name cannot end in a number, so `999.1.1.1` is neither.
+fn names_a_host(value: &str) -> bool {
+    let is_label = |label: &str| {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        !label.is_empty() && label.chars().all(allowed)
+    };
+    let last = value.rsplit('.').next().unwrap_or_default();
+    let numeric = last.bytes().all(|byte| byte.is_ascii_digit());
+    value.parse::<IpAddr>().is_ok() || (!numeric && value.split('.').all(is_label))
 }
 
 impl Validate for Location {
@@ -267,6 +306,41 @@ mod tests {
 
     fn check<T: DeserializeOwned + Validate>(value: Value) -> Result<(), String> {
         serde_json::from_value::<T>(value).unwrap().validate()
+    }
+
+    #[test]
+    fn overrides_need_a_plain_host_and_an_address() {
+        let one = |host: &str, ip: &str| check::<DnsOverrides>(json!({host: {"ip": ip}}));
+        for (host, ip) in [
+            ("a.test", "10.0.0.1"),
+            ("a.test", "::1"),
+            ("a.test", "db_1"),
+            ("10.1.1.1", "localhost"),
+        ] {
+            one(host, ip).unwrap();
+        }
+        for (host, ip) in [
+            ("*.a.test", "10.0.0.1"),
+            ("http://a.test/", "10.0.0.1"),
+            ("a.test:80", "10.0.0.1"),
+            ("a.test", "999.1.1.1"),
+            ("a.test", "http://10.0.0.1"),
+            ("", "10.0.0.1"),
+            ("a.test", ""),
+        ] {
+            one(host, ip).unwrap_err();
+        }
+        check::<DnsOverrides>(json!({"*": {"ip": "", "enabled": false}})).unwrap();
+    }
+
+    #[test]
+    fn capture_filters_list_hosts_not_addresses() {
+        let check =
+            |host: &str| check::<CaptureFilterConfig>(json!({"mode": "denylist", "hosts": [host]}));
+        check("*.a.test:8443").unwrap();
+        check("cdn.").unwrap();
+        check("https://a.test/").unwrap_err();
+        check("").unwrap_err();
     }
 
     #[test]

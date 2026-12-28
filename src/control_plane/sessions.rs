@@ -290,6 +290,7 @@ pub(super) fn aggregate_protocol_metrics(
             .unwrap_or(0);
         let class = match code {
             0 => "pending",
+            100..=199 => "1xx",
             200..=299 => "2xx",
             300..=399 => "3xx",
             400..=499 => "4xx",

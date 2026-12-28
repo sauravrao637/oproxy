@@ -545,6 +545,12 @@ function HarExportButton({ getIds, name, children, ...button }) {
   );
 }
 
+const NARROW = window.matchMedia('(max-width: 980px)');
+const useNarrowWindow = () => React.useSyncExternalStore(
+  changed => { NARROW.addEventListener('change', changed); return () => NARROW.removeEventListener('change', changed); },
+  () => NARROW.matches,
+);
+
 function clientProxyAddress(cfg) {
   if (!cfg) return '—';
   if (window.location?.hostname) {
@@ -727,13 +733,16 @@ function App() {
   const [assistantAttachment, setAssistantAttachment] = React.useState(null);
   const [regexMode, setRegexMode] = React.useState(false);
   const [showShortcuts, setShowShortcuts] = React.useState(false);
+  const narrow = useNarrowWindow();
+  // Two panels side by side need more room than a tablet has.
+  const split = narrow ? 'horizontal' : t.split;
   const [tinyViewport, setTinyViewport] = React.useState(false);
   const [viewMode, setViewMode] = React.useState('sequence'); // sequence | structure
   const [bulkSel, setBulkSel] = React.useState(new Set());
   const [comparing, setComparing] = React.useState(null);
   const [showSaved, setShowSaved] = React.useState(false);
   const [createFromTarget, setCreateFromTarget] = React.useState(null); // { action, prefill }
-  const [runtime, setRuntime] = React.useState({ config: null, throttle: null, socks5: null, caBytes: 0, breakpointHeld: 0, errors: {} });
+  const [runtime, setRuntime] = React.useState({ config: null, throttle: null, capture: null, socks5: null, caBytes: 0, breakpointHeld: 0, errors: {} });
   const [sessionsError, setSessionsError] = React.useState(null);
   const [sessionMeta, setSessionMeta] = React.useState(NO_SESSIONS);
   const [renderLimit, setRenderLimit] = React.useState(SESSION_RENDER_PAGE_SIZE);
@@ -927,9 +936,10 @@ function App() {
 
   const pausedCount = sessions.filter(s => s.paused).length;
   const loadRuntime = React.useCallback(async () => {
-    const [config, throttle, socks5, caText, pendingBreakpoints] = await Promise.all([
+    const [config, throttle, capture, socks5, caText, pendingBreakpoints] = await Promise.all([
       loadRuntimePart('config', '/admin/config'),
       loadRuntimePart('throttling', '/admin/throttling'),
+      loadRuntimePart('capture filter', '/admin/capture-filter'),
       loadRuntimePart('socks5', '/admin/socks5/status'),
       loadRuntimePart('ca', '/admin/ca', res => res.text()),
       loadRuntimePart('breakpoints_pending', '/admin/breakpoints/pending'),
@@ -937,11 +947,12 @@ function App() {
     setRuntime({
       config: config.value,
       throttle: throttle.value,
+      capture: capture.value,
       socks5: socks5.value,
       caBytes: caText.value?.length || 0,
       breakpointHeld: Array.isArray(pendingBreakpoints.value) ? pendingBreakpoints.value.length : 0,
       errors: Object.fromEntries(
-        [config, throttle, socks5, caText, pendingBreakpoints]
+        [config, throttle, capture, socks5, caText, pendingBreakpoints]
           .filter(part => part.error)
           .map(part => [part.label, part.error]),
       ),
@@ -1125,7 +1136,9 @@ function App() {
           }
         : {
             title: 'No sessions captured yet.',
-            hint: 'Send traffic through oproxy to populate this table.',
+            hint: runtime.capture?.mode === 'allowlist'
+              ? 'The capture filter only records the hosts on its list.'
+              : 'Send traffic through oproxy to populate this table.',
           };
 
   // keyboard nav
@@ -1436,7 +1449,7 @@ function App() {
     if (!mainRef.current || activeRail !== 'sessions') return;
     event.preventDefault();
     const rect = mainRef.current.getBoundingClientRect();
-    const mode = t.split;
+    const mode = split;
     document.body.classList.add('resizing-split');
     const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
     const onMove = (moveEvent) => {
@@ -1456,7 +1469,7 @@ function App() {
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp, { once: true });
     onMove(event);
-  }, [activeRail, t.split]);
+  }, [activeRail, split]);
 
   React.useEffect(() => {
     // Defer the initial height check until the viewport settles, debounce resize
@@ -1528,7 +1541,7 @@ function App() {
         <div
           ref={mainRef}
           className="main"
-          data-split={t.split}
+          data-split={split}
           style={{
             '--detail-w': `${splitSize.detailW}px`,
             '--detail-h': `${splitSize.detailH}px`,
@@ -1607,7 +1620,7 @@ function App() {
               <div
                 className="divider"
                 role="separator"
-                aria-orientation={t.split === 'vertical' ? 'vertical' : 'horizontal'}
+                aria-orientation={split === 'vertical' ? 'vertical' : 'horizontal'}
                 title="Drag to resize request details"
                 onPointerDown={startSplitResize}
                 onDoubleClick={() => setSplitSize({ detailW: 560, detailH: 360 })}
@@ -2067,6 +2080,11 @@ function StatusBar({ overview, liveRefresh, sseConnected, t, runtime, setActiveR
       <button className="group status-action" onClick={openThrottling} title="Open throttling">
         <span className="k">THROTTLE</span><span className="v">{throttleText}</span>
       </button>
+      {['allowlist', 'denylist'].includes(runtime?.capture?.mode) && (
+        <button className="group status-action" onClick={() => setActiveRail?.('capture')} title="Some hosts are not recorded. Open Capture Filter">
+          <span className="k">CAPTURE</span><span className="v" style={{ color: 'var(--c-4xx)' }}>{runtime.capture.mode}</span>
+        </button>
+      )}
       {runtimeErrors.length > 0 && (
         <button
           className="group status-action"

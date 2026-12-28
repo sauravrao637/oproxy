@@ -98,6 +98,12 @@ impl ProxyEngine {
             });
         }
         if self.is_self_proxy(&url, address) {
+            if destination.is_none() && address.is_none() {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("This is oproxy itself, which has no page at {path}. Its UI is at /."),
+                ));
+            }
             tracing::warn!(url = %loggable_url(&url), "Proxy loop detected");
             return Err(bad_gateway(
                 "Proxy error: Proxy loop detected (request forwarded to the proxy itself)".into(),

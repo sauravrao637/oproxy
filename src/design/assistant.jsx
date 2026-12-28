@@ -554,7 +554,7 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
           <form className="assistant-input" onSubmit={send}>
             <textarea
               ref={inputRef}
-              className="cmp-textarea"
+              className="cmp-input"
               aria-label="Assistant message"
               value={draft}
               onChange={e => setDraft(e.target.value)}

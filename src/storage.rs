@@ -91,9 +91,9 @@ pub fn load_dns_overrides(path: &Path) -> crate::middleware::plugins::dns_overri
     // Support backward-compat: old files stored plain strings, new files store DnsEntry objects.
     let raw: HashMap<String, crate::middleware::plugins::dns_override::DnsValue> =
         load_json(path, "dns_overrides.json");
-    raw.into_iter()
-        .map(|(host, v)| (host, v.into_entry()))
-        .collect()
+    crate::middleware::plugins::dns_override::by_host(
+        raw.into_iter().map(|(host, v)| (host, v.into_entry())),
+    )
 }
 
 pub async fn save_dns_overrides(
@@ -399,6 +399,7 @@ mod tests {
             ],
             enabled: true,
             secret: None,
+            last_delivery: None,
         }];
         save_webhooks(&dir, &hooks).await.unwrap();
 

@@ -378,7 +378,7 @@ fn split_path_query(path_query: &str) -> (String, String) {
 
 /// Anchored wildcard match. `*` matches any run (including empty); `?` matches
 /// exactly one character. Comparison is over Unicode scalar values.
-fn glob_match(pattern: &str, value: &str) -> bool {
+pub fn glob_match(pattern: &str, value: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
     // Iterative backtracking matcher (linear-ish, no recursion blowup on `*`).

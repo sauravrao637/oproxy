@@ -140,7 +140,7 @@ const MOCK_PRESETS = [
 
 const textareaStyle = { resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, width: '100%' };
 
-function HttpReply({ step, onChange }) {
+function HttpReply({ step, onChange, captures }) {
   const looksLikeJson = step.contentType.toLowerCase().includes('json') && step.body;
   let jsonError = null;
   if (looksLikeJson) {
@@ -151,6 +151,7 @@ function HttpReply({ step, onChange }) {
     <Field label="Content-Type"><input className="cmp-input" value={step.contentType} onChange={e => onChange({ contentType: e.target.value })} placeholder="none" aria-label="Content-Type" /></Field>
     <Field label="Other headers"><textarea className="cmp-input" rows={2} value={step.headers} onChange={e => onChange({ headers: e.target.value })} placeholder="Name: value" style={{ ...textareaStyle, minHeight: 0 }} /></Field>
     <Field label="Body"><textarea className={'cmp-input' + (jsonError ? ' invalid' : '')} rows={5} value={step.body} onChange={e => onChange({ body: e.target.value })} style={textareaStyle} /></Field>
+    {captures && <div className="mock-note"><code>{'${1}'}</code> stands for the first group of the path pattern.</div>}
     {looksLikeJson && (
       <div className="mock-note">
         {jsonError
@@ -234,7 +235,7 @@ function MockModal({ rule, onClose, onSave }) {
           </div>
         )}
         {steps.length > 1 && <p className="mock-note">Each request gets the next reply, then they start over.</p>}
-        <Steps noun="Reply" steps={steps} blank={kind.blank} onChange={setSteps}>{(step, onChange) => <HttpReply step={step} onChange={onChange} />}</Steps>
+        <Steps noun="Reply" steps={steps} blank={kind.blank} onChange={setSteps}>{(step, onChange) => <HttpReply step={step} onChange={onChange} captures={loc.mode === 'regex'} />}</Steps>
       </>}
       {type === 'web_socket_script' && (
         <Steps noun="Frame" steps={steps} blank={kind.blank} onChange={setSteps} least={0}>{(step, onChange) => <WsFrame step={step} onChange={onChange} />}</Steps>

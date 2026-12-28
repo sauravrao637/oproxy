@@ -57,6 +57,18 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     other charsets than UTF-8.
   - `Show disabled` works on every tab. Throttling is marked on only when it is applied, and
     choices that are not applied yet are kept.
+- Other pages
+  - DNS overrides are checked: hosts are plain names, addresses are IP addresses or names. Adding
+    a host twice no longer replaces the first entry, and a host can be renamed.
+  - Globs in the capture filter work. An allowlist says what it leaves out, on its page and in the
+    status bar, and the example host is gone, which could hide all traffic by accident.
+  - Webhooks show when they were last called and what the receiver answered.
+  - Settings hide the password of the upstream proxy.
+  - The setup guide no longer sends other devices to an address where oproxy does not listen.
+  - Addresses that oproxy does not have answer with 404, not with a proxy loop error.
+  - The theme and other display options are remembered.
+  - Forms stay open when what they hold is refused.
+  - The UI fits tablets and phones.
 - Session details
   - Sizes are those of the body that is shown. Compression is listed with the size on the wire,
     and replies to `HEAD` count as empty.

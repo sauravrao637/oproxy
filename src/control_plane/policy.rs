@@ -1,9 +1,11 @@
-use axum::{extract::State, response::IntoResponse};
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
 use crate::AppState;
 use crate::middleware::plugins::access_control::AccessRule;
 use crate::middleware::plugins::capture_filter::CaptureFilterConfig;
+use crate::middleware::plugins::dns_override::{DnsEntry, by_host};
 use crate::middleware::plugins::map_local::MapLocalRule;
 use crate::middleware::plugins::map_remote::MapRemoteRule;
 use crate::middleware::plugins::routing::ThrottlingConfig;
@@ -11,7 +13,7 @@ use crate::middleware::plugins::rules::RewriteRuleSet;
 use crate::storage;
 
 use super::storage_error_response;
-use super::validate::Valid;
+use super::validate::{Valid, Validate, unprocessable};
 
 // ── Access control rules ───────────────────────────────────────────────────────
 
@@ -622,7 +624,7 @@ pub(super) async fn get_capture_filter(State(state): State<Arc<AppState>>) -> im
 
 pub(super) async fn update_capture_filter(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(new_cfg): axum::extract::Json<CaptureFilterConfig>,
+    Valid(new_cfg): Valid<CaptureFilterConfig>,
 ) -> impl IntoResponse {
     let mut cfg = state.capture_filter.write().await;
     *cfg = new_cfg;
@@ -670,16 +672,11 @@ pub(super) async fn update_dns(
     if let Ok(single) = serde_json::from_value::<SingleDnsOverrideRequest>(body.clone())
         && !single.host.trim().is_empty()
     {
-        let entry = crate::middleware::plugins::dns_override::DnsEntry {
+        let entry = DnsEntry {
             ip: single.ip,
             enabled: single.enabled.unwrap_or(true),
         };
-        let mut overrides = state.dns_overrides.write().await;
-        overrides.insert(single.host, entry);
-        if let Err(e) = storage::save_dns_overrides(&state.storage_path, &overrides).await {
-            return storage_error_response(e);
-        }
-        return axum::http::StatusCode::OK.into_response();
+        return add_dns_override(&state, single.host, entry).await;
     }
 
     let new_map = match serde_json::from_value::<
@@ -700,11 +697,12 @@ pub(super) async fn update_dns(
         }
     };
 
+    let new_map = by_host(new_map.into_iter().map(|(k, v)| (k, v.into_entry())));
+    if let Err(error) = new_map.validate() {
+        return unprocessable(error);
+    }
     let mut overrides = state.dns_overrides.write().await;
-    *overrides = new_map
-        .into_iter()
-        .map(|(k, v)| (k, v.into_entry()))
-        .collect();
+    *overrides = new_map;
     if let Err(e) = storage::save_dns_overrides(&state.storage_path, &overrides).await {
         return storage_error_response(e);
     }
@@ -717,12 +715,18 @@ pub(super) async fn update_dns(
 pub(super) async fn upsert_dns(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(host): axum::extract::Path<String>,
-    axum::extract::Json(entry): axum::extract::Json<
-        crate::middleware::plugins::dns_override::DnsEntry,
-    >,
+    axum::extract::Json(entry): axum::extract::Json<DnsEntry>,
 ) -> impl IntoResponse {
+    add_dns_override(&state, host, entry).await
+}
+
+async fn add_dns_override(state: &AppState, host: String, entry: DnsEntry) -> Response {
+    let added = by_host([(host, entry)]);
+    if let Err(error) = added.validate() {
+        return unprocessable(error);
+    }
     let mut overrides = state.dns_overrides.write().await;
-    overrides.insert(host, entry);
+    overrides.extend(added);
     if let Err(e) = storage::save_dns_overrides(&state.storage_path, &overrides).await {
         return storage_error_response(e);
     }
@@ -734,7 +738,7 @@ pub(super) async fn delete_dns(
     axum::extract::Path(host): axum::extract::Path<String>,
 ) -> impl IntoResponse {
     let mut overrides = state.dns_overrides.write().await;
-    if overrides.remove(&host).is_some() {
+    if overrides.remove(&host.to_ascii_lowercase()).is_some() {
         if let Err(e) = storage::save_dns_overrides(&state.storage_path, &overrides).await {
             return storage_error_response(e);
         }

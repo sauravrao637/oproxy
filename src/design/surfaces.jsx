@@ -97,9 +97,10 @@ function keepFocusInside(dialog, event) {
 
 /**
  * Shows a form over the page. Resolves to `read(form)` once submitted, or to
- * `dismissed`. `fields` is HTML, so callers escape what they put in it.
+ * `dismissed`. `fields` is HTML, so callers escape what they put in it. The form
+ * stays open when `save` fails.
  */
-function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role = 'dialog', className = '', dismissed = null, read }) {
+function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role = 'dialog', className = '', dismissed = null, read, save }) {
   return new Promise(resolve => {
     const previous = document.activeElement;
     const overlay = document.createElement('div');
@@ -119,7 +120,14 @@ function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role 
     let edited = false;
     form.addEventListener('input', () => { edited = true; });
     const leave = async () => { if (await mayDiscard(edited)) close(dismissed); };
-    form.addEventListener('submit', e => { e.preventDefault(); close(read(form)); });
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      const result = read(form);
+      try {
+        await save?.(result);
+        close(result);
+      } catch (error) { notifyError(error.message || error); }
+    });
     overlay.querySelector('[data-cancel]').addEventListener('click', () => close(dismissed));
     overlay.addEventListener('click', e => { if (e.target === overlay) leave(); });
     overlay.addEventListener('keydown', e => {
@@ -136,9 +144,10 @@ function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role 
 /** Esc and a click beside a dialog are easy to hit by mistake. */
 const mayDiscard = async (edited) => !edited || confirmAction('Discard your changes?', 'Discard', 'danger');
 
-function ask(label, value = '') {
+function ask(label, value = '', save) {
   return showForm({
     title: label,
+    save,
     fields: `<input class="cmp-input" aria-label="${escapeHtml(label)}" value="${escapeHtml(value)}" />`,
     read: form => form.querySelector('input').value.trim(),
   });
@@ -164,9 +173,10 @@ function formField(field) {
   }
 }
 
-function formDialog(title, fields) {
+function formDialog(title, fields, save) {
   return showForm({
     title,
+    save,
     className: 'ui-form-dialog',
     fields: fields.map(formField).join(''),
     read: form => {
@@ -1879,14 +1889,14 @@ const PLUGIN_META = {
   AccessControlMiddleware: { icon: 'shield', label: 'Access Control', desc: 'Blocks or allows requests based on Location rules (host, path, method). Block rules 403 on match; Allow rules create an allowlist.', config: '/rules' },
   CaptureFilterMiddleware: { icon: 'filter', label: 'Capture Filter', desc: 'Controls which hosts are recorded into the session log. Configure in the Capture Filter surface.', config: '/capture-filter' },
   MapRemoteMiddleware: { icon: 'route', label: 'Map Remote', desc: 'Routes matching requests to a different upstream origin. Path and query string are preserved. Configure in Rules → Map Remote.', config: '/rules' },
-  ThrottlingMiddleware: { icon: 'activity', label: 'Throttle', desc: 'Injects latency and clamps bandwidth on proxied responses. Configure in Rules → Throttling.', config: '/rules' },
-  UnifiedRewriteMiddleware: { icon: 'edit', label: 'Rewrite Rules', desc: 'Applies Location-matched rule sets: set/remove headers, redirect, block, rewrite host/path/query, and more.', config: '/rules' },
+  ThrottlingMiddleware: { icon: 'clock', label: 'Throttle', desc: 'Injects latency and clamps bandwidth on proxied responses. Configure in Rules → Throttling.', config: '/rules' },
+  UnifiedRewriteMiddleware: { icon: 'rules', label: 'Rewrite Rules', desc: 'Applies Location-matched rule sets: set/remove headers, redirect, block, rewrite host/path/query, and more.', config: '/rules' },
   BreakpointMiddleware: { icon: 'pause', label: 'Breakpoints', desc: 'Pauses requests or responses matching a pattern, allowing manual inspection and editing before forwarding.', config: '/breakpoints' },
-  JwtInspectorMiddleware: { icon: 'key', label: 'JWT Inspector', desc: 'Decodes JWT tokens in Authorization and cookie headers. Decoded claims appear in the session detail panel.', config: null },
+  JwtInspectorMiddleware: { icon: 'cert', label: 'JWT Inspector', desc: 'Decodes JWT tokens in Authorization and cookie headers. Decoded claims appear in the session detail panel.', config: null },
   GraphQLInspectorMiddleware: { icon: 'filter', label: 'GraphQL Inspector', desc: 'Parses GraphQL operations from request bodies. Operation name and type shown in the session detail panel.', config: null },
-  GrpcInspectorMiddleware: { icon: 'layers', label: 'gRPC Inspector', desc: 'Decodes gRPC frames (application/grpc). Frame type and message shown in the session detail panel.', config: null },
+  GrpcInspectorMiddleware: { icon: 'list', label: 'gRPC Inspector', desc: 'Decodes gRPC frames (application/grpc). Frame type and message shown in the session detail panel.', config: null },
   InspectionMiddleware: { icon: 'inspector', label: 'Traffic Inspector', desc: 'Records request/response pairs to the session log and broadcasts change events via SSE.', config: null },
-  MapLocalMiddleware: { icon: 'folder', label: 'Map Local', desc: 'Serves local files as responses for matching requests, bypassing the upstream. Configure in Rules → Map Local.', config: '/rules' },
+  MapLocalMiddleware: { icon: 'save', label: 'Map Local', desc: 'Serves local files as responses for matching requests, bypassing the upstream. Configure in Rules → Map Local.', config: '/rules' },
   MockMiddleware: { icon: 'shield', label: 'Mock Server', desc: 'Returns synthetic responses for matching path patterns, short-circuiting the real upstream.', config: '/mock' },
   'InspectionMiddleware:response-pass': { icon: 'inspector', label: 'Traffic Inspector (generated replies)', desc: 'Records replies that did not come from the server, such as those from Map Local, Mock and Lua.', config: null },
   LuaEngineMiddleware: { icon: 'bolt', label: 'Lua Engine', desc: 'Runs sandboxed Lua 5.4 scripts per-request. Scripts managed in the Lua Scripts surface.', config: '/lua' },
@@ -1901,7 +1911,7 @@ function InspectorsSurface() {
   return (
     <SurfaceShell title="Inspectors" sub={`${plugins.length} middleware plugins active in proxy chain`}>
       {plugins.length === 0 && <div className="empty">No inspector plugins registered.</div>}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: 12, padding: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(340px, 100%), 1fr))', gap: 12, padding: 16 }}>
         {plugins.map(name => {
           const meta = PLUGIN_META[name] || { icon: 'inspector', label: name, desc: 'Active in the proxy middleware chain.', config: null };
           return (
