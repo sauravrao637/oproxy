@@ -296,16 +296,16 @@ function normalizeInspectorData(data) {
 
 // The recorder stores any body that is not valid UTF-8 as base64. That includes
 // readable text in another charset, or UTF-8 cut mid-character by the capture
-// limit, so decode those for display. Compressed or binary bodies return null.
-function decodeTextCapture(res, contentType) {
-  if (res?.body_encoding !== 'base64') return null;
-  const encoded = Object.entries(res.headers || {}).some(([name, value]) =>
+// limit, so decode those for display. Other compressed or binary bodies return null.
+function decodeTextCapture(message, contentType) {
+  if (!message?.body_encoding) return message?.body || '';
+  const encoded = Object.entries(message.headers || {}).some(([name, value]) =>
     name.toLowerCase() === 'content-encoding' && !['', 'identity'].includes(String(value).trim().toLowerCase()));
   const mime = contentType.split(';')[0].trim().toLowerCase();
-  if (encoded || !/^text\/|[/+](json|xml|javascript|x-www-form-urlencoded)$/.test(mime)) return null;
+  if (encoded || !/^text\/|[/+](json|xml|javascript|x-www-form-urlencoded)$|^multipart\/form-data$/.test(mime)) return null;
   const charset = /charset\s*=\s*"?([^\s;"]+)/i.exec(contentType)?.[1] || 'utf-8';
   try {
-    const bytes = Uint8Array.from(atob(res.body || ''), c => c.charCodeAt(0));
+    const bytes = Uint8Array.from(atob(message.body || ''), c => c.charCodeAt(0));
     let decoder;
     try { decoder = new TextDecoder(charset); } catch { decoder = new TextDecoder(); }
     return decoder.decode(bytes);
@@ -321,7 +321,8 @@ function adaptExchange(exchange, idx) {
   const resHeadersRaw = res?.headers || {};
   const reqContentType = reqHeadersRaw['content-type'] || reqHeadersRaw['Content-Type'] || '';
   const resContentType = resHeadersRaw['content-type'] || resHeadersRaw['Content-Type'] || '';
-  const resText = decodeTextCapture(res, resContentType) ?? (res?.body_encoding === 'base64' ? null : res?.body || '');
+  const reqText = decodeTextCapture(req, reqContentType);
+  const resText = decodeTextCapture(res, resContentType);
   const status = metrics.status_code || res?.status || 0;
   const ttfb = metrics.ttfb_ms || metrics.latency_ms || 0;
   const body = metrics.body_ms || Math.max(0, (metrics.latency_ms || 0) - ttfb);
@@ -379,12 +380,17 @@ function adaptExchange(exchange, idx) {
     cipher: parts.scheme === 'https' ? 'TLS' : '',
     reqHeadersRaw,
     resHeadersRaw,
-    reqBodyRaw: req.body || '',
-    resBodyRaw: resText ?? (res?.body || ''),
+    // The bodies exactly as recorded, for replaying and saving. The fields after
+    // these are for display.
+    reqCapture: { body: req.body || '', body_encoding: req.body_encoding },
+    resCapture: { body: res?.body || '', body_encoding: res?.body_encoding },
+    reqBodyRaw: reqText ?? req.body,
+    reqBodyEncoding: reqText === null ? 'base64' : null,
+    resBodyRaw: resText ?? res.body,
     resBodyEncoding: resText === null ? 'base64' : null,
     reqHeaders: redactHeaders(reqHeadersRaw),
     resHeaders: redactHeaders(resHeadersRaw),
-    reqBody: redactBodyText(req.body || '', reqContentType),
+    reqBody: reqText === null ? '' : redactBodyText(reqText, reqContentType),
     resBody: resText === null ? '' : redactBodyText(resText, resContentType),
     inspector: normalizeInspectorData(exchange.inspector_data),
     flow: exchange.flow || [],
@@ -435,7 +441,8 @@ function sessionToComposeRequest(s) {
     url: s.url,
     headers: headerItems(headers),
     params: [],
-    body: s.reqBodyRaw ?? s.reqBody ?? '',
+    body: s.reqCapture?.body || '',
+    bodyEncoding: s.reqCapture?.body_encoding,
     bodyMode: 'raw',
     contentType: headers['content-type'] || headers['Content-Type'] || (kind === 'grpc' ? 'application/grpc+proto' : 'application/json'),
     wsFrames: kind === 'websocket' ? wsFramesForCompose(s) : undefined,
@@ -460,7 +467,9 @@ function buildCurlFromSession(s) {
   if (bucket === 'grpc' && !Object.keys(s.reqHeaders || {}).some(k => k.toLowerCase() === 'content-type')) {
     parts.push('-H', shellQuote('Content-Type: application/grpc+proto'));
   }
-  if (s.reqBody !== undefined && s.reqBody !== null && s.reqBody !== '') {
+  if (s.reqCapture?.body_encoding) {
+    parts.push('--data-binary', shellQuote('@body.bin'));
+  } else if (s.reqBody) {
     parts.push('--data-raw', shellQuote(s.reqBody));
   }
   parts.push(shellQuote(s.url));
@@ -1423,16 +1432,19 @@ function App() {
     } catch {}
   };
 
-  const replaySession = async (s) => {
-    if (!s) return;
-    let source = s;
+  // The session list leaves out bodies, so load them before using one.
+  const loadFullSession = async (s) => {
     try {
       const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}`);
-      if (res.ok) {
-        const detail = await res.json();
-        if (detail.exchange) source = adaptExchange(detail.exchange, Math.max(0, (s.idx || 1) - 1));
-      }
+      const { exchange } = res.ok ? await res.json() : {};
+      if (exchange) return adaptExchange(exchange, Math.max(0, (s.idx || 1) - 1));
     } catch {}
+    return s;
+  };
+
+  const replaySession = async (s) => {
+    if (!s) return;
+    const source = await loadFullSession(s);
     const bucket = source.appBucket || appBucketOf(source.appProtocol, source);
     if (bucket === 'tunnel') {
       showToast('Tunnel sessions are metadata-only and cannot be replayed from the session page.', true);
@@ -1469,7 +1481,7 @@ function App() {
         method: bucket === 'grpc' ? 'POST' : source.method,
         url: source.url,
         headers: replayableHeaders(source.reqHeadersRaw ?? source.reqHeaders),
-        body: source.reqBodyRaw ?? source.reqBody ?? null,
+        ...source.reqCapture,
         note: `Replay of ${s.id}`,
         tags: ['replay'],
       }),
@@ -1477,9 +1489,9 @@ function App() {
     await loadSessions();
   };
 
-  const openSessionInCompose = (s) => {
+  const openSessionInCompose = async (s) => {
     if (!s) return;
-    const request = sessionToComposeRequest(s);
+    const request = sessionToComposeRequest(await loadFullSession(s));
     if (!request) {
       showToast('Tunnel sessions are metadata-only and cannot be opened in Compose.', true);
       return;
@@ -1516,20 +1528,25 @@ function App() {
     setAssistantOpen(true);
   };
 
-  const copySessionCommand = (s) => {
-    const command = buildCurlFromSession(s);
+  const copySessionCommand = async (s, raw = false) => {
+    if (raw && !await confirmAction('Copy unredacted request data to the clipboard?', 'Copy')) return;
+    const source = await loadFullSession(s);
+    const command = raw ? buildRawCurlFromSession(source) : buildCurlFromSession(source);
     if (!command) {
       showToast('Tunnel sessions do not have a replayable shell command.', true);
       return;
     }
     copyText(command);
+    if (source.reqCapture?.body_encoding) {
+      showToast('Copied. This request has a binary body: open Request, switch to Raw and download it as body.bin first.');
+    }
   };
 
   const sessionActions = React.useMemo(() => ({
     askAssistant: askAssistantAboutSession,
     openInCompose: openSessionInCompose,
     replay: replaySession,
-    copyCommand: copySessionCommand,
+    copyCommand: (s) => copySessionCommand(s),
     copyUrl: (s) => copyText(s.url),
   }), [replaySession, openSessionInCompose]);
 
@@ -1723,24 +1740,8 @@ function App() {
                 onClose={() => setSelectedId(null)}
                 onResume={() => resume(selectedId)}
                 onAbort={() => abort(selectedId)}
-                onCopyCurl={(s) => {
-                  const command = buildCurlFromSession(s);
-                  if (!command) {
-                    showToast('SOCKS tunnel sessions do not have a replayable shell command.', true);
-                    return;
-                  }
-                  copyText(command);
-                }}
-                onCopyRawCurl={async (s) => {
-                  if (await confirmAction('Copy unredacted request data to the clipboard?', 'Copy')) {
-                    const command = buildRawCurlFromSession(s);
-                    if (!command) {
-                      showToast('SOCKS tunnel sessions do not have a replayable shell command.', true);
-                      return;
-                    }
-                    copyText(command);
-                  }
-                }}
+                onCopyCurl={(s) => copySessionCommand(s)}
+                onCopyRawCurl={(s) => copySessionCommand(s, true)}
                 onReplay={replaySession}
                 onOpenInCompose={openSessionInCompose}
               />

@@ -988,6 +988,7 @@ async fn execute_forward_action(
             url: req.url,
             headers: req.headers,
             body: req.body,
+            body_encoding: None,
             note: None,
             tags: None,
             apply_proxy_rules: req.apply_proxy_rules,

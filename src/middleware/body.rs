@@ -1,0 +1,88 @@
+//! How body bytes are written to JSON, for saved sessions, the API and HAR.
+//!
+//! Text stays readable. Anything that text would damage is base64, marked as
+//! such, so every byte survives.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+
+use super::{HeaderMap, content_type_of, is_content_encoded};
+use crate::core::engine::is_binary_content_type;
+
+pub(crate) const BASE64: &str = "base64";
+
+/// Whether the body is meant to be read as text. It may still use a charset
+/// other than UTF-8, or be cut in the middle of a character.
+pub(crate) fn is_text(body: &[u8], headers: &HeaderMap) -> bool {
+    body.is_empty()
+        || !(is_content_encoded(headers)
+            || is_binary_content_type(&content_type_of(headers))
+            || body.contains(&0))
+}
+
+/// The body as text, if nothing is lost by treating it that way.
+pub(crate) fn lossless_text<'a>(body: &'a [u8], headers: &HeaderMap) -> Option<&'a str> {
+    is_text(body, headers)
+        .then(|| std::str::from_utf8(body).ok())
+        .flatten()
+}
+
+/// The body as a JSON string, and its encoding when that is not plain text.
+pub(crate) fn encode(body: &[u8], headers: &HeaderMap) -> (String, Option<String>) {
+    match lossless_text(body, headers) {
+        Some(text) => (text.to_owned(), None),
+        None => (STANDARD.encode(body), Some(BASE64.to_owned())),
+    }
+}
+
+/// Inverse of [`encode`].
+pub(crate) fn decode(body: String, encoding: Option<&str>) -> Result<Bytes, String> {
+    match encoding {
+        None => Ok(body.into()),
+        Some(BASE64) => STANDARD
+            .decode(body)
+            .map(Bytes::from)
+            .map_err(|error| format!("invalid base64 body: {error}")),
+        Some(other) => Err(format!("unsupported body_encoding: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn every_byte_survives_json() {
+        let every_byte: Vec<u8> = (0..=255).collect();
+        for body in [&every_byte[..], b"text", b"nul \0 inside", b""] {
+            for headers in [
+                headers(&[]),
+                headers(&[("content-type", "image/png")]),
+                headers(&[("content-encoding", "gzip")]),
+            ] {
+                let (text, encoding) = encode(body, &headers);
+                assert_eq!(decode(text, encoding.as_deref()).unwrap(), body);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_text_stays_readable() {
+        let (text, encoding) = encode("h\u{e9}llo".as_bytes(), &headers(&[]));
+        assert_eq!((text.as_str(), encoding), ("h\u{e9}llo", None));
+    }
+
+    #[test]
+    fn unknown_or_damaged_encodings_are_rejected() {
+        assert!(decode("abc".into(), Some("rot13")).is_err());
+        assert!(decode("not base64!".into(), Some(BASE64)).is_err());
+    }
+}

@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use base64::Engine as _;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -129,6 +128,32 @@ impl HeaderMap {
     }
 }
 
+/// Applies an edited copy of a message to the original.
+///
+/// Scripts and breakpoints edit a flat copy in which repeated headers collapse
+/// to one, so headers they left alone keep all their values, such as several
+/// `Set-Cookie`. A new body corrects the declared length.
+pub(crate) fn apply_message_edits(
+    headers: &mut HeaderMap,
+    body: &mut Bytes,
+    edited_headers: HeaderMap,
+    edited_body: Bytes,
+) {
+    let original: HashMap<String, String> = headers.clone().into();
+    headers.retain(|name, _| edited_headers.contains_key(name));
+    for (name, value) in edited_headers {
+        if original.get(&name) != Some(&value) {
+            headers.insert(name, value);
+        }
+    }
+    if *body != edited_body {
+        *body = edited_body;
+        if headers.contains_key("content-length") {
+            headers.insert("content-length", body.len().to_string());
+        }
+    }
+}
+
 impl<'a> IntoIterator for &'a HeaderMap {
     type Item = (&'a String, &'a String);
     type IntoIter = std::iter::Map<
@@ -247,10 +272,10 @@ pub struct InterceptedResponse {
 /// view via [`RequestContext::body_text`] and write through
 /// [`RequestContext::set_body_text`], both of which operate on the same bytes.
 ///
-/// On the wire the `body` field serialises as a string (lossy UTF-8) for
-/// compatibility with the UI, HAR export, and saved sessions.
+/// In JSON, `body` is text, or base64 marked with `body_encoding` when text would
+/// lose bytes. See [`body`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(into = "RequestContextWire", from = "RequestContextWire")]
+#[serde(into = "RequestContextWire", try_from = "RequestContextWire")]
 pub struct RequestContext {
     pub method: String,
     pub uri: String,
@@ -311,6 +336,20 @@ impl RequestContext {
     /// Replace the body from a text value (the single source of truth).
     pub fn set_body_text(&mut self, text: impl Into<String>) {
         self.body = Bytes::from(text.into());
+    }
+
+    /// Takes over the parts a user can edit. Routing, session and connection
+    /// details stay, because an edited copy does not carry them.
+    pub(crate) fn apply_edits(&mut self, edited: RequestContext) {
+        self.method = edited.method;
+        self.uri = edited.uri;
+        self.host = edited.host;
+        apply_message_edits(
+            &mut self.headers,
+            &mut self.body,
+            edited.headers,
+            edited.body,
+        );
     }
 
     pub fn push_flow(&mut self, event: RequestFlowEvent) {
@@ -389,6 +428,17 @@ impl ResponseContext {
         self.body = Bytes::from(text.into());
     }
 
+    /// See [`RequestContext::apply_edits`].
+    pub(crate) fn apply_edits(&mut self, edited: ResponseContext) {
+        self.status = edited.status;
+        apply_message_edits(
+            &mut self.headers,
+            &mut self.body,
+            edited.headers,
+            edited.body,
+        );
+    }
+
     pub fn push_flow(&mut self, event: RequestFlowEvent) {
         push_flow_event(&mut self.flow, event);
     }
@@ -462,6 +512,8 @@ struct RequestContextWire {
     uri: String,
     headers: HashMap<String, String>,
     body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_encoding: Option<String>,
     host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_addr: Option<String>,
@@ -469,10 +521,12 @@ struct RequestContextWire {
 
 impl From<RequestContext> for RequestContextWire {
     fn from(ctx: RequestContext) -> Self {
+        let (body, body_encoding) = body::encode(&ctx.body, &ctx.headers);
         RequestContextWire {
             method: ctx.method,
             uri: ctx.uri,
-            body: String::from_utf8_lossy(&ctx.body).into_owned(),
+            body,
+            body_encoding,
             host: ctx.host,
             headers: ctx.headers.into(),
             remote_addr: ctx.remote_addr,
@@ -480,17 +534,19 @@ impl From<RequestContext> for RequestContextWire {
     }
 }
 
-impl From<RequestContextWire> for RequestContext {
-    fn from(wire: RequestContextWire) -> Self {
-        RequestContext {
+impl TryFrom<RequestContextWire> for RequestContext {
+    type Error = String;
+
+    fn try_from(wire: RequestContextWire) -> Result<Self, Self::Error> {
+        Ok(RequestContext {
             method: wire.method,
             uri: wire.uri,
             headers: wire.headers.into(),
-            body: Bytes::from(wire.body.into_bytes()),
+            body: body::decode(wire.body, wire.body_encoding.as_deref())?,
             host: wire.host,
             remote_addr: wire.remote_addr,
             ..Default::default()
-        }
+        })
     }
 }
 
@@ -513,20 +569,7 @@ struct ResponseContextWire {
 
 impl From<ResponseContext> for ResponseContextWire {
     fn from(ctx: ResponseContext) -> Self {
-        let encoded = is_content_encoded(&ctx.headers);
-        let text = std::str::from_utf8(&ctx.body);
-        let (body, body_encoding) = match text {
-            Ok(text)
-                if text.is_empty()
-                    || !encoded && !is_binary_content_type(&content_type_of(&ctx.headers)) =>
-            {
-                (text.to_owned(), None)
-            }
-            _ => (
-                base64::engine::general_purpose::STANDARD.encode(&ctx.body),
-                Some("base64".to_owned()),
-            ),
-        };
+        let (body, body_encoding) = body::encode(&ctx.body, &ctx.headers);
         ResponseContextWire {
             status: ctx.status,
             headers: ctx.headers.into(),
@@ -545,22 +588,13 @@ impl TryFrom<ResponseContextWire> for ResponseContext {
 
     fn try_from(wire: ResponseContextWire) -> Result<Self, Self::Error> {
         let headers: HeaderMap = wire.headers.into();
-        let body = if let Some(encoding) = wire.body_encoding {
-            if encoding != "base64" {
-                return Err(format!("unsupported response body_encoding: {encoding}"));
+        let body = match wire.body_encoding.as_deref() {
+            // Records from before the marker existed hold binary types as base64.
+            None if is_binary_content_type(&content_type_of(&headers)) => {
+                body::decode(wire.body.clone(), Some(body::BASE64))
+                    .unwrap_or_else(|_| wire.body.into())
             }
-            Bytes::from(
-                base64::engine::general_purpose::STANDARD
-                    .decode(wire.body.as_bytes())
-                    .map_err(|error| format!("invalid base64 response body: {error}"))?,
-            )
-        } else if is_binary_content_type(&content_type_of(&headers)) {
-            base64::engine::general_purpose::STANDARD
-                .decode(wire.body.as_bytes())
-                .map(Bytes::from)
-                .unwrap_or_else(|_| Bytes::from(wire.body.into_bytes()))
-        } else {
-            Bytes::from(wire.body.into_bytes())
+            encoding => body::decode(wire.body, encoding)?,
         };
         Ok(ResponseContext {
             status: wire.status,
@@ -783,6 +817,7 @@ pub fn remove_query_param(uri: &str, name: &str) -> String {
     }
 }
 
+pub(crate) mod body;
 pub mod chain;
 pub mod matcher;
 pub mod plugins;

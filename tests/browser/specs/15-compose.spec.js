@@ -96,9 +96,9 @@ test.describe('Compose', () => {
     await page.locator('.cmp-tab-new').click();
     await page.locator('.cmp-url').fill('https://persist.example.com/api');
     // Save opens the collection picker bar for unsaved requests
-    await page.getByRole('button', { name: 'Save' }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(page.locator('.cmp-save-bar')).toBeVisible();
-    await page.locator('.cmp-save-bar').getByRole('button', { name: 'Save' }).click();
+    await page.locator('.cmp-save-bar').getByRole('button', { name: 'Save', exact: true }).click();
     await expect(page.locator('.cmp-req-name', { hasText: 'Untitled' })).toBeVisible();
 
     await page.reload();
@@ -107,6 +107,22 @@ test.describe('Compose', () => {
     await expect(page.getByText('Collection 1')).toBeVisible();
     await expect(page.locator('.cmp-req-name', { hasText: 'Untitled' })).toBeVisible();
     await expect(page.getByText('var_1')).toBeVisible();
+  });
+
+  test('a saved request remembers that proxy rules are off', async ({ page }) => {
+    await page.getByRole('button', { name: /Collection/ }).click();
+    await page.locator('.cmp-tab-new').click();
+    await page.locator('.cmp-url').fill('https://rules-off.example.com/');
+    const toggle = page.getByLabel('Apply proxy rules');
+    await toggle.click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.locator('.cmp-save-bar').getByRole('button', { name: 'Save', exact: true }).click();
+
+    await page.reload();
+    await page.getByRole('button', { name: 'Compose', exact: true }).click();
+    await page.locator('.cmp-req-name', { hasText: 'Untitled' }).click();
+    await expect(page.locator('.cmp-url')).toHaveValue('https://rules-off.example.com/');
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   });
 
   test('response headers and timing tabs render without crashing', async ({ page }) => {

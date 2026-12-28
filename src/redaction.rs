@@ -1,6 +1,7 @@
 //! Hides credentials in exported sessions. The UI applies the same rules in
 //! `src/design/redaction.jsx`; `tests/redaction-cases.json` keeps them in step.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -42,12 +43,42 @@ pub fn is_sensitive_key(key: &str) -> bool {
 /// Hides credentials in text that has no structure to rely on: plain text,
 /// URLs, form bodies and JSON cut short by the capture limit.
 pub fn redact_text(text: &str) -> String {
+    let text = redact_multipart(text);
     SENSITIVE_PAIR
-        .replace_all(text, |pair: &Captures| {
+        .replace_all(&text, |pair: &Captures| {
             let quote = opening_quote(&pair[3]);
             format!("{}{}{quote}{REDACTED}", &pair[1], &pair[2])
         })
         .into_owned()
+}
+
+/// Multipart forms put a field's name and value on separate lines.
+fn redact_multipart(text: &str) -> Cow<'_, str> {
+    if !text.starts_with("--") {
+        return text.into();
+    }
+    let fields: Vec<_> = text.split("\n--").map(redact_multipart_field).collect();
+    fields.join("\n--").into()
+}
+
+fn redact_multipart_field(field: &str) -> Cow<'_, str> {
+    let Some(headers_end) = field
+        .find("\r\n\r\n")
+        .map(|at| at + 4)
+        .or_else(|| field.find("\n\n").map(|at| at + 2))
+    else {
+        return field.into();
+    };
+    let (headers, value) = field.split_at(headers_end);
+    let name = headers
+        .split_once(" name=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(name, _)| name);
+    if !name.is_some_and(is_sensitive_key) {
+        return field.into();
+    }
+    let line_end = if value.ends_with('\r') { "\r" } else { "" };
+    format!("{headers}{REDACTED}{line_end}").into()
 }
 
 fn opening_quote(value: &str) -> &str {

@@ -41,6 +41,9 @@ pub(super) struct ForwardReq {
     pub(super) headers: HashMap<String, String>,
     #[serde(default)]
     pub(super) body: Option<String>,
+    /// `base64` when `body` holds binary data, as in recorded sessions.
+    #[serde(default)]
+    pub(super) body_encoding: Option<String>,
     #[serde(default)]
     pub(super) note: Option<String>,
     #[serde(default)]
@@ -246,13 +249,18 @@ pub(super) async fn forward_http_exchange(
         return Err(ForwardFailure::EgressBlocked(e));
     }
 
+    let request_body = crate::middleware::body::decode(
+        req.body.clone().unwrap_or_default(),
+        req.body_encoding.as_deref(),
+    )
+    .map_err(ForwardFailure::BadRequest)?;
+
     let session_id = uuid::Uuid::new_v4().to_string();
     let is_grpc = req.kind == ForwardKind::Grpc;
-    let request_body = req.body.clone().unwrap_or_default();
-    let body_bytes = if is_grpc {
-        encode_grpc_frame(false, request_body.as_bytes())
+    let body_bytes = if is_grpc && !is_grpc_framed(&request_body) {
+        encode_grpc_frame(false, &request_body)
     } else {
-        request_body.into_bytes()
+        request_body.to_vec()
     };
     let host = match (url_parsed.host_str(), url_parsed.port()) {
         (Some(host), Some(port)) => format!("{host}:{port}"),
@@ -938,6 +946,17 @@ fn protocol_response(ctx: ProtocolContext) -> ForwardProtocolResp {
     }
 }
 
+/// Whether the body already consists of whole gRPC frames, as a replayed capture
+/// does. A bare protobuf message never starts with 0 or 1, so typed payloads are
+/// not mistaken for frames.
+fn is_grpc_framed(bytes: &[u8]) -> bool {
+    let framed: usize = decode_grpc_message_lengths(bytes)
+        .iter()
+        .map(|(_, len)| 5 + *len as usize)
+        .sum();
+    bytes.first().is_some_and(|flag| *flag <= 1) && framed == bytes.len()
+}
+
 fn decode_grpc_message_lengths(bytes: &[u8]) -> Vec<(bool, u32)> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -1114,5 +1133,15 @@ mod tests {
         assert_eq!(response.upstream.as_deref(), Some("HTTP/2"));
         assert_eq!(response.application, "grpc");
         assert_eq!(response.body_mode, "stream_messages");
+    }
+
+    #[test]
+    fn captured_grpc_bodies_are_not_framed_twice() {
+        let message = [0x0a, 0x02, b'h', b'i'];
+        let framed = encode_grpc_frame(false, &message);
+        assert!(!is_grpc_framed(&message));
+        assert!(is_grpc_framed(&framed));
+        assert!(is_grpc_framed(&[framed.clone(), framed].concat()));
+        assert!(!is_grpc_framed(b""));
     }
 }

@@ -1,7 +1,7 @@
 // @ts-check
 const http = require('http');
 const { test, expect } = require('@playwright/test');
-const { resetWorkspace, sampleSession } = require('./helpers');
+const { importSession, resetWorkspace, sampleSession } = require('./helpers');
 
 function startFakeProvider(handler) {
   const server = http.createServer(handler);
@@ -340,5 +340,22 @@ test.describe('Session protocol CTA parity', () => {
     } finally {
       provider.close();
     }
+  });
+
+  // The list leaves bodies out, so a session that was never opened has none.
+  test('actions on an unopened session keep its body', async ({ page, request }) => {
+    const session = sampleSession({ id: 'unopened', host: 'unopened.example', method: 'POST', requestBody: '{"qty":3}' });
+    await importSession(request, session, true);
+    await page.goto('/');
+    const row = page.locator('tbody tr', { hasText: 'unopened.example' });
+
+    await row.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Copy as cURL' }).click();
+    await expect.poll(() => page.evaluate(() => window.__copiedText)).toContain('"qty": 3');
+
+    await row.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Open in Compose' }).click();
+    await page.getByRole('button', { name: /^Body/ }).click();
+    await expect(page.getByLabel('Request body', { exact: true })).toHaveValue('{"qty":3}');
   });
 });
