@@ -338,18 +338,51 @@ impl RequestContext {
         self.body = Bytes::from(text.into());
     }
 
-    /// Takes over the parts a user can edit. Routing, session and connection
-    /// details stay, because an edited copy does not carry them.
+    /// Takes over the parts a user can edit. Session and connection details
+    /// stay, because an edited copy does not carry them. So does the route,
+    /// unless the edit names another host.
     pub(crate) fn apply_edits(&mut self, edited: RequestContext) {
         self.method = edited.method;
-        self.uri = edited.uri;
-        self.host = edited.host;
         apply_message_edits(
             &mut self.headers,
             &mut self.body,
             edited.headers,
             edited.body,
         );
+        let (current, _) = split_origin(&self.uri);
+        let (origin, target) = split_origin(&edited.uri);
+        let new_host = match origin.split_once("://") {
+            Some((_, host)) if origin != current => Some(host),
+            _ => (edited.host != self.host).then_some(edited.host.as_str()),
+        };
+        // A path alone keeps the server.
+        let origin = if origin.is_empty() { current } else { origin };
+        self.uri = format!("{origin}{target}");
+        if let Some(host) = new_host {
+            self.set_host(host);
+        }
+    }
+
+    /// Sends the request to another host, over the same scheme.
+    pub(crate) fn set_host(&mut self, host: &str) {
+        let (origin, target) = split_origin(&self.uri);
+        let destination = origin
+            .split_once("://")
+            .map(|(scheme, _)| format!("{scheme}://{host}"));
+        if let Some(destination) = &destination {
+            self.uri = format!("{destination}{target}");
+        }
+        self.destination = destination;
+        self.host = host.to_string();
+        self.headers.insert("host", host);
+    }
+
+    /// Whether two versions of a request look the same to its server.
+    pub(crate) fn same_message(&self, other: &RequestContext) -> bool {
+        self.method == other.method
+            && self.uri == other.uri
+            && self.headers == other.headers
+            && self.body == other.body
     }
 
     pub fn push_flow(&mut self, event: RequestFlowEvent) {
@@ -741,6 +774,15 @@ pub trait Middleware: Send + Sync {
         crate::core::forward::BodyHint::FullBody
     }
 
+    /// Whether [`on_response`](Self::on_response) wants to read or change the
+    /// body of this reply, of which only the head has arrived.
+    ///
+    /// Replies that are large or of unknown length are passed on as they
+    /// arrive, without a body to change, unless a plugin asks for it here.
+    async fn wants_response_body(&self, _head: &ResponseContext) -> bool {
+        false
+    }
+
     /// Optionally return a per-stream observer for the streaming forward path.
     /// Called after the **request** middleware chain has run (so `req` has the
     /// final session ID and side-channel state), but *before* the upstream
@@ -774,17 +816,26 @@ pub fn remove_header(headers: &mut HeaderMap, name: &str) {
     headers.remove(name);
 }
 
+/// Splits `scheme://host` from the rest of a URI. Without a scheme, the first
+/// part is empty.
+pub(crate) fn split_origin(uri: &str) -> (&str, &str) {
+    let path = uri.find(['/', '?']).unwrap_or(uri.len());
+    let Some(authority) = uri.find("://").filter(|colon| *colon < path) else {
+        return ("", uri);
+    };
+    let authority = authority + 3;
+    let end = uri[authority..]
+        .find(['/', '?', '#'])
+        .map_or(uri.len(), |length| authority + length);
+    uri.split_at(end)
+}
+
 pub fn path_of(uri: &str) -> &str {
-    let s = uri.split('?').next().unwrap_or(uri);
-    // Strip absolute-form scheme://host prefix if present.
-    if let Some(idx) = s.find("://") {
-        let after_scheme = &s[idx + 3..];
-        return after_scheme
-            .find('/')
-            .map(|i| &after_scheme[i..])
-            .unwrap_or("/");
+    let (_, target) = split_origin(uri);
+    match target.split('?').next() {
+        Some("") | None => "/",
+        Some(path) => path,
     }
-    s
 }
 
 pub fn split_path_query(uri: &str) -> (String, String) {
@@ -794,63 +845,41 @@ pub fn split_path_query(uri: &str) -> (String, String) {
     }
 }
 
-/// Parse `key=value` pairs from a raw query string.
-pub fn parse_query(query: &str) -> Vec<(String, String)> {
-    if query.is_empty() {
-        return Vec::new();
+/// The parts of a query string, exactly as written.
+fn query_parts(query: &str) -> impl Iterator<Item = &str> {
+    query.split('&').filter(|part| !part.is_empty())
+}
+
+fn is_param(part: &str, name: &str) -> bool {
+    part.split('=').next() == Some(name)
+}
+
+fn with_query(path: &str, parts: &[&str]) -> String {
+    if parts.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", parts.join("&"))
     }
-    query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|p| match p.split_once('=') {
-            Some((k, v)) => (k.to_string(), v.to_string()),
-            None => (p.to_string(), String::new()),
-        })
-        .collect()
 }
 
-pub fn build_query(pairs: &[(String, String)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| {
-            if v.is_empty() {
-                k.clone()
-            } else {
-                format!("{k}={v}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
+/// Changes one parameter and leaves the others exactly as they were.
 pub fn set_query_param(uri: &str, name: &str, value: &str) -> String {
     let (path, query) = split_path_query(uri);
-    let mut pairs = parse_query(&query);
-    if let Some(pos) = pairs.iter().position(|(k, _)| k == name) {
-        pairs[pos].1 = value.to_string();
-    } else {
-        pairs.push((name.to_string(), value.to_string()));
+    let param = format!("{name}={value}");
+    let mut parts: Vec<_> = query_parts(&query).collect();
+    match parts.iter_mut().find(|part| is_param(part, name)) {
+        Some(part) => *part = &param,
+        None => parts.push(&param),
     }
-    let new_q = build_query(&pairs);
-    if new_q.is_empty() {
-        path
-    } else {
-        format!("{path}?{new_q}")
-    }
+    with_query(&path, &parts)
 }
 
 pub fn remove_query_param(uri: &str, name: &str) -> String {
     let (path, query) = split_path_query(uri);
-    let pairs: Vec<_> = parse_query(&query)
-        .into_iter()
-        .filter(|(k, _)| k != name)
+    let parts: Vec<_> = query_parts(&query)
+        .filter(|part| !is_param(part, name))
         .collect();
-    let new_q = build_query(&pairs);
-    if new_q.is_empty() {
-        path
-    } else {
-        format!("{path}?{new_q}")
-    }
+    with_query(&path, &parts)
 }
 
 pub(crate) mod body;

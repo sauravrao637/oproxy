@@ -74,6 +74,15 @@ impl MiddlewareChain {
     /// path. Called after the request middleware chain has run so `req` has the
     /// final session ID and side-channel state. The response head is delivered
     /// to each observer separately via [`BodyObserver::on_response_head`].
+    pub async fn wants_response_body(&self, head: &ResponseContext) -> bool {
+        for middleware in self.middlewares.iter() {
+            if middleware.wants_response_body(head).await {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn stream_observers(
         &self,
         req: &crate::middleware::RequestContext,

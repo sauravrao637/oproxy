@@ -123,19 +123,30 @@ fn inject_request(
 /// Extract modified request data from Lua globals.
 fn extract_request(
     lua: &Lua,
+    method: &mut String,
+    uri: &mut String,
     body: &mut Vec<u8>,
     headers: &mut HashMap<String, String>,
 ) -> mlua::Result<()> {
     let request: mlua::Table = lua.globals().get("request")?;
 
+    if let Ok(new_method) = request.get("method") {
+        *method = new_method;
+    }
+    if let Ok(new_uri) = request.get("uri") {
+        *uri = new_uri;
+    }
     if let Ok(new_body) = request.get::<mlua::LuaString>("body") {
         *body = new_body.as_bytes().to_vec();
     }
-    let header_table: mlua::Table = request.get("headers")?;
-    for (k, v) in header_table.pairs::<String, String>().flatten() {
-        headers.insert(k, v);
-    }
+    *headers = extract_headers(&request)?;
     Ok(())
+}
+
+/// Reads the headers a script left behind, without those it removed.
+fn extract_headers(message: &mlua::Table) -> mlua::Result<HashMap<String, String>> {
+    let headers: mlua::Table = message.get("headers")?;
+    Ok(headers.pairs().flatten().collect())
 }
 
 /// Inject response data into Lua globals.
@@ -172,14 +183,13 @@ fn extract_response(
     if let Ok(new_body) = response.get::<mlua::LuaString>("body") {
         *body = new_body.as_bytes().to_vec();
     }
-    let header_table: mlua::Table = response.get("headers")?;
-    for (k, v) in header_table.pairs::<String, String>().flatten() {
-        headers.insert(k, v);
-    }
+    *headers = extract_headers(&response)?;
     Ok(())
 }
 
 struct RequestScriptOutcome {
+    method: String,
+    uri: String,
     body: Vec<u8>,
     headers: HashMap<String, String>,
     abort: Option<(u16, Vec<u8>)>,
@@ -189,8 +199,8 @@ struct RequestScriptOutcome {
 /// `spawn_blocking` so the Lua VM never blocks a Tokio worker thread.
 fn run_request_scripts(
     scripts: Vec<LuaScript>,
-    method: String,
-    uri: String,
+    mut method: String,
+    mut uri: String,
     mut body: Vec<u8>,
     mut headers: HashMap<String, String>,
 ) -> RequestScriptOutcome {
@@ -207,16 +217,20 @@ fn run_request_scripts(
         }
         if let Some((status, abort_body)) = check_abort(&lua) {
             return RequestScriptOutcome {
+                method,
+                uri,
                 body,
                 headers,
                 abort: Some((status, abort_body)),
             };
         }
-        if let Err(e) = extract_request(&lua, &mut body, &mut headers) {
+        if let Err(e) = extract_request(&lua, &mut method, &mut uri, &mut body, &mut headers) {
             tracing::warn!("Lua extract failed: {e}");
         }
     }
     RequestScriptOutcome {
+        method,
+        uri,
         body,
         headers,
         abort: None,
@@ -322,6 +336,15 @@ impl Middleware for LuaEngineMiddleware {
         })
     }
 
+    async fn wants_response_body(&self, _head: &ResponseContext) -> bool {
+        // Scripts have no location, but one that never names the reply cannot
+        // change it.
+        let scripts = self.scripts.read().await;
+        scripts
+            .iter()
+            .any(|script| script.enabled && script.code.contains("response"))
+    }
+
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
         let scripts: Vec<LuaScript> = self
             .scripts
@@ -367,12 +390,14 @@ impl Middleware for LuaEngineMiddleware {
             return MiddlewareAction::StopAndReturn;
         }
 
-        apply_message_edits(
-            &mut ctx.headers,
-            &mut ctx.body,
-            outcome.headers.into(),
-            outcome.body.into(),
-        );
+        ctx.apply_edits(RequestContext {
+            method: outcome.method,
+            uri: outcome.uri,
+            host: ctx.host.clone(),
+            headers: outcome.headers.into(),
+            body: outcome.body.into(),
+            ..Default::default()
+        });
         MiddlewareAction::Continue
     }
 

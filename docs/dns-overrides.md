@@ -1,16 +1,19 @@
 # DNS Overrides
 
-DNS overrides resolve configured hostnames to fixed IP strings before forwarding.
+DNS overrides give chosen hostnames a fixed address, like entries in a hosts file.
 
 ## How It Applies
 
-For HTTP proxy traffic, oproxy:
+An override changes only the address that oproxy connects to. The URL, the `Host`
+header and the TLS name stay the same, so the server answers as it does for the real
+name, over HTTP and HTTPS. Sessions and rules show and match the name, not the address.
 
-1. strips the port from the request host for lookup;
-2. replaces the host with the configured IP;
-3. sets the destination to `https://IP:port` only when the original port is `443`, otherwise `http://IP:port`.
+Overrides apply to proxied requests, WebSockets, CONNECT and SOCKS5 tunnels, and to
+Compose. They apply to the final host, so they also cover a host that Map Remote or a
+rewrite rule sends a request to.
 
-For CONNECT and SOCKS5, overrides are also checked before dialing the target.
+A server at the new address needs a certificate for the hostname. For a self-signed one,
+start oproxy with `OPROXY_INSECURE_UPSTREAM=true`.
 
 ## API
 
@@ -31,9 +34,10 @@ For CONNECT and SOCKS5, overrides are also checked before dialing the target.
 
 ## Caveats
 
-- Matching is exact on the hostname key, not wildcard or substring.
-- The override value is stored as a string and is not validated by the admin handler.
-- In HTTP proxy traffic, scheme selection is based on port `443` versus all other ports.
-- Overrides can affect Map Remote because DNS override runs before Map Remote in the request chain.
+- Matching is exact on the hostname and ignores case. Wildcards are not supported.
+- The address is not checked when it is saved. If it is neither an IP address nor a name
+  that resolves, matching requests fail with 502 and say why.
+- Overridden hosts are connected to directly, even when an upstream proxy is set, because
+  that proxy would look up the name itself.
+- Compose skips overrides when **Apply proxy rules** is off.
 - Overrides are persisted in `dns_overrides.json` under `storage_path`.
-

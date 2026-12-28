@@ -12,7 +12,7 @@ use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
     InterceptedResponse, Middleware, MiddlewareAction, RequestContext, ResponseContext,
     append_header, full_body_if, path_of, remove_header, remove_query_param, set_header,
-    set_query_param, split_path_query,
+    set_query_param, split_origin,
 };
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 use async_trait::async_trait;
@@ -223,6 +223,16 @@ impl Middleware for UnifiedRewriteMiddleware {
         })
     }
 
+    async fn wants_response_body(&self, head: &ResponseContext) -> bool {
+        let target = MatchTarget::from_response(head);
+        self.rules.read().await.iter().any(|rule| {
+            rule.enabled
+                && rule.applies_to != AppliesTo::Request
+                && rule.changes_body()
+                && rule.location.matches(&target)
+        })
+    }
+
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
         let rules = self.rules.read().await;
         let target = MatchTarget::from_request(ctx);
@@ -295,10 +305,7 @@ fn apply_request_actions(
                 summaries.push(format!("query parameter '{name}' removed"));
             }
             RewriteAction::SetHost { value } => {
-                ctx.host = value.clone();
-                set_header(&mut ctx.headers, "host", value.clone());
-                // Clear any existing destination so the engine re-resolves from new host.
-                ctx.destination = None;
+                ctx.set_host(value);
                 ctx.rewritten = true;
                 summaries.push("host changed".to_string());
             }
@@ -307,15 +314,10 @@ fn apply_request_actions(
                 replacement,
             } => {
                 if let Some(re) = pattern.regex() {
-                    let (_, query) = split_path_query(&ctx.uri);
-                    let new_path = re
-                        .replace_all(path_of(&ctx.uri), replacement.as_str())
-                        .to_string();
-                    ctx.uri = if query.is_empty() {
-                        new_path
-                    } else {
-                        format!("{new_path}?{query}")
-                    };
+                    let (origin, target) = split_origin(&ctx.uri);
+                    let query = target.find('?').map_or("", |start| &target[start..]);
+                    let path = re.replace_all(path_of(&ctx.uri), replacement.as_str());
+                    ctx.uri = format!("{origin}{path}{query}");
                     ctx.rewritten = true;
                     summaries.push("path changed".to_string());
                 }
@@ -682,6 +684,21 @@ mod tests {
                 summary,
             } if rule_id == "test" && rule_name == "test rule" && summary == "path changed"
         )));
+    }
+
+    #[test]
+    fn query_edits_leave_other_parameters_as_written() {
+        let uri = "http://h/x?empty=&flag&u=http://a/b&page=1";
+        assert_eq!(
+            set_query_param(uri, "page", "2"),
+            "http://h/x?empty=&flag&u=http://a/b&page=2"
+        );
+        assert_eq!(
+            remove_query_param(uri, "page"),
+            "http://h/x?empty=&flag&u=http://a/b"
+        );
+        assert_eq!(set_query_param("http://h", "a", "1"), "http://h?a=1");
+        assert_eq!(remove_query_param("/x?a=1", "a"), "/x");
     }
 
     // ── ReplaceBody ────────────────────────────────────────────────────────

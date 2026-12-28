@@ -33,8 +33,13 @@ function proxyGet(baseURL, targetUrl) {
   });
 }
 
-async function withServer(run) {
-  const server = http.createServer((_req, res) => res.end('ok'));
+async function withServer(run, received = []) {
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    received.push(body);
+    res.end('ok');
+  });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     await run(server.address().port);
@@ -163,6 +168,31 @@ test.describe('Breakpoints', () => {
       body_mode: 'frames',
     });
     expect(saved.location.methods || []).not.toContain('WS');
+  });
+
+  test('an edited request is sent and listed as edited', async ({ page, request }) => {
+    const received = [];
+    await withServer(async port => {
+      await request.delete('/admin/sessions');
+      await request.post('/admin/breakpoints', {
+        data: { id: '', location: location({ path: '/checkout' }), bp_type: 'Request', enabled: true },
+      });
+      await gotoRail(page, 'Breakpoints');
+      const reply = request.post('/admin/forward', {
+        data: { method: 'POST', url: `http://127.0.0.1:${port}/checkout`, headers: {}, body: '{"qty":9}' },
+      });
+      await page.locator('.qrow', { hasText: '/checkout' }).click();
+      await page.getByPlaceholder('(empty body)').fill('{"qty":3}');
+      await page.getByRole('button', { name: 'Modify & Resume' }).click();
+      expect((await reply).ok()).toBe(true);
+      expect(received).toEqual(['{"qty":3}']);
+
+      await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+      await page.locator('tbody tr', { hasText: '/checkout' }).click();
+      await page.locator('.detail-tabs button', { hasText: 'Request' }).click();
+      await expect(page.locator('.detail-panel')).toContainText('"qty": 3');
+      await request.delete('/admin/sessions');
+    }, received);
   });
 
   test('Disable all turns off rules and releases held requests', async ({ page, request, baseURL }) => {

@@ -3,25 +3,27 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{
-        client::IntoClientRequest,
-        protocol::{CloseFrame, Message},
-    },
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    protocol::{CloseFrame, Message},
 };
 
 use crate::AppState;
-use crate::core::engine::{UpstreamBody, is_binary_content_type};
+use crate::core::decompression::decoded_response_body;
+use crate::core::engine::{
+    MiddlewareOutcome, UpstreamBody, is_binary_content_type, protocol_label,
+};
 use crate::core::forward::{
     ApplicationProtocol, BodyMode, ProtocolContext, WireProtocol, encode_grpc_frame,
 };
+use crate::middleware::plugins::dns_override::overridden;
 use crate::middleware::plugins::grpc_inspector::{
     GrpcFrameSplitter, GrpcInspectorMiddleware, grpc_result,
 };
-use crate::middleware::{HeaderMap, RequestContext, ResponseContext};
+use crate::middleware::{RequestContext, ResponseContext, header_value};
 use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
 use crate::session::{InspectionMetrics, SessionSource, WsDirection, WsFrame};
+use crate::transport::websocket::open_websocket;
 
 use super::admin_egress_policy_response;
 
@@ -305,7 +307,6 @@ pub(super) async fn forward_http_exchange(
         },
         ..Default::default()
     };
-    let request_size_bytes = req_ctx.body.len();
     state
         .api_handler
         .session_manager
@@ -353,24 +354,18 @@ pub(super) async fn forward_http_exchange(
                 state,
                 &session_id,
                 display_uri,
-                request_size_bytes,
+                req_ctx.body.len(),
                 *response,
             )
             .await);
         }
     }
 
-    // Resolve the actual upstream target. DNS override/Map Remote may have
-    // rewritten req_ctx.destination during the chain above; fall back to the
-    // literal request URL when apply_proxy_rules is off (or nothing matched).
-    let (send_url, send_headers) = if req.apply_proxy_rules {
-        let axum_uri: axum::http::Uri = req.url.parse().map_err(|e| {
-            ForwardFailure::BadRequest(format!("Invalid URL for routing resolution: {e}"))
-        })?;
-        match state
-            .proxy_engine
-            .prepare_upstream(&mut req_ctx, &axum_uri, &req.url)
-        {
+    // Send what the chain above left in req_ctx: rules, scripts and breakpoints
+    // may have changed any part of it. Without them, send the request as given.
+    let request_size_bytes = req_ctx.body.len();
+    let (client, method, send_url, send_headers) = if req.apply_proxy_rules {
+        match state.proxy_engine.prepare_upstream(&mut req_ctx).await {
             Ok(upstream) => {
                 // Re-check the admin egress policy against the *resolved*
                 // destination, not just the original URL - otherwise a DNS
@@ -380,7 +375,10 @@ pub(super) async fn forward_http_exchange(
                 // Only actually restrictive when allow_remote_admin is on
                 // without allow_private_admin_egress (AdminEgressPolicy::
                 // from_config) - a no-op otherwise, same as the check above.
-                if let Ok(resolved) = reqwest::Url::parse(&upstream.url)
+                if let Ok(mut resolved) = reqwest::Url::parse(&upstream.url)
+                    && upstream
+                        .address
+                        .is_none_or(|address| resolved.set_ip_host(address).is_ok())
                     && let Err(e) = enforce_admin_egress_policy(
                         &resolved,
                         AdminEgressPolicy::from_config(&state.config),
@@ -389,7 +387,13 @@ pub(super) async fn forward_http_exchange(
                 {
                     return Err(ForwardFailure::EgressBlocked(e));
                 }
-                (upstream.url, Some(upstream.headers))
+                let client = state.proxy_engine.clients_for(&upstream).await.timed;
+                (
+                    client,
+                    upstream.method,
+                    upstream.url,
+                    Some(upstream.headers),
+                )
             }
             Err(resp) => {
                 return Ok(short_circuit_to_forward_resp(
@@ -403,20 +407,16 @@ pub(super) async fn forward_http_exchange(
             }
         }
     } else {
-        (req.url.clone(), None)
+        let method = if is_grpc {
+            reqwest::Method::POST
+        } else {
+            method
+        };
+        let client = state.proxy_engine.http_client().await;
+        (client, method, req.url.clone(), None)
     };
 
-    // Build and send request using the proxy engine's http client
-    let method = if is_grpc {
-        reqwest::Method::POST
-    } else {
-        method
-    };
-    let mut builder = state
-        .proxy_engine
-        .http_client()
-        .await
-        .request(method, &send_url);
+    let mut builder = client.request(method, &send_url);
     if let Some(headers) = send_headers {
         builder = builder.headers(headers);
     } else {
@@ -436,8 +436,8 @@ pub(super) async fn forward_http_exchange(
         // Servers reject calls from clients that do not announce this.
         builder = builder.header("te", "trailers");
     }
-    if is_grpc || !body_bytes.is_empty() {
-        builder = builder.body(body_bytes.clone());
+    if is_grpc || !req_ctx.body.is_empty() {
+        builder = builder.body(req_ctx.body.clone());
     }
 
     let t0 = std::time::Instant::now();
@@ -450,67 +450,86 @@ pub(super) async fn forward_http_exchange(
     };
     match answer.await {
         Ok(((status, version, headers), ttfb_ms, bytes, trailers)) => {
-            let status = status.as_u16();
-            let upstream_protocol = crate::core::engine::protocol_label(version).to_string();
-            let mut res_headers: HashMap<String, String> = HashMap::new();
-            for (k, v) in &headers {
-                res_headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
-            }
-            let content_type = res_headers.get("content-type").cloned().unwrap_or_default();
-            if is_grpc {
-                let sessions = &state.api_handler.session_manager;
-                for message in GrpcInspectorMiddleware::messages_in("response", &bytes) {
-                    sessions.append_grpc_message(&session_id, message);
-                }
-                let head = HeaderMap::from(res_headers.clone());
-                sessions.record_grpc_status(&session_id, grpc_result(&head, &trailers));
-            }
-            // Compose has no separate place for trailers.
-            res_headers.extend(HashMap::from(trailers));
-            let body_ms = t0.elapsed().as_millis() as u64 - ttfb_ms;
-            let (body, is_binary) = if is_binary_content_type(&content_type) {
-                (
-                    base64::engine::general_purpose::STANDARD.encode(&bytes),
-                    true,
-                )
-            } else {
-                (String::from_utf8_lossy(&bytes).to_string(), false)
-            };
-
-            // Record response (one protocol context, shared by the recording and
-            // the API response below).
+            let upstream_protocol = protocol_label(version).to_string();
             let final_protocol = protocol_context_for_kind(
                 req.kind,
                 url_parsed.scheme(),
                 Some(protocol_from_label(&upstream_protocol)),
             );
-            let res_ctx = ResponseContext {
-                status,
-                headers: res_headers.clone().into(),
-                body: bytes.clone(),
+            let mut res_ctx = ResponseContext {
+                status: status.as_u16(),
+                body: bytes,
+                trailers,
                 request_uri: display_uri,
+                request_host: host,
+                request_method: req.method.clone(),
                 session_id: Some(session_id.clone()),
                 ttfb_ms,
-                body_ms,
-                protocol: Some(upstream_protocol.clone()),
+                body_ms: t0.elapsed().as_millis() as u64 - ttfb_ms,
+                protocol: Some(upstream_protocol),
                 protocol_context: Some(final_protocol.clone()),
+                // Recorded below, once the rules have changed it.
+                terminal_recording_pending: true,
                 ..Default::default()
             };
+            for (name, value) in &headers {
+                let value = value.to_str().unwrap_or("");
+                res_ctx.headers.append(name.as_str(), value);
+            }
+            let sessions = &state.api_handler.session_manager;
+            if req.apply_proxy_rules {
+                let engine = &state.proxy_engine;
+                res_ctx.extend_flow(req_ctx.take_flow());
+                res_ctx.body = decoded_response_body(&mut res_ctx.headers, &res_ctx.body);
+                if let MiddlewareOutcome::ShortCircuit(response) =
+                    engine.finish_response(&mut res_ctx, &req_ctx).await
+                {
+                    return Ok(short_circuit_to_forward_resp(
+                        state,
+                        &session_id,
+                        res_ctx.request_uri,
+                        request_size_bytes,
+                        *response,
+                    )
+                    .await);
+                }
+            } else if is_grpc {
+                for message in GrpcInspectorMiddleware::messages_in("response", &res_ctx.body) {
+                    sessions.append_grpc_message(&session_id, message);
+                }
+                let result = grpc_result(&res_ctx.headers, &res_ctx.trailers);
+                sessions.record_grpc_status(&session_id, result);
+            }
+            // Compose has no separate place for trailers.
+            for (name, value) in std::mem::take(&mut res_ctx.trailers) {
+                res_ctx.headers.insert(name, value);
+            }
+
             let metrics = crate::session::InspectionMetrics {
                 latency_ms: t0.elapsed().as_millis() as u64,
                 request_size_bytes,
-                response_size_bytes: bytes.len(),
-                status_code: status,
+                response_size_bytes: res_ctx.body.len(),
+                status_code: res_ctx.status,
                 ttfb_ms,
-                body_ms,
-                protocol: Some(upstream_protocol.clone()),
+                body_ms: res_ctx.body_ms,
+                protocol: res_ctx.protocol.clone(),
                 ..Default::default()
             };
-            state
-                .api_handler
-                .session_manager
-                .record_response_with_metrics(session_id.clone(), res_ctx, metrics);
+            sessions.record_response_with_metrics(session_id.clone(), res_ctx.clone(), metrics);
+            if !res_ctx.tags.is_empty() {
+                let mut tags = req.tags.unwrap_or_default();
+                tags.append(&mut res_ctx.tags);
+                sessions.annotate(&session_id, None, Some(tags)).await;
+            }
 
+            let status = res_ctx.status;
+            let content_type = header_value(&res_ctx.headers, "content-type").unwrap_or_default();
+            let (body, is_binary) = if is_binary_content_type(&content_type) {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&res_ctx.body);
+                (encoded, true)
+            } else {
+                (String::from_utf8_lossy(&res_ctx.body).into_owned(), false)
+            };
             let status_text = reqwest::StatusCode::from_u16(status)
                 .ok()
                 .and_then(|s| s.canonical_reason())
@@ -519,7 +538,7 @@ pub(super) async fn forward_http_exchange(
             Ok(ForwardResp {
                 status,
                 status_text,
-                headers: res_headers,
+                headers: res_ctx.headers.into(),
                 body,
                 is_binary,
                 session_id,
@@ -661,7 +680,7 @@ pub(super) async fn forward_websocket_exchange(
         protocol,
     } = prepared;
     let started = std::time::Instant::now();
-    let mut ws = connect_async(request)
+    let mut ws = open_websocket(request, &state.dns_overrides)
         .await
         .map_err(|error| {
             record_ws_failure(state, session_id.clone(), &url, started, error.to_string())
@@ -710,7 +729,12 @@ async fn prepare_websocket_forward(
             url.scheme()
         )));
     }
-    let policy_url = ws_url_to_http(&url).map_err(ForwardWsFailure::BadRequest)?;
+    let mut policy_url = ws_url_to_http(&url).map_err(ForwardWsFailure::BadRequest)?;
+    let host = url.host_str().unwrap_or_default();
+    if let Some(address) = overridden(&state.dns_overrides, host).await {
+        // Check where the connection really goes.
+        let _ = policy_url.set_host(Some(&address));
+    }
     enforce_admin_egress_policy(&policy_url, AdminEgressPolicy::from_config(&state.config))
         .await
         .map_err(ForwardWsFailure::EgressBlocked)?;

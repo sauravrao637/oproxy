@@ -330,18 +330,20 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
               </tr>
             );
           })}
-          {sessions.length === 0 && (
-            <tr><td colSpan={hasBulk ? COLUMN_DEFS.length + 1 : COLUMN_DEFS.length}>
-              <div className="empty">
-                {emptyState?.title || 'No sessions match the current filters.'}
-                <br />
-                <span className="mute">{emptyState?.hint || 'Try clearing search or method filters.'}</span>
-              </div>
-            </td></tr>
-          )}
         </tbody>
       </table>
+      {sessions.length === 0 && <EmptyList state={emptyState} />}
       {contextMenu && <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />}
+    </div>
+  );
+}
+
+function EmptyList({ state }) {
+  return (
+    <div className="empty">
+      {state?.title || 'No sessions match the current filters.'}
+      <br />
+      <span className="mute">{state?.hint || 'Try clearing search or method filters.'}</span>
     </div>
   );
 }
@@ -379,11 +381,7 @@ function StructureView({ sessions, selectedId, onSelect, emptyState, sessionActi
     <div className="table-wrap" onClick={() => contextMenu && setContextMenu(null)}>
       <div className="tree">
         {Object.keys(tree).length === 0 && (
-          <div className="empty">
-            {emptyState?.title || 'No sessions match the current filters.'}
-            <br />
-            <span className="mute">{emptyState?.hint || 'Try clearing search or method filters.'}</span>
-          </div>
+          <EmptyList state={emptyState} />
         )}
         {Object.entries(tree).map(([host, segs]) => {
           const hostOpen = openHosts.has(host);

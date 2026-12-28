@@ -17,10 +17,10 @@ use tracing::debug;
 
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 
 use crate::core::engine::ProxyEngine;
-use crate::middleware::plugins::dns_override::DnsOverrides;
+use crate::middleware::plugins::dns_override::{SharedDnsOverrides, overridden};
 use crate::middleware::plugins::mock::{MockBehavior, SharedMockRules, TunnelDecision};
 use crate::transport::lifecycle::wait_for_shutdown;
 use crate::transport::tls::{is_tls_port, mitm_intercept};
@@ -28,7 +28,7 @@ use crate::transport::tls::{is_tls_port, mitm_intercept};
 #[derive(Clone)]
 pub struct ProxySocks5Service {
     pub engine: Arc<ProxyEngine>,
-    pub dns: Arc<RwLock<DnsOverrides>>,
+    pub dns: SharedDnsOverrides,
     pub mock_rules: SharedMockRules,
     pub connect_timeout: Duration,
     pub handshake_timeout: Duration,
@@ -40,32 +40,31 @@ impl ProxySocks5Service {
         mut stream: tokio::net::TcpStream,
         mut shutdown: watch::Receiver<bool>,
     ) {
-        let Some(resolved) = self.prepare_target(&mut stream).await else {
+        let Some(target) = self.accept_target(&mut stream).await else {
             return;
         };
-        if !self.apply_tunnel_policy(&mut stream, &resolved).await {
+        if !self.apply_tunnel_policy(&mut stream, &target).await {
             return;
         }
-        if self.should_intercept(&resolved) {
-            self.serve_mitm(stream, resolved).await;
+        if self.should_intercept(&target) {
+            self.serve_mitm(stream, target).await;
             return;
         }
-        self.serve_tunnel(stream, resolved, &mut shutdown).await;
+        self.serve_tunnel(stream, target, &mut shutdown).await;
     }
 
-    async fn prepare_target(&self, stream: &mut TcpStream) -> Option<Socks5Target> {
-        let target = match timeout(self.handshake_timeout, handshake(stream)).await {
-            Ok(Ok(t)) => t,
+    async fn accept_target(&self, stream: &mut TcpStream) -> Option<Socks5Target> {
+        match timeout(self.handshake_timeout, handshake(stream)).await {
+            Ok(Ok(target)) => Some(target),
             Ok(Err(e)) => {
                 tracing::debug!(error=%e, "SOCKS5 handshake failed");
-                return None;
+                None
             }
             Err(_) => {
                 tracing::debug!("SOCKS5 handshake timed out");
-                return None;
+                None
             }
-        };
-        Some(resolve_target(target, self.dns.clone()).await)
+        }
     }
 
     async fn apply_tunnel_policy(&self, stream: &mut TcpStream, target: &Socks5Target) -> bool {
@@ -132,7 +131,14 @@ impl ProxySocks5Service {
             None => None,
         };
 
-        let connection = tunnel_with_connect_timeout(stream, &target, self.connect_timeout);
+        // Only the connection uses an overridden address. Rules, sessions and
+        // certificates need the name that the client asked for.
+        let host = overridden(&self.dns, &target.host).await;
+        let address = Socks5Target {
+            host: host.unwrap_or(target.host),
+            port: target.port,
+        };
+        let connection = tunnel_with_connect_timeout(stream, &address, self.connect_timeout);
         tokio::pin!(connection);
         tokio::select! {
             res = &mut connection => {
@@ -197,21 +203,6 @@ fn socks5_request_context(target: &Socks5Target) -> crate::middleware::RequestCo
                 .to_string(),
         ),
         ..Default::default()
-    }
-}
-
-async fn resolve_target(target: Socks5Target, dns: Arc<RwLock<DnsOverrides>>) -> Socks5Target {
-    let resolved_host = {
-        let overrides = dns.read().await;
-        overrides
-            .get(&target.host)
-            .filter(|e| e.enabled)
-            .map(|e| e.ip.clone())
-            .unwrap_or_else(|| target.host.clone())
-    };
-    Socks5Target {
-        host: resolved_host,
-        port: target.port,
     }
 }
 
@@ -392,11 +383,11 @@ mod tests {
     use super::*;
     use crate::core::engine::ProxyEngineConfig;
     use crate::middleware::matcher::{Location, MatchMode};
-    use crate::middleware::plugins::dns_override::{DnsEntry, DnsOverrides};
     use crate::middleware::plugins::mock::MockRule;
     use std::collections::HashMap;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
+    use tokio::sync::RwLock;
 
     fn test_engine() -> Arc<ProxyEngine> {
         Arc::new(ProxyEngine::new(ProxyEngineConfig {
@@ -412,7 +403,7 @@ mod tests {
     fn test_service_with_mock_rules(rules: Vec<MockRule>) -> ProxySocks5Service {
         ProxySocks5Service {
             engine: test_engine(),
-            dns: Arc::new(RwLock::new(DnsOverrides::new())),
+            dns: Default::default(),
             mock_rules: Arc::new(RwLock::new(rules)),
             connect_timeout: Duration::from_millis(50),
             handshake_timeout: Duration::from_millis(50),
@@ -440,25 +431,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_target_applies_dns_override_without_changing_port() {
-        let dns = Arc::new(RwLock::new(DnsOverrides::from([(
-            "example.test".to_string(),
-            DnsEntry {
-                ip: "127.0.0.1".to_string(),
-                enabled: true,
-            },
-        )])));
-        let resolved = resolve_target(
-            Socks5Target {
-                host: "example.test".to_string(),
-                port: 8443,
-            },
-            dns,
-        )
-        .await;
+    async fn dns_override_moves_the_tunnel_but_the_session_keeps_the_name() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        let service = test_service_with_mock_rules(Vec::new());
+        let entry = serde_json::json!({"ip": "127.0.0.1"});
+        let entry = serde_json::from_value(entry).unwrap();
+        let name = "shop.test".to_string();
+        service.dns.write().await.insert(name.clone(), entry);
+        let sessions = Arc::new(crate::session::SessionManager::new(10));
+        let engine = service.engine.clone();
+        engine
+            .set_short_circuit_session_manager(sessions.clone())
+            .await;
 
-        assert_eq!(resolved.host, "127.0.0.1");
-        assert_eq!(resolved.port, 8443);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let target = Socks5Target { host: name, port };
+        let (_stop, mut shutdown) = watch::channel(false);
+        let tunnel =
+            tokio::spawn(async move { service.serve_tunnel(stream, target, &mut shutdown).await });
+
+        let (mut upstream, _) = timeout(Duration::from_secs(5), origin.accept())
+            .await
+            .expect("the tunnel connects to the override")
+            .unwrap();
+        upstream.write_all(b"hi").await.unwrap();
+        drop(upstream);
+        let mut reply = [0; 12];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply[10..], b"hi");
+        drop(client);
+        tunnel.await.unwrap();
+        sessions.flush().await;
+        assert_eq!(sessions.get_all_sessions()[0].request.host, "shop.test");
     }
 
     #[tokio::test]
@@ -678,7 +687,7 @@ mod tests {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let service = test_service_with_mock_rules(vec![]);
                     let server = tokio::spawn(async move {
-                        assert!(service.prepare_target(&mut stream).await.is_none());
+                        assert!(service.accept_target(&mut stream).await.is_none());
                     });
                     let mut partial = packet[..split].to_vec();
                     if partial.len() > 4 {
@@ -711,7 +720,7 @@ mod tests {
             service.handshake_timeout = Duration::from_millis(150);
             let started = tokio::time::Instant::now();
             let mut server = tokio::spawn(async move {
-                assert!(service.prepare_target(&mut stream).await.is_none());
+                assert!(service.accept_target(&mut stream).await.is_none());
             });
             // An incomplete maximum-length domain keeps every fragment valid.
             client.write_all(&[5, 1, 0, 5, 3, 0, 3, 255]).await.unwrap();

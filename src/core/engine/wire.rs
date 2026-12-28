@@ -4,7 +4,7 @@
 //! that module focused on request handling.
 
 use crate::core::forward::{ApplicationProtocol, BodyMode};
-use crate::middleware::{header_value, remove_header};
+use crate::middleware::{header_value, remove_header, split_origin};
 
 pub fn is_binary_content_type(ct: &str) -> bool {
     let ct = ct.split(';').next().unwrap_or("").trim();
@@ -162,16 +162,31 @@ pub(super) fn display_request_uri(
     format!("http://{}{}", host, path_and_query)
 }
 
-pub(super) fn upstream_path(uri: &axum::http::Uri, fallback: &str) -> String {
-    uri.path_and_query()
-        .map(|value| value.as_str().to_string())
-        .unwrap_or_else(|| {
-            if fallback.starts_with('/') {
-                fallback.to_string()
-            } else {
-                "/".to_string()
-            }
-        })
+/// Whether a reply sends events as they happen, so that waiting for its end
+/// would withhold them, perhaps forever.
+pub(super) fn is_live_stream(content_type: &str) -> bool {
+    const LIVE: [&str; 7] = [
+        "text/event-stream",
+        "application/x-ndjson",
+        "application/ndjson",
+        "application/jsonl",
+        "application/stream+json",
+        "application/json-seq",
+        "multipart/x-mixed-replace",
+    ];
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    LIVE.iter().any(|live| mime.eq_ignore_ascii_case(live))
+}
+
+/// The path and query to ask the upstream server for.
+pub(super) fn upstream_path(uri: &str) -> String {
+    let (_, target) = split_origin(uri);
+    let target = target.split('#').next().unwrap_or(target);
+    if target.starts_with('/') {
+        target.to_string()
+    } else {
+        format!("/{target}")
+    }
 }
 
 pub(super) fn target_url(

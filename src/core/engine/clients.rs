@@ -1,0 +1,116 @@
+//! The HTTP clients that connect to upstream servers.
+
+use super::insecure_upstream_enabled;
+use reqwest::{Client, ClientBuilder, redirect::Policy};
+use std::{collections::HashMap, net::IpAddr, time::Duration};
+
+#[derive(Clone)]
+pub(crate) struct ClientPair {
+    /// Gives up after the configured timeout. For requests that oproxy makes.
+    pub(crate) timed: Client,
+    /// Waits as long as the client does. For proxied requests, such as large
+    /// downloads and event streams.
+    pub(crate) streaming: Client,
+}
+
+/// Settings that stay the same while oproxy runs.
+pub(super) struct ClientSettings {
+    pub(super) timeout: Duration,
+    pub(super) max_idle_per_host: usize,
+    pub(super) idle_timeout: Duration,
+}
+
+pub(super) struct UpstreamClients {
+    settings: ClientSettings,
+    pub(super) default: ClientPair,
+    /// Clients for hosts with a DNS override, and the address they connect to.
+    /// They are separate so that a changed override never reuses a connection
+    /// to the previous address.
+    overridden: HashMap<String, (IpAddr, ClientPair)>,
+}
+
+impl UpstreamClients {
+    pub(super) fn new(settings: ClientSettings, upstream_proxy: Option<String>) -> Self {
+        Self {
+            default: build(&settings, Route::Usual { upstream_proxy }),
+            settings,
+            overridden: HashMap::new(),
+        }
+    }
+
+    pub(super) fn set_upstream_proxy(&mut self, upstream_proxy: Option<String>) {
+        self.default = build(&self.settings, Route::Usual { upstream_proxy });
+    }
+
+    pub(super) fn known(&self, host: &str, address: IpAddr) -> Option<ClientPair> {
+        let (known, pair) = self.overridden.get(host)?;
+        (*known == address).then(|| pair.clone())
+    }
+
+    /// Clients that connect to `address` for `host`.
+    pub(super) fn connecting_to(&mut self, host: &str, address: IpAddr) -> ClientPair {
+        self.known(host, address).unwrap_or_else(|| {
+            let pair = build(&self.settings, Route::Direct { host, address });
+            self.overridden
+                .insert(host.to_string(), (address, pair.clone()));
+            pair
+        })
+    }
+}
+
+enum Route<'a> {
+    /// Through the upstream proxy if there is one, and by DNS.
+    Usual { upstream_proxy: Option<String> },
+    /// Straight to an address. A proxy would look up the host itself.
+    Direct { host: &'a str, address: IpAddr },
+}
+
+fn build(settings: &ClientSettings, route: Route<'_>) -> ClientPair {
+    // Skips upstream TLS verification, for debugging servers with self-signed
+    // certificates.
+    let insecure = insecure_upstream_enabled();
+    if insecure {
+        tracing::warn!(
+            "OPROXY_INSECURE_UPSTREAM is set: upstream TLS certificate verification is DISABLED"
+        );
+    }
+    let builder = || {
+        let builder = Client::builder()
+            .pool_max_idle_per_host(settings.max_idle_per_host)
+            .pool_idle_timeout(settings.idle_timeout)
+            .redirect(Policy::none())
+            .danger_accept_invalid_certs(insecure)
+            .no_gzip()
+            .no_deflate()
+            .no_brotli()
+            .no_zstd();
+        match &route {
+            Route::Usual { upstream_proxy } => {
+                let proxy = upstream_proxy.as_deref().map(reqwest::Proxy::all);
+                match proxy.and_then(Result::ok) {
+                    Some(proxy) => builder.proxy(proxy),
+                    None => builder,
+                }
+            }
+            // Port 0 stands for the port in the URL.
+            Route::Direct { host, address } => {
+                builder.no_proxy().resolve(host, (*address, 0).into())
+            }
+        }
+    };
+    ClientPair {
+        timed: finish(builder().timeout(settings.timeout)),
+        streaming: finish(builder()),
+    }
+}
+
+fn finish(builder: ClientBuilder) -> Client {
+    builder.build().unwrap_or_else(|error| {
+        tracing::error!(
+            %error,
+            "failed to build an HTTP client with the configured settings; falling back to the \
+             default client, without the timeout, pool and upstream-proxy settings"
+        );
+        Client::new()
+    })
+}

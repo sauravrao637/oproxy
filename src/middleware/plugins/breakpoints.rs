@@ -353,6 +353,17 @@ impl Middleware for BreakpointMiddleware {
         full_body_if(head, |_| false)
     }
 
+    async fn wants_response_body(&self, head: &ResponseContext) -> bool {
+        let target = MatchTarget::from_response(head);
+        self.manager.rules.read().await.iter().any(|rule| {
+            rule.enabled
+                && matches!(rule.bp_type, BreakpointType::Response)
+                && rule.tier == BreakpointTier::Body
+                && rule.tier.is_compatible_with_target(&target)
+                && rule.location.matches(&target)
+        })
+    }
+
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
         let target = MatchTarget::from_request(ctx);
         let Some(rule) = self
@@ -980,6 +991,44 @@ mod tests {
             Some("https://staging.example.com")
         );
         assert_eq!(ctx.session_id.as_deref(), Some("session"));
+    }
+
+    #[test]
+    fn editing_the_address_moves_the_request() {
+        for (uri, host, expected_uri, expected_route) in [
+            ("/new?a=1", "a.example", "https://a.example/new?a=1", None),
+            (
+                "https://b.example/new",
+                "a.example",
+                "https://b.example/new",
+                Some("https://b.example"),
+            ),
+            (
+                "http://a.example/",
+                "a.example",
+                "http://a.example/",
+                Some("http://a.example"),
+            ),
+            (
+                "https://a.example/old",
+                "b.example",
+                "https://b.example/old",
+                Some("https://b.example"),
+            ),
+        ] {
+            let mut ctx = req("https://a.example/old", "");
+            ctx.host = "a.example".into();
+            ctx.destination = Some("https://staging.example".into());
+            let edited = edited(&ctx, |json| {
+                json["uri"] = uri.into();
+                json["host"] = host.into();
+            });
+            ctx.apply_edits(edited);
+            assert_eq!(ctx.uri, expected_uri);
+            // Only a new address overrides where a rule already sends it.
+            let route = expected_route.unwrap_or("https://staging.example");
+            assert_eq!(ctx.destination.as_deref(), Some(route), "{uri}");
+        }
     }
 
     #[test]

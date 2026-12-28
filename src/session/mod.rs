@@ -296,6 +296,12 @@ pub struct InspectorData {
     pub grpc: Option<GrpcInfo>,
 }
 
+impl InspectorData {
+    pub fn is_empty(&self) -> bool {
+        self.graphql.is_none() && self.jwt.is_none() && self.grpc.is_none()
+    }
+}
+
 impl From<GrpcInfo> for InspectorData {
     fn from(call: GrpcInfo) -> Self {
         Self {
@@ -410,6 +416,10 @@ enum WriteOp {
     RecordRequestBody {
         id: String,
         body: bytes::Bytes,
+    },
+    RecordChangedRequest {
+        id: String,
+        request: Box<RequestContext>,
     },
     Annotate {
         id: String,
@@ -587,6 +597,15 @@ impl SessionManager {
         });
     }
 
+    /// Replaces a recorded request with the version that a rule, script or user
+    /// changed it to.
+    pub fn record_changed_request(&self, id: &str, request: RequestContext) {
+        self.enqueue(WriteOp::RecordChangedRequest {
+            id: id.to_string(),
+            request: Box::new(request),
+        });
+    }
+
     pub fn clear_sessions(&self) {
         self.enqueue(WriteOp::ClearSessions);
     }
@@ -736,6 +755,7 @@ pub trait ExchangeRecorder: Send + Sync {
     fn append_grpc_message(&self, id: &str, message: GrpcMessage);
     fn record_grpc_status(&self, id: &str, headers: &crate::middleware::HeaderMap);
     fn record_request_body(&self, id: &str, body: bytes::Bytes);
+    fn record_changed_request(&self, id: &str, request: RequestContext);
     fn clear_sessions(&self);
     fn update_inspector_data(&self, id: &str, data: InspectorData);
     fn mark_paused(&self, id: &str);
@@ -807,6 +827,9 @@ impl ExchangeRecorder for SessionManager {
     }
     fn record_request_body(&self, id: &str, body: bytes::Bytes) {
         self.record_request_body(id, body)
+    }
+    fn record_changed_request(&self, id: &str, request: RequestContext) {
+        self.record_changed_request(id, request)
     }
     fn clear_sessions(&self) {
         self.clear_sessions()
@@ -962,6 +985,16 @@ impl SessionStore<'_> {
             exchange.request.body = body;
         }
         self.enforce_body_budget(&mut exchanges);
+    }
+
+    fn record_changed_request(&mut self, id: &str, request: RequestContext) {
+        if let Some(exchange) = write_lock(self.exchanges).get_mut(id) {
+            exchange.request.method = request.method;
+            exchange.request.uri = request.uri;
+            exchange.request.host = request.host;
+            exchange.request.headers = request.headers;
+        }
+        self.record_request_body(id, request.body);
     }
 
     fn append_event(&mut self, id: &str, event: SessionEvent) {
@@ -1136,6 +1169,11 @@ fn process_write_op(
 
         WriteOp::RecordRequestBody { id, body } => {
             store.record_request_body(&id, body);
+            publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
+        }
+
+        WriteOp::RecordChangedRequest { id, request } => {
+            store.record_changed_request(&id, *request);
             publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
         }
 

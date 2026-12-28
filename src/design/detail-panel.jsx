@@ -463,6 +463,11 @@ function ResponseTab({ s, raw }) {
   const streamedNotice = s.tags.includes('streamed') && (
     <div className="mute" style={{ padding: '6px 14px 0' }}>
       streamed past the proxy — body shown may be truncated at the configured capture limit, not the full transfer
+      {s.tags.includes('body-rules-skipped') && (
+        <div style={{ color: 'var(--c-4xx)' }}>
+          rules, scripts and breakpoints could not change this body: it is a live stream or larger than max_body_bytes
+        </div>
+      )}
     </div>
   );
   return (

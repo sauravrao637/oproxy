@@ -152,7 +152,10 @@ async fn assert_intercepted_tls(
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        *engine.clients.write().await = (client.clone(), client);
+        engine.clients.write().await.default = ClientPair {
+            timed: client.clone(),
+            streaming: client,
+        };
     }
 
     let mut roots = rustls::RootCertStore::empty();

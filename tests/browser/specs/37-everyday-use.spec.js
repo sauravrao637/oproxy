@@ -45,6 +45,25 @@ test.describe('Everyday use', () => {
     }
   });
 
+  test('an empty list says so in the middle of its panel', async ({ page, request }) => {
+    await request.delete('/admin/sessions');
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.reload();
+    const list = await box(page.locator('.table-wrap'));
+    const message = await box(page.locator('.table-wrap .empty .mute'));
+    const middle = ({ x, width }) => x + width / 2;
+    expect(Math.abs(middle(message) - middle(list))).toBeLessThan(10);
+  });
+
+  test('a session says when rules could not change its body', async ({ page, request }) => {
+    const session = { ...sampleSession({ id: 'skipped', uri: 'http://h.example.com/skipped' }), tags: ['streamed', 'body-rules-skipped'] };
+    await request.post('/admin/sessions/import', { data: { sessions: [session], merge: false } });
+    await page.reload();
+    await page.locator('tbody tr', { hasText: '/skipped' }).click();
+    await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
+    await expect(page.locator('.detail-panel')).toContainText('could not change this body');
+  });
+
   test('a selection does not outlive its sessions', async ({ page, request }) => {
     await page.locator('tbody tr').first().getByRole('checkbox').check();
     await expect(page.locator('.bulk-bar')).toContainText('1 selected');

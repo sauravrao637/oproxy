@@ -30,6 +30,13 @@ curl -X POST http://127.0.0.1:8080/admin/forward \
   }'
 ```
 
+## Proxy Rules
+
+With **Apply proxy rules** on, which is the default, a request is treated like proxied
+traffic: rules, scripts, breakpoints, mocks, throttling and DNS overrides apply to it and
+to its response. Compose shows the response as they leave it. In the API, set
+`"apply_proxy_rules": false` to send the request exactly as given.
+
 ## Binary Bodies
 
 A captured request with a binary body, such as a file upload or a gRPC message,
