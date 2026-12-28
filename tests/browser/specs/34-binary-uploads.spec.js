@@ -10,14 +10,16 @@ const UPLOAD = Buffer.from([0x89, 0x50, 0x4e, 0x47, ...Array(256).keys()]);
 test.describe('Binary uploads', () => {
   /** @type {import('http').Server} */ let server;
   /** @type {Buffer[]} */ let received;
+  /** @type {import('http').IncomingHttpHeaders[]} */ let headers;
   let target;
 
   test.beforeEach(async ({ page, request, baseURL }) => {
     received = [];
+    headers = [];
     server = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', chunk => chunks.push(chunk));
-      req.on('end', () => { received.push(Buffer.concat(chunks)); res.end('ok'); });
+      req.on('end', () => { received.push(Buffer.concat(chunks)); headers.push(req.headers); res.end('ok'); });
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(undefined)));
     target = `127.0.0.1:${/** @type {any} */ (server.address()).port}`;
@@ -41,11 +43,11 @@ test.describe('Binary uploads', () => {
     for (const rule of rules) await request.delete(`/admin/breakpoints/${rule.id}`);
   }
 
-  function upload(proxy, host) {
+  function upload(proxy, host, mime = { 'content-type': 'image/png' }) {
     return new Promise((resolve, reject) => {
       const req = http.request({
         host: '127.0.0.1', port: proxy.port, method: 'POST', path: `http://${host}/upload`,
-        headers: { host, 'content-type': 'image/png', 'content-length': UPLOAD.length },
+        headers: { host, ...mime, 'content-length': UPLOAD.length },
       }, res => { res.resume(); res.on('end', resolve); });
       req.on('error', reject);
       req.end(UPLOAD);
@@ -113,6 +115,17 @@ test.describe('Binary uploads', () => {
     expect(received[2].toString()).toBe('plain');
   });
 
+  test('Compose does not invent a content type', async ({ page, request, baseURL }) => {
+    await request.delete('/admin/sessions');
+    await upload(new URL(baseURL || ''), target, {});
+    await page.reload();
+    await page.locator('tbody tr').first().click();
+    await page.getByTitle('Send to builder').click();
+    await page.getByRole('button', { name: /^Send/ }).click();
+    await expectExact(3);
+    expect(headers[2]['content-type']).toBeUndefined();
+  });
+
   test('a raw HAR brings it back and a redacted one leaves it out', async ({ page, request }) => {
     await exportHar(page, /^Raw/);
     const [download] = await Promise.all([
@@ -140,8 +153,8 @@ test.describe('Binary uploads', () => {
     const done = upload(new URL(baseURL || ''), target);
     await page.locator('.qrow').click();
     await expect(page.getByText('Request Body (binary, read-only)')).toBeVisible();
-    const headers = page.locator('textarea').nth(1);
-    await headers.fill(`${await headers.inputValue()}\nx-edited: yes`);
+    const editor = page.locator('textarea').nth(1);
+    await editor.fill(`${await editor.inputValue()}\nx-edited: yes`);
     await page.getByRole('button', { name: 'Modify & Resume' }).click();
     await done;
     await expectExact(2);
