@@ -346,7 +346,6 @@ function OverviewTab({ s }) {
             <div className="k">Capture Source</div><div className="v">{s.sourceLabel || 'Proxy'}</div>
             <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusBucket(s.status)}>{s.status || '—'}</span> {STATUS_TEXT[s.status]}</div>
             <div className="k">Remote Address</div><div className="v">{s.remote}</div>
-            <div className="k">Referrer Policy</div><div className="v">strict-origin-when-cross-origin</div>
             <div className="k">TLS</div><div className="v">{s.cipher || '—'}</div>
             <div className="k">Started</div><div className="v">{new Date(s.ts).toISOString()}</div>
             {s.note && <><div className="k">Note</div><div className="v" style={{ color: 'var(--c-paused)' }}>{s.note}</div></>}
@@ -428,7 +427,7 @@ function RequestTab({ s, raw }) {
   }
   const body = raw ? (s.reqBodyRaw || s.reqBody) : s.reqBody;
   if (!body) {
-    if (s.tags.includes('streamed')) {
+    if (s.tags.includes('streamed') && (s.reqSize > 0 || !['GET', 'HEAD'].includes(s.method))) {
       return <div style={{ padding: 14 }}><NotCapturedNotice sizeBytes={s.reqSize} /></div>;
     }
     return <div className="mute" style={{ padding: 14 }}>(no request body)</div>;
@@ -919,7 +918,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
                 <Icon name="open" size={11} stroke={1.8} />
               </button>
             )}
-            <button className="icon-btn" onClick={onClose} title="Close panel" aria-label="Close detail panel" style={{ marginLeft: 2 }}>
+            <button className="icon-btn" onClick={onClose} title="Close panel" aria-label="Close detail panel" style={{ marginLeft: 'auto' }}>
               <Icon name="x" size={14} stroke={1.6} />
             </button>
           </div>
@@ -940,8 +939,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
               {t.count != null && t.count > 0 && <span className="count">{t.count}</span>}
             </button>
           ))}
-          <div className="spacer" />
-          <div className="segctl" style={{ marginLeft: 8 }}>
+          <div className="segctl" style={{ marginLeft: 'auto' }}>
             <button className={!rawView ? 'on' : ''} onClick={() => setBodyView(false)}>Redacted</button>
             <button className={rawView ? 'on' : ''} onClick={() => setBodyView(true)}>Raw</button>
           </div>

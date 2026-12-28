@@ -794,15 +794,16 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 .detail-title {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
+  gap: 6px 8px;
+  flex-wrap: wrap;
   min-width: 0;
 }
+.detail-title .cell-status { white-space: nowrap; }
 .detail-title .url {
   font-family: var(--font-mono);
   font-size: 12.5px;
   color: var(--text-hi);
-  flex: 1 1 auto;
+  flex: 1 1 260px;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -814,15 +815,16 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 .detail-title .url .path { color: var(--text-hi); }
 .detail-title .url .query { color: var(--c-3xx); }
 .detail-title .actions {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
+  flex: 1 0 auto;
 }
 
 .detail-sub {
   display: flex;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 4px 14px;
   margin-top: 6px;
   color: var(--text-mid);
   font-family: var(--font-mono);
@@ -830,7 +832,7 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 }
 .detail-sub .item { display: inline-flex; align-items: center; gap: 4px; }
 .detail-sub .item .k { color: var(--text-faint); text-transform: uppercase; font-size: 9.5px; letter-spacing: 0.06em; }
-.detail-sub .item .v { color: var(--text); }
+.detail-sub .item .v { color: var(--text); white-space: nowrap; }
 
 .detail-tabs {
   display: flex;
@@ -840,9 +842,8 @@ body.col-resizing .t tbody tr { background: inherit !important; }
   margin-left: -14px;
   margin-right: -14px;
   padding: 0 14px;
-  overflow-x: auto;
+  flex-wrap: wrap;
 }
-.detail-tabs::-webkit-scrollbar { display: none; }
 .tab {
   position: relative;
   padding: 8px 10px 9px;

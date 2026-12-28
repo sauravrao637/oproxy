@@ -109,6 +109,7 @@ const COLUMN_DEFS = [
 
 const COL_STORAGE_KEY = 'oproxy_col_widths_v1';
 const COL_MIN_WIDTH = 36;
+const PATH_MIN_WIDTH = 160;
 
 function loadColWidths() {
   try {
@@ -161,6 +162,9 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
     COLUMN_DEFS.forEach(c => { result[c.key] = saved[c.key] ?? c.defaultWidth; });
     return result;
   });
+
+  // Scroll sideways rather than squeeze the path, which has no width of its own.
+  const minWidth = COLUMN_DEFS.reduce((sum, c) => sum + (colWidths[c.key] ?? PATH_MIN_WIDTH), hasBulk ? 28 : 0);
 
   const resizeRef = React.useRef(null); // { key, startX, startWidth }
 
@@ -240,7 +244,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
 
   return (
     <div className="table-wrap" role="grid" onClick={() => contextMenu && setContextMenu(null)}>
-      <table className="t">
+      <table className="t" style={{ minWidth }}>
         <colgroup>
           {hasBulk && <col style={{ width: '28px' }} />}
           {COLUMN_DEFS.map(c => (

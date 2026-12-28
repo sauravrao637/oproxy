@@ -152,6 +152,7 @@ test.describe('Binary uploads', () => {
     await gotoRail(page, 'Breakpoints');
     const done = upload(new URL(baseURL || ''), target);
     await page.locator('.qrow').click();
+    await expect(page.locator('.qrow .url')).toHaveText(`http://${target}/upload`);
     await expect(page.getByText('Request Body (binary, read-only)')).toBeVisible();
     const editor = page.locator('textarea').nth(1);
     await editor.fill(`${await editor.inputValue()}\nx-edited: yes`);

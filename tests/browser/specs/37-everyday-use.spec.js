@@ -1,0 +1,131 @@
+// @ts-check
+const fs = require('fs');
+const { test, expect } = require('@playwright/test');
+const { gotoRail, resetWorkspace, sampleSession } = require('./helpers');
+
+// Problems found by using the UI by hand in an ordinary laptop window.
+test.use({ viewport: { width: 1400, height: 900 } });
+
+test.describe('Everyday use', () => {
+  const importAll = async (request, ids) => {
+    const sessions = ids.map((id, i) => sampleSession({
+      id, host: 'everyday.example.com', uri: `http://everyday.example.com/orders/${id}`,
+      timestamp: `2026-01-01T10:00:0${i}Z`,
+      requestBody: JSON.stringify(Object.fromEntries([...Array(60).keys()].map(n => [`field${n}`, `${id}-${n}`]))),
+    }));
+    expect((await request.post('/admin/sessions/import', { data: { sessions, merge: false } })).ok()).toBe(true);
+  };
+
+  test.beforeEach(async ({ page, request }) => {
+    await resetWorkspace(request);
+    await importAll(request, ['one', 'two', 'three']);
+    await page.goto('/');
+    await expect(page.locator('tbody tr')).toHaveCount(3);
+  });
+
+  test.afterEach(async ({ request }) => {
+    await request.delete('/admin/sessions');
+  });
+
+  const box = async (locator) => {
+    const bounds = await locator.boundingBox();
+    if (!bounds) throw new Error('not displayed');
+    return bounds;
+  };
+
+  test('paths and detail controls are visible next to each other', async ({ page }) => {
+    await page.locator('tbody tr').first().click();
+    const panel = await box(page.locator('.detail-panel'));
+    const path = await box(page.locator('tbody .cell-path').first());
+    expect(path.width).toBeGreaterThan(100);
+    expect(path.x + path.width).toBeLessThanOrEqual(panel.x);
+    for (const button of await page.locator('.detail-panel .detail-header button').all()) {
+      const { x, width } = await box(button);
+      expect(x + width, await button.innerText()).toBeLessThanOrEqual(1400);
+    }
+  });
+
+  test('a selection does not outlive its sessions', async ({ page, request }) => {
+    await page.locator('tbody tr').first().getByRole('checkbox').check();
+    await expect(page.locator('.bulk-bar')).toContainText('1 selected');
+    await page.getByTitle('Clear all sessions').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Clear' }).click();
+    // Exporting a stale selection used to export everything.
+    await expect(page.locator('.bulk-bar')).toHaveCount(0);
+
+    await importAll(request, ['four', 'five']);
+    await page.reload();
+    await page.locator('tbody tr').first().getByRole('checkbox').check();
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      (async () => {
+        await page.locator('.bulk-bar').getByRole('button', { name: 'Export HAR' }).click();
+        await page.getByRole('menuitem', { name: /^Redacted/ }).click();
+      })(),
+    ]);
+    expect(JSON.parse(fs.readFileSync(await download.path(), 'utf8')).log.entries).toHaveLength(1);
+  });
+
+  test('a long comparison scrolls above its button and keeps the keyboard', async ({ page }) => {
+    await page.locator('tbody tr').nth(0).getByRole('checkbox').check();
+    await page.locator('tbody tr').nth(1).getByRole('checkbox').check();
+    const compare = page.getByRole('button', { name: 'Compare' });
+    await compare.click();
+    const dialog = page.getByRole('dialog', { name: 'Compare sessions' });
+    const response = dialog.getByRole('heading', { name: 'Response' });
+    await response.scrollIntoViewIfNeeded();
+    const close = dialog.getByRole('button', { name: 'Close' });
+    const last = await box(dialog.locator('.diff-section').last());
+    const button = await box(close);
+    expect(last.y + last.height).toBeLessThanOrEqual(button.y);
+    expect(button.y + button.height).toBeLessThanOrEqual(900);
+
+    for (let i = 0; i < 6; i += 1) {
+      await page.keyboard.press('Tab');
+      expect(await dialog.evaluate(node => node.contains(document.activeElement))).toBe(true);
+    }
+    await page.keyboard.press('Escape');
+    await expect(compare).toBeFocused();
+  });
+
+  test('dialogs and buttons keep keys from the page behind them', async ({ page }) => {
+    await page.locator('tbody tr').nth(2).click();
+    const selected = page.locator('tbody tr').nth(2);
+    await page.locator('tbody tr').nth(0).getByRole('checkbox').check();
+    await page.locator('tbody tr').nth(1).getByRole('checkbox').check();
+
+    // Space presses the focused button instead of pausing live refresh.
+    await page.getByRole('button', { name: 'Compare' }).focus();
+    await page.keyboard.press('Space');
+    const dialog = page.getByRole('dialog', { name: 'Compare sessions' });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Close' }).focus();
+    await page.keyboard.press('ArrowUp');
+    await expect(selected).toHaveClass(/selected/);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect(selected).toHaveClass(/selected/);
+    await expect(page.getByRole('button', { name: 'Pause live refresh' })).toBeVisible();
+  });
+
+  test('a request without a body does not claim to have lost one', async ({ page, request }) => {
+    const session = { ...sampleSession({ id: 'plain', host: 'everyday.example.com' }), tags: ['streamed'] };
+    await request.post('/admin/sessions/import', { data: { sessions: [session], merge: false } });
+    await page.reload();
+    await page.locator('tbody tr').first().click();
+    await page.locator('.detail-tabs button', { hasText: 'Request' }).click();
+    await expect(page.locator('.detail-panel')).toContainText('(no request body)');
+  });
+
+  test('the Root CA page says where the QR code leads', async ({ page, request }) => {
+    const { ca_url } = await (await request.get('/admin/setup/network-info')).json();
+    await gotoRail(page, 'Root CA');
+    await expect(page.getByText(ca_url, { exact: true })).toBeVisible();
+  });
+
+  test('details show only what was captured', async ({ page }) => {
+    await page.locator('tbody tr').first().click();
+    await expect(page.locator('.detail-panel')).toContainText('Request URL');
+    await expect(page.locator('.detail-panel')).not.toContainText('Referrer Policy');
+  });
+});

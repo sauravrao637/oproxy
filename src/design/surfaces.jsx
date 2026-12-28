@@ -286,18 +286,41 @@ function summarizeLocation(loc) {
 
 /** Without `onSave` the dialog only shows things, so its one button closes it. */
 function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, children }) {
+  const ref = React.useRef(null);
+  // Read before `autoFocus` moves it.
+  const opener = React.useRef(document.activeElement);
   React.useEffect(() => {
     const h = (e) => { if (e.key === 'Escape') onClose(); };
     document.addEventListener('keydown', h);
     return () => document.removeEventListener('keydown', h);
   }, [onClose]);
+
+  // Take focus so the keyboard works on the dialog, and hand it back on close.
+  React.useEffect(() => {
+    const previous = opener.current;
+    if (!ref.current.contains(document.activeElement)) ref.current.focus();
+    return () => previous?.focus?.();
+  }, []);
+
+  /** Tab moves around inside the dialog, never to the page behind it. */
+  const keepFocus = (event) => {
+    if (event.key !== 'Tab') return;
+    const items = [...ref.current.querySelectorAll('a[href], button, input, select, textarea, summary')]
+      .filter(item => !item.disabled && item.getClientRects().length > 0);
+    const edge = event.shiftKey ? items[0] : items.at(-1);
+    const atEdge = document.activeElement === edge || (event.shiftKey && document.activeElement === ref.current);
+    if (!atEdge) return;
+    event.preventDefault();
+    (event.shiftKey ? items.at(-1) : items[0])?.focus();
+  };
+
   return (
     <div className="ui-dialog-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
-        style={{ maxWidth: width, width: '92vw', maxHeight: '92vh', overflowY: 'auto', display: 'flex', flexDirection: 'column' }}
+      <div ref={ref} tabIndex={-1} onKeyDown={keepFocus} className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
+        style={{ maxWidth: width, width: '92vw', maxHeight: '92vh', outline: 'none', display: 'flex', flexDirection: 'column' }}
         onClick={e => e.stopPropagation()}>
         <h3 style={{ margin: '0 0 12px', flexShrink: 0 }}>{title}</h3>
-        <div style={{ flex: 1, minHeight: 0 }}>{children}</div>
+        <div style={{ flex: '0 1 auto', minHeight: 0, overflowY: 'auto' }}>{children}</div>
         <div className="ui-dialog-actions" style={{ flexShrink: 0 }}>
           <button className="btn ghost" onClick={onClose}>{onSave ? 'Cancel' : 'Close'}</button>
           {onSave && <button className="btn primary" onClick={onSave}>{saveLabel}</button>}
@@ -1734,7 +1757,8 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                 <span className="tag-badge bp">BP</span>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="url">
-                    <span className="host">{ctx.host || ''}</span>
+                    {/* Proxied requests carry the full URL, others only the path. */}
+                    {!/^\w+:\/\//.test(ctx.uri || ctx.request_uri) && <span className="host">{ctx.host || ''}</span>}
                     <span className="path">{ctx.uri || ctx.request_uri || ''}</span>
                   </div>
                   <div className="when">
@@ -1903,7 +1927,7 @@ function CertSurface() {
         setCertInfo({ loaded: !!text, bytes: text.length, fingerprint });
       })
       .catch(() => setCertInfo({ loaded: false, bytes: 0, fingerprint: null }));
-    fetch('/admin/network')
+    fetch('/admin/setup/network-info')
       .then(r => r.ok ? r.json() : null)
       .then(setNet)
       .catch(() => setNet(null));
@@ -1966,7 +1990,7 @@ function CertSurface() {
             )}
             {net && net.lan_ip_available === false && (
               <div className="mute" style={{ fontSize: 11, marginTop: 10 }}>
-                No LAN address was detected{net.running_in_container ? ' (running in a container)' : ''}, so the QR points at <code>{net.lan_ip || '127.0.0.1'}</code>, which a phone likely can’t reach. Publish the host’s LAN IP and reload to fix the QR.
+                No LAN address was detected, so the QR points at <code>{net.lan_ip || '127.0.0.1'}</code>, which a phone likely can’t reach. Publish the host’s LAN IP and reload to fix the QR.
               </div>
             )}
           </div>

@@ -1302,7 +1302,10 @@ function App() {
         return;
       }
 
-      if (isField) return;
+      // Keys belong to an open dialog or menu before they belong to the page. The
+      // one that just closed itself is gone from the page but not from the event.
+      const overlay = '.ui-dialog, .context-menu';
+      if (isField || e.target.closest?.(overlay) || document.querySelector(overlay)) return;
       const idx = renderedSessions.findIndex(s => s.id === selectedId);
       if (e.key === 'ArrowDown' && idx < renderedSessions.length - 1) { e.preventDefault(); setSelectedId(renderedSessions[idx + 1].id); }
       if (e.key === 'ArrowUp' && idx > 0) { e.preventDefault(); setSelectedId(renderedSessions[idx - 1].id); }
@@ -1311,7 +1314,7 @@ function App() {
         else if (showShortcuts) setShowShortcuts(false);
         else setSelectedId(null);
       }
-      if (e.key === ' ' && activeRail === 'sessions') {
+      if (e.key === ' ' && activeRail === 'sessions' && !e.target.closest?.('button, a')) {
         e.preventDefault();
         setLiveRefresh(v => !v);
       }
@@ -1581,9 +1584,10 @@ function App() {
     }
   };
 
-  const selectedSessions = () => sessions.filter(s => bulkSel.has(s.id));
+  // Ticked sessions can be cleared or replaced, so count only the ones still here.
+  const ticked = sessions.filter(s => bulkSel.has(s.id));
   const replaySelected = async () => {
-    for (const s of selectedSessions()) await replaySession(s);
+    for (const s of ticked) await replaySession(s);
     setBulkSel(new Set());
   };
   const startSplitResize = React.useCallback((event) => {
@@ -1700,18 +1704,18 @@ function App() {
                   viewMode={viewMode} setViewMode={setViewMode}
                   sort={sort} onResetSort={() => setSort({ key: 'ts', dir: 'desc' })}
                 />
-                {bulkSel.size > 0 && (
+                {ticked.length > 0 && (
                   <div className="bulk-bar">
-                    <span><b>{bulkSel.size}</b> selected</span>
-                    <HarExportButton className="btn sm" name="oproxy-selected" getIds={() => selectedSessions().map(s => s.id)}>
+                    <span><b>{ticked.length}</b> selected</span>
+                    <HarExportButton className="btn sm" name="oproxy-selected" getIds={() => ticked.map(s => s.id)}>
                       Export HAR
                     </HarExportButton>
                     <button className="btn sm" onClick={replaySelected}>Replay all</button>
                     <button
                       className="btn sm"
-                      disabled={selectedSessions().length !== 2}
-                      title={selectedSessions().length === 2 ? 'Show what differs' : 'Select two sessions to compare them'}
-                      onClick={() => setComparing(selectedSessions())}
+                      disabled={ticked.length !== 2}
+                      title={ticked.length === 2 ? 'Show what differs' : 'Select two sessions to compare them'}
+                      onClick={() => setComparing(ticked)}
                     >
                       Compare
                     </button>
