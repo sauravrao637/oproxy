@@ -51,6 +51,9 @@ jobs:
         env:
           BASE: origin/${{ github.base_ref }}
           PART: ${{ matrix.part }}
+          # Some changes make data endless. Tests that collect it fail at 4 GB,
+          # before they take all memory and with it the machine.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: prlimit --as=4294967296
         run: |
           git diff "$BASE..." > "$RUNNER_TEMP/changes.diff"
           count=$(cargo mutants --list --in-diff "$RUNNER_TEMP/changes.diff" | wc -l)

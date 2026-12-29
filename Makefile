@@ -63,6 +63,8 @@ fuzz: ## Fuzz the parsers for FUZZ_SECONDS each (Linux; needs nightly Rust and c
 	cargo +nightly fuzz list | xargs -P 4 -I{} cargo +nightly fuzz run {} -- -max_total_time=$(FUZZ_SECONDS) -timeout=10
 
 BASE ?= origin/master
+# Some changes make data endless. On Linux, tests that collect it fail at 4 GB.
+mutants: export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER = prlimit --as=4294967296
 mutants: ## Break the code changed since BASE, and list what no test notices (needs cargo-mutants)
 	mkdir -p target
 	git diff $(BASE)... > target/changes.diff
