@@ -1353,5 +1353,30 @@ mod tests {
         let right = json!({ "a": { "c": 3, "d": 4 }, "b": 2 });
 
         assert_eq!(stable_value_hash(&left), stable_value_hash(&right));
+        assert_ne!(stable_value_hash(&left), stable_value_hash(&json!({})));
+    }
+
+    #[test]
+    fn every_collection_can_be_changed_and_is_checked() {
+        for path in [
+            "rule-sets",
+            "map-remote-rules",
+            "map-local-rules",
+            "access-rules",
+            "breakpoints",
+            "mock/rules",
+            "scripts",
+            "webhooks",
+        ] {
+            let endpoint = format!("/admin/{path}/a");
+            let removal = json!({"method": "DELETE", "endpoint": endpoint, "summary": "Remove"});
+            let removal = propose_action(removal).unwrap();
+            assert!(CollectionActionRoute::classify(&removal).is_ok(), "{path}");
+            for (method, id) in [("POST", ""), ("PUT", "/a")] {
+                let endpoint = format!("/admin/{path}{id}");
+                let checked = validate_action_payload_shape(method, &endpoint, &json!("no rule"));
+                assert!(checked.is_err(), "{method} {endpoint}");
+            }
+        }
     }
 }

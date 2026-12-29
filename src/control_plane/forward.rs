@@ -864,6 +864,22 @@ mod tests {
     }
 
     #[test]
+    fn web_socket_messages_are_sent_as_their_kind() {
+        let message = |opcode: &str, payload: &str| {
+            let frame = serde_json::json!({"opcode": opcode, "payload": payload});
+            websocket_message(serde_json::from_value(frame).unwrap())
+        };
+        assert_eq!(message("text", "hi"), Message::text("hi"));
+        assert_eq!(message("binary", "AAH/"), Message::binary(vec![0, 1, 255]));
+        assert_eq!(message("ping", "a"), Message::Ping("a".into()));
+        assert_eq!(message("pong", "b"), Message::Pong("b".into()));
+        let Message::Close(Some(close)) = message("close", "bye") else {
+            panic!("not a close message");
+        };
+        assert_eq!((u16::from(close.code), &close.reason[..]), (1000, "bye"));
+    }
+
+    #[test]
     fn grpc_protocol_response_uses_stream_message_body_mode() {
         let response = protocol_response(ProtocolContext {
             upstream: Some(WireProtocol::Http2),

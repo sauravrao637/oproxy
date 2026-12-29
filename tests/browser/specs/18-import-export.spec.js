@@ -132,6 +132,10 @@ test.describe('Import / Export flows', () => {
     expect(pythonCode).not.toContain('secret-token');
     expect(pythonCode).not.toContain('x-oproxy-admin-token');
 
+    const rawPythonCode = await (await request.get('/api/sessions/snippet-export-sess/export?format=python&raw=true')).text();
+    expect(rawPythonCode).toContain('requests.request("POST"');
+    expect(rawPythonCode).toContain('secret-token');
+
     const curlCode = await (await request.get('/api/sessions/snippet-export-sess/export')).text();
     expect(curlCode).toContain("curl -X 'POST'");
     expect(curlCode).toContain('[redacted]');

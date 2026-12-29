@@ -304,3 +304,49 @@ async fn remote_clients_need_the_token_when_they_are_allowed() {
         check(Policy::AllClientsWithToken, false)
     );
 }
+
+/// Browsers cannot send the token's header. They sign in with a page instead.
+#[tokio::test]
+async fn browsers_sign_in_with_the_token() {
+    let (app, directory) = Application::with_settings(json!({"admin_token": TOKEN})).await;
+    let browser = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let page = format!("{}/api/sessions?limit=1", app.base);
+    let ask = |accept, cookie: &str| {
+        let request = browser.get(&page).header("accept", accept);
+        request.header("cookie", cookie).send()
+    };
+    let location = |reply: &reqwest::Response| {
+        let location = reply.headers()["location"].to_str().unwrap();
+        location.to_string()
+    };
+
+    let reply = ask("text/html", "").await.unwrap();
+    assert_eq!(reply.status(), 302);
+    assert_eq!(location(&reply), "/login?next=/api/sessions%3Flimit%3D1");
+    // Scripts could do nothing with a page.
+    assert_eq!(ask("*/*", "").await.unwrap().status(), 401);
+
+    let sign_in = |token| {
+        browser
+            .post(format!("{}/login", app.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("token={token}&next=/api/sessions%3Flimit%3D1"))
+            .send()
+    };
+    let reply = sign_in("wrong").await.unwrap();
+    assert!(!reply.headers().contains_key("set-cookie"));
+    assert!(location(&reply).starts_with("/login?error=1"));
+
+    let reply = sign_in(TOKEN).await.unwrap();
+    assert_eq!(location(&reply), "/api/sessions?limit=1");
+    let cookie = reply.headers()["set-cookie"].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap();
+    assert_eq!(ask("*/*", cookie).await.unwrap().status(), 200);
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(directory);
+}
