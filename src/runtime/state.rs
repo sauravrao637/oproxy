@@ -322,3 +322,17 @@ pub(super) async fn build_runtime_services(
 
     Ok(RuntimeServices { state, ca })
 }
+
+#[cfg(test)]
+impl AppState {
+    /// The state of a whole program that stores its files in `directory`.
+    pub(crate) async fn for_tests(directory: &std::path::Path) -> Arc<Self> {
+        let mut config = crate::config::Config {
+            storage_path: directory.join("storage"),
+            ..Default::default()
+        };
+        config.mitm.root_ca_path = directory.join("certs");
+        let services = build_runtime_services(&config, Vec::new()).await;
+        services.unwrap_or_else(|error| panic!("{error}")).state
+    }
+}

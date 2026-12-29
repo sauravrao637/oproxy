@@ -1037,6 +1037,23 @@ mod header_tests {
     }
 
     #[test]
+    fn every_part_of_a_request_counts_as_a_change() {
+        let sent = RequestContext::default();
+        assert!(sent.same_message(&sent.clone()));
+        let changes: [fn(&mut RequestContext); 4] = [
+            |request| request.method = "PUT".into(),
+            |request| request.uri = "/new".into(),
+            |request| request.headers.append("x-new", "1"),
+            |request| request.body = "new".into(),
+        ];
+        for (part, change) in changes.iter().enumerate() {
+            let mut changed = sent.clone();
+            change(&mut changed);
+            assert!(!sent.same_message(&changed), "part {part}");
+        }
+    }
+
+    #[test]
     fn removing_one_of_several_values_keeps_the_rest() {
         let mut headers = HeaderMap::new();
         for (name, value) in [("set-cookie", "a=1"), ("set-cookie", "b=2"), ("x", "1")] {

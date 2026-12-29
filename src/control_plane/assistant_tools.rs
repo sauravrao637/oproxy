@@ -336,7 +336,7 @@ async fn read_config(state: &Arc<AppState>) -> Result<Value, String> {
     }))
 }
 
-async fn read_rules(state: &Arc<AppState>, args: Value) -> Result<Value, String> {
+pub(super) async fn read_rules(state: &Arc<AppState>, args: Value) -> Result<Value, String> {
     let resource = args
         .get("resource")
         .and_then(Value::as_str)
