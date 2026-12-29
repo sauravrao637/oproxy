@@ -20,30 +20,45 @@ pub struct ThrottlingConfig {
 }
 
 impl ThrottlingConfig {
-    /// How long a body of this size takes, if the bandwidth is limited.
-    fn transfer_time(&self, bytes: usize) -> Option<Duration> {
-        let bytes_per_second = self.bandwidth_limit_kbps as f64 * 1024.0 / 8.0;
-        (self.enabled && bytes_per_second > 0.0)
-            .then(|| Duration::from_secs_f64(bytes as f64 / bytes_per_second))
+    fn bandwidth(&self) -> Option<Bandwidth> {
+        (self.enabled && self.bandwidth_limit_kbps > 0).then_some(Bandwidth {
+            kbps: self.bandwidth_limit_kbps,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Bandwidth {
+    kbps: u64,
+}
+
+impl Bandwidth {
+    /// How long a body of this size takes.
+    fn transfer_time(self, bytes: usize) -> Duration {
+        Duration::from_secs_f64(bytes as f64 * 8.0 / 1024.0 / self.kbps as f64)
     }
 }
 
 /// Slows a reply that passes as it arrives.
 struct ThrottledReply {
     config: Arc<RwLock<ThrottlingConfig>>,
+    bandwidth: Option<Bandwidth>,
+    /// When the bandwidth was last changed, and how much has passed since.
+    since: Instant,
     size: usize,
-    first_chunk_at: Option<Instant>,
 }
 
 #[async_trait]
 impl BodyObserver for ThrottledReply {
     async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
-        // Counting from the start evens out sleeps that take too long.
-        let started_at = *self.first_chunk_at.get_or_insert_with(Instant::now);
+        let bandwidth = self.config.read().await.bandwidth();
+        if bandwidth != self.bandwidth {
+            (self.bandwidth, self.since, self.size) = (bandwidth, Instant::now(), 0);
+        }
+        // Counting them all together evens out sleeps that take too long.
         self.size += chunk.len();
-        let transfer_time = self.config.read().await.transfer_time(self.size);
-        if let Some(time) = transfer_time {
-            tokio::time::sleep_until(started_at + time).await;
+        if let Some(bandwidth) = bandwidth {
+            tokio::time::sleep_until(self.since + bandwidth.transfer_time(self.size)).await;
         }
         Some(chunk)
     }
@@ -66,8 +81,9 @@ impl Middleware for ThrottlingMiddleware {
     ) -> Option<Box<dyn BodyObserver>> {
         Some(Box::new(ThrottledReply {
             config: self.config.clone(),
+            bandwidth: None,
+            since: Instant::now(),
             size: 0,
-            first_chunk_at: None,
         }))
     }
 
@@ -80,9 +96,9 @@ impl Middleware for ThrottlingMiddleware {
     }
 
     async fn on_response(&self, ctx: &mut ResponseContext) -> MiddlewareAction {
-        let transfer_time = self.config.read().await.transfer_time(ctx.body.len());
-        if let Some(time) = transfer_time {
-            tokio::time::sleep(time).await;
+        let bandwidth = self.config.read().await.bandwidth();
+        if let Some(bandwidth) = bandwidth {
+            tokio::time::sleep(bandwidth.transfer_time(ctx.body.len())).await;
         }
         MiddlewareAction::Continue
     }
@@ -217,5 +233,28 @@ mod tests {
             assert_eq!(observer.on_chunk(chunk.clone()).await, Some(chunk));
         }
         assert_eq!(start.elapsed().as_millis(), 2_000);
+    }
+
+    /// Otherwise a long download would stand still when someone slows it.
+    #[tokio::test(start_paused = true)]
+    async fn only_what_passes_after_a_change_is_slowed() {
+        let mw = ThrottlingMiddleware {
+            config: Arc::default(),
+        };
+        let mut reply = mw.stream_observer(&req(), 0).unwrap();
+        for (kbps, expected_ms) in [(0, 0), (64, 125), (64, 125), (8, 1_000), (0, 0), (64, 125)] {
+            *mw.config.write().await = ThrottlingConfig {
+                latency_ms: 0,
+                bandwidth_limit_kbps: kbps,
+                enabled: true,
+            };
+            let started_at = Instant::now();
+            reply.on_chunk(Bytes::from(vec![0; 1024])).await;
+            let took_ms = started_at.elapsed().as_millis();
+            assert!(
+                took_ms.abs_diff(expected_ms) <= 1,
+                "{kbps} kbps: {took_ms} ms"
+            );
+        }
     }
 }
