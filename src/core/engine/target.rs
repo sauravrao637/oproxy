@@ -30,10 +30,6 @@ pub(crate) struct Override {
 
 impl PreparedUpstream {
     /// Sends the request to the server in its URL, whatever the settings say.
-    #[allow(
-        dead_code,
-        reason = "only the control plane, in the binary, sends these"
-    )]
     pub(crate) fn as_given(request: &RequestContext) -> Result<Self, Ended> {
         let method = parse_method(&request.method)
             .map_err(|(status, message)| Ended::with(status, message))?;

@@ -21,10 +21,6 @@ pub(crate) enum Patience {
     /// As long as the client does: downloads and event streams may take hours.
     Unlimited,
     /// For the configured timeout. For requests that oproxy makes itself.
-    #[allow(
-        dead_code,
-        reason = "only the control plane, in the binary, sends these"
-    )]
     Limited,
 }
 

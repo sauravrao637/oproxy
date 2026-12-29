@@ -24,7 +24,9 @@ struct BoundListeners {
     http3: Option<h3_quinn::quinn::Endpoint>,
 }
 
-pub(crate) async fn run() -> Result<(), StartupError> {
+/// Runs oproxy until it is told to stop.
+pub async fn run() -> Result<(), StartupError> {
+    crate::transport::tls::install_default_crypto_provider();
     let (config, config_info, config_warnings) = crate::config::Config::load_with_diagnostics();
     let _logging_guard = super::logging::setup_logging(&config);
 

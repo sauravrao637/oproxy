@@ -62,20 +62,12 @@ impl InFlight {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "only the control plane, in the binary, sends these"
-    )]
     pub(crate) fn without_rules(mut self) -> Self {
         self.applies_rules = false;
         self
     }
 
     /// Records that oproxy does not send this request.
-    #[allow(
-        dead_code,
-        reason = "only the control plane, in the binary, sends these"
-    )]
     pub(crate) fn refuse(&mut self, reason: &str) {
         if let Some(guard) = &mut self.guard {
             guard.fail(StatusCode::FORBIDDEN, FlowStage::TargetResolution, reason);
