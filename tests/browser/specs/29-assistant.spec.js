@@ -50,7 +50,7 @@ test.describe('Assistant', () => {
     try {
       const port = provider.address().port;
       await page.goto('/');
-      await page.getByRole('button', { name: 'Open assistant' }).click({ force: true });
+      await page.getByRole('button', { name: 'Open assistant' }).click();
       await expect(page.getByRole('heading', { name: 'Assistant', exact: true })).toBeVisible();
       await page.getByLabel('Provider base URL').fill(`http://127.0.0.1:${port}/v1`);
       await page.getByLabel('Model').fill('fake-model');
@@ -205,7 +205,7 @@ test.describe('Assistant', () => {
     try {
       const port = provider.address().port;
       await page.goto('/');
-      await page.getByRole('button', { name: 'Open assistant' }).click({ force: true });
+      await page.getByRole('button', { name: 'Open assistant' }).click();
       await page.getByLabel('Provider base URL').fill(`http://127.0.0.1:${port}/v1`);
       await page.getByLabel('Model').fill('fake-model');
       await page.getByLabel('Assistant message').fill('Render markdown please');

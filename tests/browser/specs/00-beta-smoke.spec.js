@@ -88,6 +88,8 @@ test.describe('beta UI smoke', () => {
       });
     });
     await page.reload();
+    // The page takes no input before it has loaded.
+    await expect(page.locator('tbody tr').filter({ hasText: 'api.example.test' })).toHaveCount(1);
     // Switch mock to return empty sessions before filling filter, so the next list
     // holds no results (server-side filtering, not client-side).
     await page.unroute(SESSIONS_API);
