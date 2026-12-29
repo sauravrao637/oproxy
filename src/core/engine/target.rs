@@ -4,11 +4,13 @@ use super::{
     Ended, InFlight, Patience, ProxyEngine,
     clients::ClientSet,
     wire::{
-        sanitize_forwarded_request_headers, target_url, unknown_transfer_coding, upstream_headers,
-        upstream_path,
+        destination_origin, host_header, sanitize_forwarded_request_headers,
+        unknown_transfer_coding, upstream_headers, upstream_path,
     },
 };
-use crate::middleware::{HeaderMap, RequestContext, plugins::dns_override::overridden};
+use crate::middleware::{
+    HeaderMap, RequestContext, plugins::dns_override::overridden, split_origin,
+};
 use crate::redaction::loggable_url;
 use crate::session::{FlowStage, FlowTargetSource, RequestFlowEvent};
 use axum::http::StatusCode;
@@ -17,6 +19,7 @@ use tokio::time::timeout_at;
 
 pub(crate) struct PreparedUpstream {
     pub(crate) url: String,
+    /// See [`needs_http1`](Self::needs_http1) about their `Host`.
     pub(crate) headers: reqwest::header::HeaderMap,
     pub(crate) method: reqwest::Method,
     pub(crate) instead: Option<Override>,
@@ -36,14 +39,22 @@ impl PreparedUpstream {
             .map_err(|(status, message)| Ended::with(status, message))?;
         let mut headers = request.headers.clone();
         sanitize_forwarded_request_headers(&mut headers);
-        headers.remove("content-length");
         headers.remove("proxy-authorization");
+        let headers = upstream_headers(&headers, &request.uri);
         Ok(Self {
             url: request.uri.clone(),
-            headers: headers.to_http(),
+            headers,
             method,
             instead: None,
         })
+    }
+
+    /// Whether only HTTP/1 can carry the `Host` of this request.
+    ///
+    /// HTTP/2 names the server once, in a field that the HTTP library fills from the
+    /// URL. Servers refuse a `Host` that says something else.
+    pub(super) fn needs_http1(&self) -> bool {
+        self.headers.contains_key(reqwest::header::HOST)
     }
 }
 
@@ -93,15 +104,23 @@ impl ProxyEngine {
         let destination = request.destination.take();
         sanitize_forwarded_request_headers(&mut request.headers);
         let path = upstream_path(&request.uri);
-        let mut url = target_url(
-            destination.as_deref(),
-            &request.host,
-            &path,
-            &mut request.headers,
-        );
+        let (asked_for, _) = split_origin(&request.uri);
+        let origin = match destination.as_deref() {
+            Some(destination) => destination_origin(destination),
+            None => format!("http://{}", request.host),
+        };
+        // Clients may call a server by another name. One that a rule chose is called
+        // by its own.
+        let is_rerouted = destination.is_some() && origin != asked_for;
+        if is_rerouted && let Some(host) = host_header(&origin) {
+            request.headers.insert("host", host);
+        } else if !request.headers.contains_key("host") {
+            request.headers.insert("host", request.host.clone());
+        }
+        let mut url = format!("{origin}{path}");
         self.keep_proxy_credentials_private(&url, &mut request.headers)
             .await;
-        let mut headers = upstream_headers(&request.headers);
+        let mut headers = upstream_headers(&request.headers, &url);
         let bad_gateway = |message| (StatusCode::BAD_GATEWAY, message);
         let instead = self
             .apply_dns_override(&mut url, &mut headers)
@@ -168,8 +187,8 @@ impl ProxyEngine {
         if let Ok(mut parsed) = reqwest::Url::parse(url)
             && parsed.domain().is_none()
         {
-            if let Ok(host) = parsed.authority().parse() {
-                headers.insert(reqwest::header::HOST, host);
+            if let Some(Ok(host)) = host_header(url).map(|host| host.parse()) {
+                headers.entry(reqwest::header::HOST).or_insert(host);
             }
             if parsed.set_ip_host(address).is_ok() {
                 *url = parsed.into();

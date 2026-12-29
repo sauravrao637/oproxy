@@ -82,7 +82,12 @@ fn expected(attempt: &Attempt, policy: Policy, lan: &str) -> Answer {
         Way::Tunnel(_) if attempt.client == Client::Remote => return Answer::Hidden,
         _ => attempt.client,
     };
-    let names_oproxy = match &attempt.host.to_ascii_lowercase()[..] {
+    let name = match attempt.way {
+        // The URL decides if the header says something else.
+        Way::Forwarded => &attempt.target,
+        _ => &attempt.host,
+    };
+    let names_oproxy = match &name.to_ascii_lowercase()[..] {
         "localhost" | "127.0.0.1" | "0.0.0.0" => true,
         host => host == lan && is_remote_admin,
     };

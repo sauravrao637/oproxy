@@ -4,7 +4,7 @@
 //! that module focused on request handling.
 
 use crate::core::forward::{ApplicationProtocol, BodyMode};
-use crate::middleware::{header_value, remove_header, split_origin};
+use crate::middleware::{header_value, is_grpc, remove_header, split_origin};
 
 pub fn is_binary_content_type(ct: &str) -> bool {
     let ct = ct.split(';').next().unwrap_or("").trim();
@@ -185,43 +185,52 @@ pub(super) fn upstream_path(uri: &str) -> String {
     }
 }
 
-pub(super) fn target_url(
-    destination: Option<&str>,
-    request_host: &str,
-    path: &str,
-    headers: &mut crate::middleware::HeaderMap,
-) -> String {
-    let Some(destination) = destination else {
-        return format!("http://{request_host}{path}");
-    };
-
+/// Makes a destination, which may be a bare host, the start of a URL.
+pub(super) fn destination_origin(destination: &str) -> String {
     let destination = destination.trim_end_matches('/');
-    let base = if destination.starts_with("http://") || destination.starts_with("https://") {
+    if destination.starts_with("http://") || destination.starts_with("https://") {
         destination.to_string()
     } else {
         format!("http://{destination}")
-    };
-
-    if let Ok(url) = reqwest::Url::parse(&base)
-        && let Some(host) = url.host_str()
-    {
-        let host = url
-            .port()
-            .map(|port| format!("{host}:{port}"))
-            .unwrap_or_else(|| host.to_string());
-        headers.insert("host".to_string(), host);
     }
-
-    format!("{base}{path}")
 }
 
+/// The host of a URL as a `Host` header names it.
+pub(super) fn host_header(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+/// The headers for a request to `url`.
 pub(super) fn upstream_headers(
     headers: &crate::middleware::HeaderMap,
+    url: &str,
 ) -> reqwest::header::HeaderMap {
     let mut upstream = headers.to_http();
-    upstream.remove(reqwest::header::HOST);
     upstream.remove(reqwest::header::CONTENT_LENGTH);
+    // Keeps a `Host` only where it matters: see `PreparedUpstream::needs_http1`. gRPC
+    // cannot do without HTTP/2.
+    let is_implied = || {
+        headers
+            .get("host")
+            .is_some_and(|host| names_server_of(host, url))
+    };
+    if url.starts_with("https://") && (is_grpc(headers) || is_implied()) {
+        upstream.remove(reqwest::header::HOST);
+    }
     upstream
+}
+
+fn names_server_of(host: &str, url: &str) -> bool {
+    let server = |url: &str| {
+        let url = reqwest::Url::parse(url).ok()?;
+        Some((url.host_str()?.to_string(), url.port_or_known_default()))
+    };
+    server(&format!("https://{host}/")).is_some_and(|named| Some(named) == server(url))
 }
 
 #[cfg(test)]

@@ -12,8 +12,8 @@ pub(crate) struct ClientSet {
     /// Waits as long as the client does. For proxied requests, such as large
     /// downloads and event streams.
     pub(crate) streaming: Client,
-    /// Speaks HTTP/1.1 alone, which WebSockets start with.
-    pub(crate) upgrading: Client,
+    /// Speaks HTTP/1.1 alone, and waits as long. WebSockets start with it.
+    pub(crate) http1: Client,
 }
 
 /// Settings that stay the same while oproxy runs.
@@ -137,7 +137,7 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
     ClientSet {
         timed: finish(builder(&["h2", "http/1.1"]).timeout(settings.timeout)),
         streaming: finish(builder(&["h2", "http/1.1"])),
-        upgrading: finish(builder(&["http/1.1"]).http1_only()),
+        http1: finish(builder(&["http/1.1"]).http1_only()),
     }
 }
 

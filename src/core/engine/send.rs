@@ -57,11 +57,12 @@ impl ProxyEngine {
     ) -> Result<UpstreamReply, Ended> {
         debug!(url = %loggable_url(&upstream.url), "Forwarding request");
         let ClientSet {
-            timed, streaming, ..
+            streaming, http1, ..
         } = self.clients_for(&upstream).await;
-        let client = match patience {
-            Patience::Unlimited => streaming,
-            Patience::Until(_) => timed,
+        let client = if upstream.needs_http1() {
+            http1
+        } else {
+            streaming
         };
         let mut request = client
             .request(upstream.method, &upstream.url)

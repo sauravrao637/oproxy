@@ -155,7 +155,7 @@ async fn assert_intercepted_tls(
         engine.clients.write().await.default = clients::ClientSet {
             timed: client.clone(),
             streaming: client.clone(),
-            upgrading: client,
+            http1: client,
         };
     }
 

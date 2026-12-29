@@ -47,6 +47,8 @@ const HELD_AT_MOST: usize = 20_000;
 
 #[derive(Clone, Debug)]
 struct Exchange {
+    /// Names another server than the one that the request goes to.
+    host: Option<String>,
     request: Message,
     request_framing: Framing,
     reply: Message,
@@ -246,9 +248,12 @@ fn reply() -> impl Strategy<Value = (Message, Framing)> {
         )
 }
 
-fn exchange() -> impl Strategy<Value = Exchange> {
-    (request(), reply()).prop_map(
-        |((request, request_framing), (reply, reply_framing))| Exchange {
+fn exchange(oproxy: &str) -> impl Strategy<Value = Exchange> {
+    let others = ["elsewhere.example", "elsewhere.example:81", oproxy].map(str::to_string);
+    let host = option::weighted(0.3, select(others.to_vec()));
+    (host, request(), reply()).prop_map(
+        |(host, (request, request_framing), (reply, reply_framing))| Exchange {
+            host,
             request,
             request_framing,
             reply,
@@ -351,7 +356,8 @@ impl Client {
 
     async fn send(&self, exchange: &Exchange, route: &Route, server: &str) -> Message {
         let mut request = exchange.request.clone();
-        let host = ("Host".to_string(), server.as_bytes().to_vec());
+        let host = exchange.host.as_deref().unwrap_or(server);
+        let host = ("Host".to_string(), host.as_bytes().to_vec());
         request.headers.insert(0, host);
         let Route::Proxy(proxy) = route else {
             let stream = TcpStream::connect(server).await.unwrap();
@@ -416,20 +422,21 @@ fn assert_transparent(tls: bool) {
     });
     let root = directory.join("certs/root.crt");
     let client = Client::new(tls.then_some(root.as_path()));
-    let route = Route::Proxy(app.base.trim_start_matches("http://").to_string());
+    let oproxy = app.base.trim_start_matches("http://");
+    let route = Route::Proxy(oproxy.to_string());
 
     let config = Config {
         failure_persistence: None,
         ..Config::default()
     };
-    let result = TestRunner::new(config).run(&exchange(), |exchange| {
+    let result = TestRunner::new(config).run(&exchange(oproxy), |exchange| {
         runtime.block_on(async {
             let direct = observe(&exchange, &client, &Route::Direct, &plain).await;
             let proxied = observe(&exchange, &client, &route, &origin).await;
             // The two servers differ only in their address.
             let direct = direct.map(|mut message| {
                 for (name, value) in &mut message.headers {
-                    if name == "host" {
+                    if name == "host" && exchange.host.is_none() {
                         *value = origin.address.as_bytes().to_vec();
                     }
                 }

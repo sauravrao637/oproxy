@@ -65,12 +65,15 @@ impl ProxyEngine {
         mitm_destination: Option<String>,
     ) -> RequestContext {
         let uri = request.uri();
-        // HTTP/2 and HTTP/3 name the server in the URI, not in a `Host` header.
-        let host = request
-            .headers()
-            .get("host")
-            .and_then(|host| host.to_str().ok())
-            .or_else(|| Some(uri.authority()?.as_str()))
+        // A `Host` header may name another server than the URL, which decides.
+        let tunnel = mitm_destination
+            .as_deref()
+            .and_then(|origin| origin.split_once("://"));
+        let host = uri
+            .authority()
+            .map(|authority| without_credentials(authority.as_str()))
+            .or_else(|| request.headers().get("host")?.to_str().ok())
+            .or_else(|| Some(tunnel?.1))
             .unwrap_or("unknown")
             .to_string();
         let method = request.method();
@@ -132,6 +135,10 @@ fn secure_origin(uri: &axum::http::Uri) -> Option<String> {
     let secure = uri.scheme() == Some(&axum::http::uri::Scheme::HTTPS);
     let authority = uri.authority().filter(|_| secure)?;
     Some(format!("https://{authority}"))
+}
+
+fn without_credentials(authority: &str) -> &str {
+    authority.rsplit('@').next().unwrap_or(authority)
 }
 
 fn is_length_limit(error: &axum::Error) -> bool {

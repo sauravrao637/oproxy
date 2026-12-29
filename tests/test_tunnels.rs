@@ -10,13 +10,20 @@ mod tunnels;
 
 use application::Application;
 use futures_util::{SinkExt, StreamExt};
+use hyper::{Request, Response, body::Incoming};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto,
+};
 use reqwest::Method;
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite;
 use tunnels::Via;
 
@@ -364,6 +371,64 @@ async fn https_without_a_tunnel_stays_https() {
     assert!(reply.ends_with("ok"), "{reply}");
     let uri = &proxy.session().await["request"]["uri"];
     assert_eq!(uri, &format!("https://127.0.0.1:{port}/a"));
+}
+
+/// HTTP/2 cannot say that a request to one server is for another, so it takes HTTP/1.
+#[tokio::test]
+async fn servers_hear_the_name_that_http2_clients_call_them() {
+    let acceptor = with_http2(tls::self_signed());
+    let port = server(move |stream| {
+        let acceptor = acceptor.clone();
+        async move {
+            let stream = TokioIo::new(acceptor.accept(stream).await.unwrap());
+            let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+                let named = request
+                    .headers()
+                    .get("host")
+                    .map(|host| host.to_str().unwrap());
+                let name = request.uri().authority().map(|name| name.as_str());
+                assert!(name.is_none() || named.is_none(), "{request:?}");
+                let version = request.version();
+                let told = format!("{version:?} {}", name.or(named).unwrap());
+                Ok::<_, std::convert::Infallible>(Response::new(told))
+            });
+            let server = auto::Builder::new(TokioExecutor::new());
+            let _ = server.serve_connection(stream, service).await;
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let mut roots = rustls::RootCertStore::empty();
+    let root = CertificateDer::from_pem_file(proxy.directory.join("certs/root.crt")).unwrap();
+    roots.add(root).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+
+    let server = format!("127.0.0.1:{port}");
+    for (name, version) in [(&server[..], "HTTP/2.0"), ("elsewhere.example", "HTTP/1.1")] {
+        let tunnel = proxy.tunnel(Via::Connect, port).await.unwrap();
+        let server_name = ServerName::try_from("127.0.0.1").unwrap();
+        let stream = connector.connect(server_name, tunnel).await.unwrap();
+        let (mut client, connection) = h2::client::handshake(stream).await.unwrap();
+        tokio::spawn(connection);
+        let request = Request::get(format!("https://{name}/")).body(()).unwrap();
+        let (reply, _) = client.send_request(request, true).unwrap();
+        let mut body = reply.await.unwrap().into_body();
+        let told = body.data().await.unwrap().unwrap();
+        assert_eq!(told, format!("{version} {name}"));
+    }
+}
+
+fn with_http2(acceptor: TlsAcceptor) -> TlsAcceptor {
+    let mut config = (**acceptor.config()).clone();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(config))
 }
 
 #[tokio::test]

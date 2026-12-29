@@ -42,7 +42,7 @@ impl ProxyEngine {
         });
         self.keep_proxy_credentials_private(&url, &mut headers)
             .await;
-        let mut headers = wire::upstream_headers(&headers);
+        let mut headers = wire::upstream_headers(&headers, &url);
         let instead = self
             .apply_dns_override(&mut url, &mut headers)
             .await
@@ -61,7 +61,7 @@ impl ProxyEngine {
         let reply = self
             .clients_for(&upstream)
             .await
-            .upgrading
+            .http1
             .get(&upstream.url)
             .headers(upstream.headers)
             .header(CONNECTION, "Upgrade")
