@@ -92,8 +92,9 @@ async fn reply(stream: &mut BufReader<TcpStream>, path: &str, taken: &AtomicUsiz
             stream.write_all(half.as_bytes()).await.ok()?;
             return None;
         }
-        "/gzip-coded" => {
-            let coded = "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+        path if path.starts_with("/coded/") => {
+            let coding = path.trim_start_matches("/coded/").replace('+', ", ");
+            let coded = format!("HTTP/1.1 200 OK\r\ntransfer-encoding: {coding}\r\n\r\n0\r\n\r\n");
             stream.write_all(coded.as_bytes()).await.ok()?;
         }
         "/many-headers" => {
@@ -252,16 +253,23 @@ async fn messages_may_have_many_headers() {
 #[tokio::test]
 async fn unknown_transfer_codings_are_refused() {
     let proxy = Proxy::start(json!({})).await;
-    let mut client = proxy.request("/gzip-coded").await;
-    let reply = read(&mut client).await.unwrap();
-    assert!(reply.start.contains("502"), "{reply:?}");
+    for coding in [
+        "gzip+chunked",
+        "GZIP+Chunked",
+        "identity+chunked",
+        "x-new+gzip+chunked",
+    ] {
+        let mut client = proxy.request(&format!("/coded/{coding}")).await;
+        let reply = read(&mut client).await.unwrap();
+        assert!(reply.start.contains("502"), "{coding}: {reply:?}");
 
-    let coded = "transfer-encoding: gzip, chunked\r\n";
-    let request = proxy.head("POST", "/", coded) + "0\r\n\r\n";
-    let mut client = proxy.connect().await;
-    client.write_all(request.as_bytes()).await.unwrap();
-    let reply = read(&mut client).await.unwrap();
-    assert!(reply.start.contains("501"), "{reply:?}");
+        let header = format!("transfer-encoding: {}\r\n", coding.replace('+', ", "));
+        let request = proxy.head("POST", "/", &header) + "0\r\n\r\n";
+        let mut client = proxy.connect().await;
+        client.write_all(request.as_bytes()).await.unwrap();
+        let reply = read(&mut client).await.unwrap();
+        assert!(reply.start.contains("501"), "{coding}: {reply:?}");
+    }
 }
 
 #[tokio::test]

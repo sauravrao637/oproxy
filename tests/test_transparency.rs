@@ -111,9 +111,16 @@ fn headers() -> impl Strategy<Value = Vec<(String, Vec<u8>)>> {
     let name = prop_oneof![known.prop_map(str::to_string), "x-[a-zA-Z0-9_.!~-]{1,12}"];
     // Printable text, and the bytes above it that old servers send.
     let byte = prop_oneof![9 => 0x20..=0x7e_u8, 1 => 0x80..=0xff_u8];
-    let value = vec(byte, 0..40).prop_map(|value| value.trim_ascii().to_vec());
+    let value = |size| vec(byte.clone(), size).prop_map(|value| value.trim_ascii().to_vec());
+    let header = (
+        name,
+        prop_oneof![9 => value(0..40), 1 => value(1_000..9_000)],
+    );
+    let short = (header.0.clone(), value(0..40));
+    // HTTP libraries take 100 by default, and servers send more.
+    let headers = prop_oneof![9 => vec(header, 0..8), 1 => vec(short, 90..900)];
     let connection = option::weighted(0.2, Just(()));
-    (vec((name, value), 0..8), connection).prop_map(|(mut headers, connection)| {
+    (headers, connection).prop_map(|(mut headers, connection)| {
         if connection.is_some() {
             headers.extend([
                 ("Connection".into(), b"keep-alive, X-This-Hop".to_vec()),
@@ -185,15 +192,24 @@ fn reply() -> impl Strategy<Value = (Message, Framing)> {
         "text/event-stream",
         "text/html; charset=latin1",
     ]);
+    // Servers also send bodies that are not what the header says.
+    let encoding = select(vec![
+        ("gzip", true),
+        ("gzip", false),
+        ("br", false),
+        ("deflate, gzip", false),
+        ("unknown", false),
+    ]);
     (
         status,
         headers(),
         option::of(mime),
-        option::weighted(0.3, Just(())),
+        option::weighted(0.4, encoding),
+        option::weighted(0.1, Just(Framing::UntilClose)),
         body(),
     )
         .prop_map(
-            |(status, mut headers, mime, gzip, (mut framing, mut body))| {
+            |(status, mut headers, mime, encoding, until_close, (mut framing, mut body))| {
                 headers.push(("Date".into(), b"Tue, 29 Dec 2026 00:00:00 GMT".into()));
                 headers.extend(mime.map(|mime| ("Content-Type".into(), mime.into())));
                 if status.starts_with("204") || status.starts_with("304") {
@@ -201,13 +217,25 @@ fn reply() -> impl Strategy<Value = (Message, Framing)> {
                 } else if framing == Framing::None {
                     framing = Framing::Length;
                 }
-                if gzip.is_some() && !body.is_empty() {
-                    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-                    encoder.write_all(&body).unwrap();
-                    body = encoder.finish().unwrap();
-                    headers.push(("Content-Encoding".into(), b"gzip".into()));
+                if framing != Framing::None {
+                    framing = until_close.unwrap_or(framing);
                 }
-                let start = format!("HTTP/1.1 {status}");
+                if let Some((encoding, is_true)) = encoding
+                    && !body.is_empty()
+                {
+                    if is_true {
+                        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                        encoder.write_all(&body).unwrap();
+                        body = encoder.finish().unwrap();
+                    }
+                    headers.push(("Content-Encoding".into(), encoding.into()));
+                }
+                let version = if framing == Framing::UntilClose {
+                    "1.0"
+                } else {
+                    "1.1"
+                };
+                let start = format!("HTTP/{version} {status}");
                 let message = Message {
                     start,
                     headers,
@@ -273,12 +301,17 @@ impl Origin {
         while let Some(request) = Message::read(&mut stream, |_| false).await {
             let is_head = request.start.starts_with("HEAD ");
             let mut reply = reply.lock().unwrap().clone();
+            let is_last = reply.starts_with(b"HTTP/1.0 ");
             if is_head {
                 let end = reply.windows(4).position(|four| four == b"\r\n\r\n");
                 reply.truncate(end.unwrap() + 4);
             }
             *received.lock().unwrap() = Some(request);
             if stream.write_all(&reply).await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+            if is_last {
+                let _ = stream.shutdown().await;
                 return;
             }
         }

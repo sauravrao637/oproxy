@@ -9,8 +9,10 @@ pub enum Framing {
     /// It says nothing, so there is no body.
     None,
     Length,
-    /// Chunks of this many bytes.
+    /// Chunks of this many bytes, the first with an extension that nobody knows.
     Chunked(usize),
+    /// The reply ends when the server hangs up.
+    UntilClose,
 }
 
 #[derive(Clone, PartialEq)]
@@ -29,14 +31,16 @@ impl Message {
         }
         match framing {
             Framing::None => out.extend(b"\r\n"),
+            Framing::UntilClose => out.extend([b"\r\n", &self.body[..]].concat()),
             Framing::Length => {
                 out.extend(format!("content-length: {}\r\n\r\n", self.body.len()).bytes());
                 out.extend(&self.body);
             }
             Framing::Chunked(size) => {
                 out.extend(b"transfer-encoding: chunked\r\n\r\n");
-                for chunk in self.body.chunks(size) {
-                    out.extend(format!("{:x}\r\n", chunk.len()).bytes());
+                for (n, chunk) in self.body.chunks(size).enumerate() {
+                    let extension = if n == 0 { ";of=no-interest" } else { "" };
+                    out.extend(format!("{:x}{extension}\r\n", chunk.len()).bytes());
                     out.extend([chunk, b"\r\n"].concat());
                 }
                 out.extend(b"0\r\n\r\n");
@@ -73,7 +77,8 @@ impl Message {
         if message.header("transfer-encoding").is_some() {
             loop {
                 let size = String::from_utf8(read_line(stream).await?).unwrap();
-                let size = usize::from_str_radix(&size, 16).unwrap();
+                let size = size.split(';').next().unwrap();
+                let size = usize::from_str_radix(size, 16).unwrap();
                 let mut chunk = vec![0; size];
                 stream.read_exact(&mut chunk).await.ok()?;
                 message.body.extend(chunk);
@@ -87,6 +92,8 @@ impl Message {
             let length = std::str::from_utf8(length).unwrap().parse().unwrap();
             message.body.resize(length, 0);
             stream.read_exact(&mut message.body).await.ok()?;
+        } else if message.start.starts_with("HTTP/") {
+            stream.read_to_end(&mut message.body).await.ok()?;
         }
         Some(message)
     }
