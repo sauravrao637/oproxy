@@ -730,6 +730,9 @@ function App() {
   const [rulesTab, setRulesTab] = React.useState(null);
   React.useEffect(() => { if (activeRail !== 'rules') setRulesTab(null); }, [activeRail]);
   const [assistantOpen, setAssistantOpen] = React.useState(false);
+  // Once opened, the panel is only hidden, which keeps the chat and what waits for approval.
+  const assistantUsed = React.useRef(false);
+  assistantUsed.current ||= assistantOpen;
   const [assistantAttachment, setAssistantAttachment] = React.useState(null);
   const [regexMode, setRegexMode] = React.useState(false);
   const [showShortcuts, setShowShortcuts] = React.useState(false);
@@ -1661,11 +1664,12 @@ function App() {
 
       <StatusBar overview={sessionMeta.overview} liveRefresh={liveRefresh} sseConnected={sseConnected} t={t} runtime={runtime} setActiveRail={setActiveRail} openThrottling={() => { setActiveRail('rules'); setRulesTab({ tab: 'throttle' }); }} />
 
-      {assistantOpen && (
-        <div className="assistant-drawer-backdrop" onMouseDown={() => setAssistantOpen(false)}>
+      {assistantUsed.current && (
+        <div className="assistant-drawer-backdrop" hidden={!assistantOpen} onMouseDown={() => setAssistantOpen(false)}>
           <div className="assistant-drawer" role="dialog" aria-label="Assistant" onMouseDown={e => e.stopPropagation()}>
             <AssistantSurface
               mode="drawer"
+              open={assistantOpen}
               attachment={assistantAttachment}
               onClose={() => setAssistantOpen(false)}
               onRefresh={() => loadSessions()}

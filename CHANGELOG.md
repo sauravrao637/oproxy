@@ -52,6 +52,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Variables may have dashes in their names or be empty, and unknown ones are pointed out.
   - Replies show images and text in any charset, and their size in bytes. `POST /admin/forward`
     returns `body_encoding` and `size` in place of `is_binary`.
+- Assistant
+  - Claude models work. They refuse requests that set a `temperature`, which is no longer sent.
+  - Closing the panel keeps the chat and the changes that wait for approval.
+  - Errors of the provider show once and readable, and no longer cover the Send button. The API
+    reports them with status 502.
+  - The chat follows new messages. Enter sends, and Shift+Enter starts a new line.
+  - A secret in a message is hidden without hiding the rest of the message.
+  - Asking for latency no longer switches on a saved bandwidth limit, and the reverse.
+  - DNS overrides may point to host names, Map Remote rules need no source host, and header
+    values may be numbers or `true`. Cards show the address of DNS overrides.
+  - Providers at `[::1]` need no API key.
 - Rules
   - Conditions on the protocol and the body look at replies as well, so `SSE`, `Binary` and `Stream`
     match. GraphQL calls sent as JSON count as GraphQL and as JSON, and `HTTP` covers all but gRPC.

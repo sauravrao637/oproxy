@@ -2953,6 +2953,7 @@ kbd {
   background: rgba(0,0,0,.34);
   backdrop-filter: blur(2px);
 }
+.assistant-drawer-backdrop[hidden] { display: none; }
 .assistant-drawer {
   width: min(920px, calc(100vw - 28px));
   height: calc(100vh - 28px);
@@ -2979,6 +2980,7 @@ kbd {
     radial-gradient(circle at 12% 0%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 38%),
     var(--surface);
 }
+.assistant-drawer-actions { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .assistant-drawer-head h2 {
   margin: 0;
   font-size: 18px;
@@ -3138,10 +3140,11 @@ kbd {
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
   color: var(--text-hi);
 }
+.assistant-msg.failed .assistant-bubble { border-color: color-mix(in srgb, var(--c-5xx) 45%, var(--border)); }
 .assistant-input {
   display: grid;
   grid-template-columns: 1fr auto;
-  gap: 10px;
+  gap: 6px 10px;
   padding: 12px;
   border-top: 1px solid var(--border);
   background: var(--surface);
@@ -3184,6 +3187,7 @@ kbd {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   color: var(--text-hi);
 }
+.assistant-input small { grid-column: 1 / -1; color: var(--text-low); font-size: 11px; }
 .assistant-input textarea {
   min-height: 58px;
   max-height: 160px;
