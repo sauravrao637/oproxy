@@ -56,13 +56,7 @@ struct Exchange {
 /// The message as a proxy may pass it on. Everything else must stay the same.
 fn as_forwarded(mut message: Message) -> Message {
     // Some headers are about one connection, not about the message.
-    const PER_CONNECTION: [&str; 5] = [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "transfer-encoding",
-        NAMED_BY_CONNECTION,
-    ];
+    const PER_CONNECTION: [&str; 3] = ["connection", "proxy-connection", "transfer-encoding"];
     for (name, _) in &mut message.headers {
         name.make_ascii_lowercase();
     }
@@ -406,6 +400,10 @@ fn assert_transparent(tls: bool) {
                         *value = origin.address.as_bytes().to_vec();
                     }
                 }
+                // A proxy must drop these, so they stay in what it passed on.
+                message
+                    .headers
+                    .retain(|(name, _)| !["keep-alive", NAMED_BY_CONNECTION].contains(&&name[..]));
                 message
             });
             for (side, [direct, proxied]) in ["request", "reply"]

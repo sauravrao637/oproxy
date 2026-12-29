@@ -121,7 +121,9 @@ def recorded(proxy, url):
 def check(name, command, proxy, ports):
     environment = {
         **os.environ,
-        "http_proxy": proxy.url, "https_proxy": proxy.url, "NODE_USE_ENV_PROXY": "1",
+        # Some clients read one spelling, and Go prefers the upper case.
+        **dict.fromkeys(("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"), proxy.url),
+        "NODE_USE_ENV_PROXY": "1",
         "CURL_CA_BUNDLE": str(proxy.ca_path), "REQUESTS_CA_BUNDLE": str(proxy.ca_path),
         "SSL_CERT_FILE": str(proxy.ca_path), "NODE_EXTRA_CA_CERTS": str(proxy.ca_path),
     }

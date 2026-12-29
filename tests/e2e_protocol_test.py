@@ -532,21 +532,24 @@ def _run_socks5_cases(host, port, base_url, admin_token):
         from fixtures.socks_checks import wait_tunnel_capture
         from uuid import uuid4
         # A fresh destination distinguishes this tunnel from prior captures.
-        marker = uuid4().bytes
+        # Not HTTP or TLS, so oproxy cannot read it.
+        message = b"\0" + uuid4().bytes
         origin = socket.create_server(("127.0.0.1", 0))
+        origin.settimeout(5)
         port = origin.getsockname()[1]
 
         def echo():
             with origin.accept()[0] as peer:
-                peer.sendall(peer.recv(4096))
+                peer.settimeout(5)
+                peer.sendall(peer.makefile("rb").read(len(message)))
 
         worker = threading.Thread(target=echo, daemon=True)
         worker.start()
         try:
             with socks5_connect_raw("127.0.0.1", port) as sock:
-                # Not HTTP or TLS, so oproxy cannot read it.
-                sock.sendall(b"\0" + marker)
-                assert sock.recv(4096) == b"\0" + marker
+                sock.settimeout(5)
+                sock.sendall(message)
+                assert sock.makefile("rb").read(len(message)) == message
             def capture_api(method, path):
                 headers = {"x-oproxy-admin-token": admin_token} if admin_token else {}
                 return requests.request(method, base_url + path, headers=headers, timeout=10)

@@ -21,13 +21,21 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Tunnel mocks apply to `CONNECT`, and tunnel breakpoints hold connections.
 - WebSockets that do not open are recorded with the server's reply or the reason, and `wss://`
   servers are trusted like any other, which includes `OPROXY_INSECURE_UPSTREAM`.
+- A client that says nothing hears when the server cannot be reached or hangs up. Slow clients
+  no longer cause a second connection, and requests that arrive in pieces are read.
+- A shutdown no longer waits for tunnels that are still opening.
+- `Proxy-Authorization` no longer reaches servers, also when an imported session is replayed.
+- A DNS override for an IP address keeps that address in the certificate check.
+- A rule that sets a wrong `Content-Length` no longer breaks the reply.
+- When rules change the reply to a failed request, the client gets what the session shows.
 - A client that rejects oproxy's certificate shows up as a failed session.
 - Requests to `https://` servers over HTTP/3 reach them over TLS.
 - New clients are no longer refused while idle connections could make room, which happened when
   many connected at once.
 - A request whose client gives up at a breakpoint no longer stays on hold.
 - gRPC clients accept mocked replies with messages. The status now follows them in the trailers.
-- Editing a mock keeps all of its headers, frames, messages, delays and binary payloads.
+- Editing a mock keeps all of its headers, frames, messages, delays and binary payloads. A header
+  such as `Set-Cookie` may repeat, and messages may be large.
 - Output and errors of Lua scripts show up below the script, and code that is not saved yet
   is kept while you look at another script or page.
 - Dialogs ask before Esc or a click beside them discards what you typed, and stay open when
@@ -42,7 +50,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - The search finds methods, statuses and tags, knows `status:4xx`, ignores case, and says
     when a regex is not valid. Regexes search everything that words do.
   - Columns sort by what they show, now also App, Source and TLS. The newest sessions come first.
-  - Closed details stay closed, and the structure view works with the keyboard.
+  - Closed details stay closed, and open ones follow every change. The structure view works with
+    the keyboard.
+  - With more sessions than the list shows, sorting covers all of them.
 - Compose
   - Open tabs stay open while you use other pages, and closing one with changes asks first.
     A request that is waiting can be cancelled, and collections can be imported.
@@ -58,7 +68,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Errors of the provider show once and readable, and no longer cover the Send button. The API
     reports them with status 502.
   - The chat follows new messages. Enter sends, and Shift+Enter starts a new line.
-  - A secret in a message is hidden without hiding the rest of the message.
+  - A secret in a message is hidden without hiding the rest of the message, and a change that
+    would save the hidden text in place of the secret is refused.
   - Asking for latency no longer switches on a saved bandwidth limit, and the reverse.
   - DNS overrides may point to host names, Map Remote rules need no source host, and header
     values may be numbers or `true`. Cards show the address of DNS overrides.
@@ -68,12 +79,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     match. GraphQL calls sent as JSON count as GraphQL and as JSON, and `HTTP` covers all but gRPC.
     Requests from Compose are recognised the same way.
   - `Set query param` encodes `&`, `=`, `#`, `+` and spaces. `Replace body` works in texts with
-    other charsets than UTF-8.
+    other charsets than UTF-8, leaves all other bytes alone, and may look for bytes.
   - `Show disabled` works on every tab. Throttling is marked on only when it is applied, and
     choices that are not applied yet are kept.
 - Other pages
   - DNS overrides are checked: hosts are plain names, addresses are IP addresses or names. Adding
-    a host twice no longer replaces the first entry, and a host can be renamed.
+    a host twice no longer replaces the first entry, and a host can be renamed. Names may end in
+    a dot.
   - Globs in the capture filter work. An allowlist says what it leaves out, on its page and in the
     status bar, and the example host is gone, which could hide all traffic by accident.
   - Webhooks show when they were last called and what the receiver answered.
@@ -81,14 +93,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - The setup guide no longer sends other devices to an address where oproxy does not listen.
   - Addresses that oproxy does not have answer with 404, not with a proxy loop error.
   - The theme and other display options are remembered.
-  - Forms stay open when what they hold is refused.
+  - Forms stay open when what they hold is refused, and a double click saves once.
   - The UI fits tablets and phones.
 - Session details
   - Sizes are those of the body that is shown. Compression is listed with the size on the wire,
     and replies to `HEAD` count as empty.
   - Timings add up to the total. Time spent in rules and at breakpoints has its own bar.
   - gRPC calls that failed look failed, WebSockets show their size, duration and the time of each
-    frame, and GraphQL batches and the text of each query are shown.
+    frame, and GraphQL batches and the text of each query are shown. The operation that
+    `operationName` chooses is the one named.
   - `Show raw` applies to the open session only, and the redacted view writes `[redacted]` like
     exports do.
   - The client's address is no longer called the remote address.
@@ -96,11 +109,12 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   proxy would have looked for HTTP/3 at the site itself.
 - Pasted cURL commands keep `-u`, `-b`, `-G`, `--json`, `--url`, `--data-urlencode` and every
   `-d`. Commands copied from a browser for bash or the Windows prompt work too. What cannot be
-  imported, such as files, is named.
-- Copied cURL commands work for `HEAD`, compressed replies and brackets in the address, and
+  imported, such as files, is named. Headers given with `-H` win over those of other options.
+- Copied cURL commands work for `HEAD`, also with a body, compressed replies and brackets in the address, and
   copied websocat commands run.
 - Imported HAR files keep WebSocket messages, and requests a browser blocked are no longer
-  shown as pending. HAR exports include WebSocket messages.
+  shown as pending. HAR exports include WebSocket messages with their full size, and hide secrets
+  in them.
 - `Ctrl`+`1`–`9` opens the pages in the order of the menu.
 - With no rule in the way, traffic passes through unchanged:
   - Compressed replies reach the client as the server sent them. Sessions still show them decoded.
