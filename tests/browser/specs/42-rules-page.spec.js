@@ -90,4 +90,28 @@ test.describe('Rules page', () => {
       }).toBe(299);
     });
   });
+
+  test('the preview of a pattern heeds its flags', async ({ page }) => {
+    await gotoRail(page, 'Rules');
+    await page.getByRole('button', { name: 'Add rule' }).click();
+    await page.locator('select:has(option[value="regex"])').selectOption('regex');
+    const path = page.getByPlaceholder('/api/*');
+    await path.fill('(?i)^/API/1');
+    await expect(page.getByText('e.g. matches: /api/123')).toBeVisible();
+    await path.fill('(?x) ^/api');
+    await expect(page.getByText(/matches/)).toBeHidden();
+  });
+
+  test('a late failure of one page does not show on the next', async ({ page }) => {
+    let fail = () => {};
+    await page.route('**/admin/rule-sets', route => { fail = () => route.fulfill({ status: 500 }); });
+    await gotoRail(page, 'Rules');
+    await page.getByRole('button', { name: 'DNS Override', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'DNS Override' })).toBeVisible();
+    const failed = page.waitForResponse('**/admin/rule-sets');
+    fail();
+    await failed;
+    await page.waitForTimeout(200);
+    await expect(page.getByRole('alert')).toBeHidden();
+  });
 });

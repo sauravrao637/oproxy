@@ -426,8 +426,10 @@ function StructureView({ sessions, selectedId, onSelect, emptyState, sessionActi
     const hosts = new Map();
     for (const session of sessions) {
       const folder = '/' + (session.shownPath.split('/').find(Boolean) || '');
-      const folders = hosts.get(session.host) || new Map();
-      hosts.set(session.host, folders.set(folder, [...(folders.get(folder) || []), session]));
+      if (!hosts.has(session.host)) hosts.set(session.host, new Map());
+      const folders = hosts.get(session.host);
+      if (folders.has(folder)) folders.get(folder).push(session);
+      else folders.set(folder, [session]);
     }
     return hosts;
   }, [sessions]);

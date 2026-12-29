@@ -41,7 +41,7 @@ function textFromBase64(value) {
   }
 }
 
-const base64FromText = text => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+const base64FromText = text => btoa(Array.from(new TextEncoder().encode(text), byte => String.fromCharCode(byte)).join(''));
 
 const duration = value => Math.max(0, Math.round(Number(value) || 0));
 

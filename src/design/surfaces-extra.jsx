@@ -194,7 +194,15 @@ function LuaSurface() {
   React.useEffect(() => { load(); }, [load]);
 
   const change = async (script, part) => {
-    if (await send(`/${encodeURIComponent(script.id)}`, 'PUT', { ...script, ...part })) await load();
+    const saved = await send(`/${encodeURIComponent(script.id)}`, 'PUT', { ...script, ...part });
+    if (saved) await load();
+    return saved;
+  };
+  const saveCode = async () => {
+    const { id } = active;
+    const code = drafts[id];
+    if (!await change(active, { code })) return;
+    setDrafts(({ [id]: draft, ...others }) => (draft === undefined || draft === code ? others : { ...others, [id]: draft }));
   };
   const newScript = async () => {
     const name = await ask('Script name', `Script ${scripts.length + 1}`);
@@ -245,7 +253,7 @@ function LuaSurface() {
               <div className="spacer" />
               <button className="btn sm ghost" onClick={renameScript} aria-label={`Rename Lua script ${active.name}`}>Rename</button>
               <button className="btn sm ghost" onClick={deleteScript} aria-label={`Delete Lua script ${active.name}`}>Delete</button>
-              <button className="btn sm" disabled={!isChanged(active)} onClick={() => change(active, { code: drafts[active.id] })} aria-label={`Save Lua script ${active.name}`}>Save</button>
+              <button className="btn sm" disabled={!isChanged(active)} onClick={saveCode} aria-label={`Save Lua script ${active.name}`}>Save</button>
             </div>
             <div style={{ flex: 1, overflow: 'auto', background: 'var(--bg-deep)', padding: '12px 4px 12px 0' }}>
               <textarea
@@ -366,18 +374,22 @@ function DnsSurface() {
     await load();
   };
   const dnsDialog = async (title, old) => {
-    const saved = await formDialog(title, [
+    let added = null;
+    await formDialog(title, [
       { name: 'host', label: 'Hostname', value: old?.host, placeholder: 'api.example.com' },
       { name: 'ip', label: 'Address to use', value: old?.ip, placeholder: '127.0.0.1' },
     ], async ({ host, ip }) => {
       if (!host || !ip) throw new Error('Enter a hostname and the address to use for it');
       const name = host.toLowerCase();
       const known = await (await fetch('/admin/dns')).json();
-      if (name !== old?.host && name in known) throw new Error(`${name} already has an override`);
+      if (name !== old?.host && name !== added && Object.hasOwn(known, name)) throw new Error(`${name} already has an override`);
       await put(name, ip, old?.on ?? true);
-      if (old && name !== old.host) await remove(old.host);
+      // An earlier attempt may have added a name and then failed to remove the old one.
+      const replaced = [old?.host, added].filter(host => host && host !== name && Object.hasOwn(known, host));
+      added = name;
+      for (const host of replaced) await remove(host);
     });
-    if (saved) await load();
+    await load();
   };
   const deleteDns = async (d) => {
     await remove(d.host).catch(e => notifyError(e.message || e));

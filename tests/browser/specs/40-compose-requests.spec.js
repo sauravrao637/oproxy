@@ -181,6 +181,9 @@ test.describe('Compose requests', () => {
     expect(await copied()).toBe(`curl -X 'POST' 'http://a.test/'`);
     await page.getByLabel('Request method').selectOption('HEAD');
     expect(await copied()).toBe(`curl --head 'http://a.test/'`);
+    await page.getByRole('button', { name: 'raw', exact: true }).click();
+    await page.getByLabel('Request body', { exact: true }).fill('x');
+    expect(await copied()).toContain(`curl -X HEAD --ignore-content-length -H 'Connection: close'`);
   });
 
   test('exported collections can be imported again', async ({ page }) => {
@@ -202,5 +205,13 @@ test.describe('Compose requests', () => {
     await expect(page.locator('.cmp-resolved')).toContainText('http://a.test/saved');
     await page.getByLabel('Collections file').setInputFiles({ name: 'other.json', mimeType: 'application/json', buffer: Buffer.from('{}') });
     await expect(page.locator('.ui-toast')).toContainText('other.json cannot be imported');
+  });
+
+  test('files with broken frames and rows can be opened', async ({ page }) => {
+    const requests = [{ name: 'odd', kind: 'websocket', url: 'ws://a.test/', wsFrames: [null, { payload: 7 }], headers: [null] }, null];
+    const buffer = Buffer.from(JSON.stringify({ collections: [{ name: 'Bad', requests }, null], variables: [null] }));
+    await page.getByLabel('Collections file').setInputFiles({ name: 'bad.json', mimeType: 'application/json', buffer });
+    await page.locator('.cmp-req', { hasText: 'odd' }).click();
+    await expect(url(page)).toHaveValue('ws://a.test/');
   });
 });

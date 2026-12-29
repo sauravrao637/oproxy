@@ -69,11 +69,12 @@ test.describe('Session list', () => {
     await page.goto('/');
     await page.getByRole('button', { name: 'pending', exact: true }).click();
     await expect(page.locator('.list-panel .empty')).toBeVisible();
-    let answer = () => {};
-    await withServer((_, reply) => { answer = () => reply.end(); }, async port => {
+    let arrived;
+    const waiting = new Promise(resolve => { arrived = resolve; });
+    await withServer((_, reply) => arrived(reply), async port => {
       const sent = request.post('/admin/forward', { data: { method: 'GET', url: `http://127.0.0.1:${port}/`, headers: {}, body: '' } });
       await expect(rows(page)).toHaveCount(1);
-      answer();
+      (await waiting).end();
       await sent;
       await expect(rows(page)).toHaveCount(0);
     });
@@ -154,5 +155,44 @@ test.describe('Session list', () => {
     await tree.getByRole('treeitem', { name: /users/ }).focus();
     await page.keyboard.press('Enter');
     await expect(page.locator('.detail-tabs')).toBeVisible();
+  });
+
+  test('hosts can be focused however they are written', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://Api.Example.test/a', host: 'Api.Example.test' }, { id: 'b', uri: 'http://b.test/b', host: 'b.test' }]);
+    await page.goto('/');
+    await expect(rows(page)).toHaveCount(2);
+    await page.getByRole('button', { name: 'Open focus host menu' }).click();
+    await page.locator('.host-menu .item', { hasText: /api\.example/i }).click();
+    await expect(rows(page)).toHaveCount(1);
+  });
+
+  test('the server sorts, as the list may not hold everything', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/a' }]);
+    await page.goto('/');
+    await expect(rows(page)).toHaveCount(1);
+    const sorted = page.waitForRequest(/sort_key=ts&sort_dir=asc/);
+    await page.locator('thead th', { hasText: 'WHEN' }).click({ position: { x: 5, y: 5 } });
+    await sorted;
+  });
+
+  test('open details follow a change that makes the whole list load again', async ({ page, request }) => {
+    // As if older sessions had made room for new ones.
+    await page.route(/api\/sessions\?.*since=/, async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), total: 0 } });
+    });
+    let arrived;
+    const waiting = new Promise(resolve => { arrived = resolve; });
+    await withServer((_, reply) => arrived(reply), async port => {
+      const sent = request.post('/admin/forward', { data: { method: 'GET', url: `http://127.0.0.1:${port}/slow`, headers: {}, body: '' } });
+      const reply = await waiting;
+      await page.goto('/');
+      await rows(page).first().click();
+      await expect(page.locator('.detail-panel')).toContainText(/pending/i);
+      reply.end('finished');
+      await sent;
+      await expect(rows(page)).toContainText('200');
+      await expect(page.locator('.detail-panel')).not.toContainText(/pending/i);
+    });
   });
 });

@@ -215,4 +215,27 @@ test.describe('Mock rules', () => {
     await page.getByRole('button', { name: 'Discard' }).click();
     await expect(dialog).toBeHidden();
   });
+
+  test('headers may repeat, and large messages are encoded', async ({ page, request }) => {
+    const stored = async () => (await (await request.get('/admin/mock/rules')).json()).at(-1);
+    await page.getByRole('button', { name: /Add mock/ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add mock' });
+    await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('cookies');
+    await dialog.getByLabel(/headers/i).first().fill('Set-Cookie: a=1\nSet-Cookie: b=2');
+    await dialog.getByRole('button', { name: 'Save' }).dblclick();
+    await expect(dialog).toBeHidden();
+    expect((await stored()).responses[0].headers['set-cookie']).toEqual(['a=1', 'b=2']);
+    expect(await (await request.get('/admin/mock/rules')).json()).toHaveLength(1);
+
+    await clearMockRules(request);
+    const behavior = { type: 'grpc_script', messages: [{ compressed: false, payload_base64: 'aGVsbG8=', delay_ms: 0 }], trailers: {} };
+    await request.post('/admin/mock/rules', { data: { ...mockRule(), name: 'large', responses: [], behavior } });
+    await page.reload();
+    await page.locator('.rule-row', { hasText: 'large' }).getByRole('button', { name: /^Edit/ }).click();
+    const edit = page.getByRole('dialog');
+    await edit.locator('textarea').first().fill('x'.repeat(300_000));
+    await edit.getByRole('button', { name: 'Save' }).click();
+    await expect(edit).toBeHidden();
+    expect((await stored()).behavior.messages[0].payload_base64).toHaveLength(400_000);
+  });
 });

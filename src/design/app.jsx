@@ -680,8 +680,9 @@ function workspaceSnapshotFromState(workspace) {
 }
 
 /** The request for the sessions that match what the list is filtered by. */
-function sessionListUrl({ search, regexMode, methodFilter, statusFilter, hostFocus, hostFilter }, since) {
-  const params = new URLSearchParams({ limit: String(SESSION_LIST_LIMIT) });
+/** The server sorts too, as it holds more sessions than the list may show. */
+function sessionListUrl({ search, regexMode, methodFilter, statusFilter, hostFocus, hostFilter, sort }, since) {
+  const params = new URLSearchParams({ limit: String(SESSION_LIST_LIMIT), sort_key: sort.key, sort_dir: sort.dir });
   if (search.trim()) params.set('q', search);
   if (regexMode) params.set('regex', 'true');
   if (methodFilter.size > 0) params.set('methods', [...methodFilter].join(','));
@@ -763,7 +764,7 @@ function App() {
   const [detailVersion, setDetailVersion] = React.useState(0); // bumped to force detail re-fetch
   // Keep refs in sync on every render (standard "latest-value ref" pattern).
   sessionsRef.current = sessions;
-  viewRef.current = { search, regexMode, methodFilter, statusFilter, hostFocus, hostFilter };
+  viewRef.current = { search, regexMode, methodFilter, statusFilter, hostFocus, hostFilter, sort };
   selectedIdRef.current = selectedId;
 
   const applyWorkspaceState = React.useCallback((workspace) => {
@@ -851,13 +852,16 @@ function App() {
       const rows = new Map(sessionsRef.current.map(s => [s.id, s]));
       hidden.forEach(id => rows.delete(id));
       for (const ex of updated) rows.set(ex.id, adaptExchange(ex, (rows.get(ex.id)?.idx || rows.size + 1) - 1));
-      // The oldest sessions make room for new ones once oproxy holds enough.
-      if (rows.size > total) return void loadSessions();
-      sessionsRef.current = [...rows.values()].slice(-SESSION_LIST_LIMIT);
-      setSessions(sessionsRef.current);
       const changed = [...hidden, ...updated.map(ex => ex.id)];
       setDetailById(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => !changed.includes(id))));
       if (changed.includes(selectedIdRef.current)) setDetailVersion(v => v + 1);
+      // The oldest sessions make room for new ones once oproxy holds enough.
+      if (rows.size > total) return void loadSessions();
+      const all = [...rows.values()];
+      sessionsRef.current = all.length > SESSION_LIST_LIMIT
+        ? sortSessions(all, viewRef.current.sort).slice(0, SESSION_LIST_LIMIT)
+        : all;
+      setSessions(sessionsRef.current);
     };
     return listQueueRef.current = listQueueRef.current.then(update).catch(err => {
       console.warn('Incremental fetch failed, falling back to full reload', err);

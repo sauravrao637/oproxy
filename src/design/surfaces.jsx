@@ -20,6 +20,9 @@ const unanswered = new Map();
 const unansweredListeners = new Set();
 let unansweredReason = null;
 
+/** Counts the pages that were opened, to tell late answers to an earlier one. */
+let openedPages = 0;
+
 function noteAnswer(url, error) {
   if (error) unanswered.set(url, error);
   else unanswered.delete(url);
@@ -33,6 +36,7 @@ const useUnanswered = () => React.useSyncExternalStore(
 );
 
 async function fetchJson(url, fallback) {
+  const page = openedPages;
   try {
     // no-store: admin JSON has no Cache-Control, so without this the browser may
     // serve a stale cached response on the refetch right after a save/delete.
@@ -43,7 +47,7 @@ async function fetchJson(url, fallback) {
     noteAnswer(url);
     return data;
   } catch (error) {
-    noteAnswer(url, error.message || String(error));
+    if (page === openedPages) noteAnswer(url, error.message || String(error));
     return fallback;
   }
 }
@@ -95,6 +99,16 @@ function keepFocusInside(dialog, event) {
   (event.shiftKey ? items.at(-1) : items[0])?.focus();
 }
 
+/** Leaves out calls while an earlier one runs, as a double click makes them. */
+function oneAtATime(action) {
+  let running = false;
+  return async (...args) => {
+    if (running) return;
+    running = true;
+    try { await action(...args); } finally { running = false; }
+  };
+}
+
 /**
  * Shows a form over the page. Resolves to `read(form)` once submitted, or to
  * `dismissed`. `fields` is HTML, so callers escape what they put in it. The form
@@ -120,14 +134,14 @@ function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role 
     let edited = false;
     form.addEventListener('input', () => { edited = true; });
     const leave = async () => { if (await mayDiscard(edited)) close(dismissed); };
-    form.addEventListener('submit', async e => {
-      e.preventDefault();
+    const submitForm = oneAtATime(async () => {
       const result = read(form);
       try {
         await save?.(result);
         close(result);
       } catch (error) { notifyError(error.message || error); }
     });
+    form.addEventListener('submit', e => { e.preventDefault(); submitForm(); });
     overlay.querySelector('[data-cancel]').addEventListener('click', () => close(dismissed));
     overlay.addEventListener('click', e => { if (e.target === overlay) leave(); });
     overlay.addEventListener('keydown', e => {
@@ -207,8 +221,12 @@ function nonEmpty(v) {
 
 function SurfaceShell({ title, sub, tabs, activeTab, onTab, actions, children }) {
   const problem = useUnanswered();
-  // Another page may have left a failure behind.
-  React.useEffect(() => { [...unanswered.keys()].forEach(url => noteAnswer(url)); }, []);
+  // Another page may have left a failure behind. This comes before any request of
+  // this page, which effects make.
+  React.useLayoutEffect(() => {
+    openedPages += 1;
+    [...unanswered.keys()].forEach(url => noteAnswer(url));
+  }, []);
   return (
     <div className={'surface' + (problem ? ' unanswered' : '')}>
       <div className="surface-head">
@@ -316,6 +334,7 @@ function summarizeLocation(loc) {
 
 /** Without `onSave` the dialog only shows things, so its one button closes it. */
 function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, children }) {
+  const [saveOnce] = React.useState(() => oneAtATime(save => save()));
   const ref = React.useRef(null);
   // Read before `autoFocus` moves it.
   const opener = React.useRef(document.activeElement);
@@ -343,7 +362,7 @@ function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, childr
         <div style={{ flex: '0 1 auto', minHeight: 0, overflowY: 'auto' }}>{children}</div>
         <div className="ui-dialog-actions" style={{ flexShrink: 0 }}>
           <button className="btn ghost" onClick={onClose}>{onSave ? 'Cancel' : 'Close'}</button>
-          {onSave && <button className="btn primary" onClick={onSave}>{saveLabel}</button>}
+          {onSave && <button className="btn primary" onClick={() => saveOnce(onSave)}>{saveLabel}</button>}
         </div>
       </div>
     </div>
@@ -443,8 +462,10 @@ function patternExample(path, mode) {
   if (!path) return null;
   try {
     if (mode === 'regex') {
-      // Flags such as `(?i)` are valid for oproxy but not for browsers.
-      const re = new RegExp(path.replace(/^\(\?[imsUx]+\)/, ''));
+      // Browsers take flags such as `(?i)` separately, and do not know all of them.
+      const [, flags = '', pattern] = path.match(/^(?:\(\?([imsUx]+)\))?(.*)$/s);
+      if (/[Ux]/.test(flags)) return null;
+      const re = new RegExp(pattern, [...new Set(flags)].join(''));
       const samples = ['/api/123', '/api/users/456', '/api/v2/items'];
       const matches = samples.filter(s => re.test(s));
       return matches.length ? `e.g. matches: ${matches.join(', ')}` : 'no sample matches — check pattern';

@@ -52,6 +52,32 @@ test.describe('DNS Override page', () => {
     expect(overrides['one.test']).toBeUndefined();
     expect(overrides['two.test']).toEqual({ ip: '10.0.0.1', enabled: false });
   });
+
+  test('a rename that fails halfway can be tried again', async ({ page, request }) => {
+    await request.put('/admin/dns/one.test', { data: { ip: '10.0.0.1' } });
+    await gotoRail(page, 'DNS Override');
+    await page.getByRole('button', { name: 'Edit DNS override one.test' }).click();
+    await page.locator('[name="host"]').fill('two.test');
+    await page.route('**/admin/dns/one.test', route => (route.request().method() === 'DELETE' ? route.fulfill({ status: 500, body: 'disk full' }) : route.continue()));
+    await save(page);
+    await expect(page.getByText('disk full')).toBeVisible();
+    await page.unroute('**/admin/dns/one.test');
+    await save(page);
+    await expect(page.locator('[name="host"]')).toBeHidden();
+    const overrides = await (await request.get('/admin/dns')).json();
+    expect(overrides['one.test']).toBeUndefined();
+    expect(overrides['two.test']).toBe('10.0.0.1');
+  });
+
+  test('a host may have any name', async ({ page, request }) => {
+    await gotoRail(page, 'DNS Override');
+    await page.getByRole('button', { name: /Add override/ }).click();
+    await page.locator('[name="host"]').fill('constructor');
+    await page.locator('[name="ip"]').fill('10.0.0.1');
+    await save(page);
+    await expect(page.locator('[name="host"]')).toBeHidden();
+    expect((await request.delete('/admin/dns/constructor')).ok()).toBeTruthy();
+  });
 });
 
 test.describe('Capture Filter page', () => {

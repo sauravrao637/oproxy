@@ -74,4 +74,26 @@ test.describe('Scripts (Lua)', () => {
       for (const { id } of await created()) await request.delete(`/admin/scripts/${id}`);
     }
   });
+
+  test('saved code does not hide what others save later', async ({ page, request }) => {
+    const { id } = await (await request.post('/admin/scripts', { data: { id: '', name: 'shared', enabled: false, code: '-- start' } })).json();
+    const open = name => page.getByRole('button', { name, exact: true }).click();
+    try {
+      await page.goto('/');
+      await open('Lua Scripts');
+      await page.locator('.script-item', { hasText: 'shared' }).getByRole('button', { name: 'shared' }).last().click();
+      const code = page.getByLabel('Lua script code');
+      await code.fill('-- mine');
+      const save = page.getByRole('button', { name: 'Save Lua script shared' });
+      await save.click();
+      await expect(save).toBeDisabled();
+      await request.put(`/admin/scripts/${id}`, { data: { id, name: 'shared', enabled: false, code: '-- theirs' } });
+      await open('Webhooks');
+      await open('Lua Scripts');
+      await page.locator('.script-item', { hasText: 'shared' }).getByRole('button', { name: 'shared' }).last().click();
+      await expect(code).toHaveValue('-- theirs');
+    } finally {
+      await request.delete(`/admin/scripts/${id}`);
+    }
+  });
 });

@@ -27,13 +27,12 @@ const helloFrame = () => ({ id: newId('wf'), on: true, opcode: 'text', payload: 
 
 /** Collections and variables from storage or from a file. */
 function composeState(saved) {
-  const list = value => (Array.isArray(value) ? value : []);
   return {
-    collections: list(saved?.collections).map(c => ({
+    collections: objectsIn(saved?.collections).map(c => ({
       ...c,
-      requests: list(c.requests).map(normalizeComposeRequest),
+      requests: objectsIn(c.requests).map(normalizeComposeRequest),
     })),
-    variables: list(saved?.variables),
+    variables: objectsIn(saved?.variables),
   };
 }
 
@@ -76,9 +75,18 @@ function normalizeComposeKind(kind) {
   return COMPOSE_KINDS.some(k => k.key === kind) ? kind : 'http';
 }
 
+/** Files may hold anything where a list of objects belongs. */
+const objectsIn = value => (Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : []);
+
+function normalizeFrames(items) {
+  const frames = objectsIn(items).map(({ id, on, opcode, payload }) => ({
+    id: id || newId('wf'), on: on !== false, opcode: String(opcode ?? 'text'), payload: String(payload ?? ''),
+  }));
+  return frames.length ? frames : [helloFrame()];
+}
+
 function normalizeRows(items) {
-  if (!Array.isArray(items)) return [];
-  return items.map(it => ({
+  return objectsIn(items).map(it => ({
     id: it.id || newId('n'),
     on: it.on !== false,
     key: it.key ?? '',
@@ -106,7 +114,7 @@ function normalizeComposeRequest(req = {}) {
     authUser: req.authUser || '',
     authPass: req.authPass || '',
     applyProxyRules: req.applyProxyRules !== false,
-    wsFrames: Array.isArray(req.wsFrames) && req.wsFrames.length ? req.wsFrames : [helloFrame()],
+    wsFrames: normalizeFrames(req.wsFrames),
   };
 }
 

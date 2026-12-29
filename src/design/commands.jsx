@@ -21,8 +21,10 @@ const headerOptions = headers => headers.flatMap(([name, value]) => ['-H', shell
 function curlCommand({ kind, method, url, headers, body, bodyEncoding }) {
   const parts = ['curl'];
   if (kind === 'grpc') parts.push('--http2');
-  // With `-X HEAD` curl waits for a body that never comes.
-  if (method === 'HEAD') parts.push('--head');
+  // `--head` allows no body, and `-X HEAD` waits for one in the reply unless told
+  // that there is none.
+  if (method === 'HEAD' && body) parts.push('-X HEAD --ignore-content-length', ...headerOptions([['Connection', 'close']]));
+  else if (method === 'HEAD') parts.push('--head');
   else if (method !== 'GET' || body) parts.push('-X', shellQuote(method));
   if (headers.some(([name]) => name.toLowerCase() === 'accept-encoding')) parts.push('--compressed');
   // curl reads brackets in an address as a pattern.
