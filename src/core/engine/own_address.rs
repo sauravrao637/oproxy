@@ -1,6 +1,6 @@
 //! Knows where oproxy itself listens, whatever name or address leads there.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 #[derive(Debug, Clone)]
 pub(crate) struct OwnAddress {
@@ -25,7 +25,10 @@ impl OwnAddress {
     /// Whether a connection to `address` arrives at oproxy.
     pub(crate) fn is_at(&self, address: SocketAddr) -> bool {
         let ip = address.ip().to_canonical();
+        // Only the IPv6 wildcard may take in the other family too.
+        let same_family = ip.is_ipv4() == self.host.is_ipv4();
         self.uses_port(address.port())
+            && (same_family || self.host == Ipv6Addr::UNSPECIFIED)
             && if self.host.is_unspecified() {
                 ip.is_loopback() || is_of_this_machine(ip)
             } else {
@@ -61,7 +64,10 @@ mod tests {
             ("0.0.0.0", "127.0.0.2:80", true),
             ("0.0.0.0", "[::ffff:127.0.0.1]:80", true),
             ("0.0.0.0", "192.0.2.1:80", false),
+            ("0.0.0.0", "[::1]:80", false),
+            ("127.0.0.1", "[::]:80", false),
             ("[::]", "[::1]:80", true),
+            ("[::]", "127.0.0.1:80", true),
             ("192.0.2.1", "192.0.2.1:80", true),
             ("192.0.2.1", "127.0.0.1:80", false),
         ] {

@@ -308,7 +308,6 @@ mod tests {
             "localhost:8080",
             "localhost.:8080",
             "LOCALHOST:1080",
-            "[::1]:8080",
             "[::ffff:127.0.0.1]:8080",
         ] {
             let req = Request::builder()
