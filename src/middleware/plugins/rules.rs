@@ -50,10 +50,14 @@ impl CompiledPattern {
         headers: &HeaderMap,
         replacement: &str,
     ) -> Option<Bytes> {
+        // Some bytes have no text that leads back to them, and some patterns are for
+        // bytes alone.
         if let Some(charset) = legacy_charset(headers)
+            && let Some(regex) = self.regex()
             && let Some(text) = charset.decode_without_bom_handling_and_without_replacement(body)
+            && charset.encode(&text).0 == body.as_ref()
         {
-            let replaced = self.regex()?.replace_all(&text, replacement);
+            let replaced = regex.replace_all(&text, replacement);
             return (replaced != text).then(|| charset.encode(&replaced).0.into_owned().into());
         }
         let regex = self
@@ -744,6 +748,23 @@ mod tests {
         let utf8 = replace("text/html", "grün".as_bytes()).unwrap();
         assert_eq!(utf8, "grén");
         assert_eq!(replace("text/html; charset=latin1", b"green"), None);
+
+        // These bytes have no text that leads back to them, so they stay.
+        let shift_jis = [(
+            "content-type".to_string(),
+            "text/html; charset=shift_jis".to_string(),
+        )];
+        let body = Bytes::from_static(b"\xf0\x40 \x87\x90 cat");
+        let replaced = CompiledPattern::new("cat").replace_in_body(
+            &body,
+            &shift_jis.clone().into_iter().collect(),
+            "dog",
+        );
+        assert_eq!(replaced.unwrap().as_ref(), b"\xf0\x40 \x87\x90 dog");
+        let byte = CompiledPattern::new(r"(?-u:\x82)");
+        let body = Bytes::from_static(b"\x82\xa0");
+        let replaced = byte.replace_in_body(&body, &shift_jis.into_iter().collect(), "!");
+        assert_eq!(replaced.unwrap().as_ref(), b"!\xa0");
         assert_eq!(replace("image/png", b"gr\xfcn"), None);
     }
 

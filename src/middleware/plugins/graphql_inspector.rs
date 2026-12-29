@@ -48,9 +48,10 @@ impl GraphQLInspectorMiddleware {
     }
 
     fn parse_one(request: &serde_json::Value) -> Option<GraphQLInfo> {
-        let (operation_type, name) = Self::parse_operation(request.get("query")?.as_str()?)?;
         // A document may hold several operations, of which this one runs.
         let chosen = request.get("operationName").and_then(|name| name.as_str());
+        let query = request.get("query")?.as_str()?;
+        let (operation_type, name) = Self::parse_operation(query, chosen)?;
         Some(GraphQLInfo {
             operation_type,
             operation_name: chosen.map(str::to_string).or(name),
@@ -58,30 +59,27 @@ impl GraphQLInspectorMiddleware {
         })
     }
 
-    fn parse_operation(query_str: &str) -> Option<(String, Option<String>)> {
-        if let Ok(doc) = parse_query::<String>(query_str) {
-            for def in &doc.definitions {
-                match def {
-                    Definition::Operation(op) => {
-                        let (op_type, op_name) = match op {
-                            OperationDefinition::Query(q) => {
-                                ("query".to_string(), q.name.as_ref().map(|n| n.to_string()))
-                            }
-                            OperationDefinition::Mutation(m) => (
-                                "mutation".to_string(),
-                                m.name.as_ref().map(|n| n.to_string()),
-                            ),
-                            OperationDefinition::Subscription(s) => (
-                                "subscription".to_string(),
-                                s.name.as_ref().map(|n| n.to_string()),
-                            ),
-                            OperationDefinition::SelectionSet(_) => ("query".to_string(), None),
-                        };
-                        return Some((op_type, op_name));
-                    }
-                    Definition::Fragment(_) => {}
-                }
-            }
+    /// The type and name of the `chosen` operation, or else of the first.
+    fn parse_operation(query_str: &str, chosen: Option<&str>) -> Option<(String, Option<String>)> {
+        let document = parse_query::<String>(query_str);
+        let definitions = document.as_ref().map_or(&[][..], |d| &d.definitions);
+        let mut operations = definitions.iter().filter_map(|definition| {
+            let Definition::Operation(operation) = definition else {
+                return None;
+            };
+            Some(match operation {
+                OperationDefinition::Query(q) => ("query", q.name.as_deref()),
+                OperationDefinition::Mutation(m) => ("mutation", m.name.as_deref()),
+                OperationDefinition::Subscription(s) => ("subscription", s.name.as_deref()),
+                OperationDefinition::SelectionSet(_) => ("query", None),
+            })
+        });
+        let first = operations.clone().next();
+        if let Some((kind, name)) = operations
+            .find(|o| chosen.is_some() && o.1 == chosen)
+            .or(first)
+        {
+            return Some((kind.to_string(), name.map(str::to_string)));
         }
         // Newer syntax than the parser knows is still GraphQL, unlike the `query` of
         // a search.
@@ -217,6 +215,20 @@ mod tests {
             let body = serde_json::json!({ "query": query }).to_string();
             let info = GraphQLInspectorMiddleware::parse(&body).unwrap();
             assert_eq!(info.operation_type, "query");
+        }
+    }
+
+    #[test]
+    fn the_chosen_operation_of_a_document_counts() {
+        let body = r#"{"query":"query Read { a } mutation Write { b }","operationName":"Write"}"#;
+        for (body, kind, name) in [
+            (body.to_string(), "mutation", "Write"),
+            (format!("[{body},{body}]"), "mutation", "Write, Write"),
+            (body.replace(r#""Write""#, "null"), "query", "Read"),
+        ] {
+            let info = GraphQLInspectorMiddleware::parse(&body).unwrap();
+            assert_eq!(info.operation_type, kind);
+            assert_eq!(info.operation_name.as_deref(), Some(name));
         }
     }
 }

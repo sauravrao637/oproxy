@@ -1,10 +1,10 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::api::{SessionListFilter, SessionListOptions};
+use crate::middleware::HeaderMap;
 use crate::middleware::matcher::{Location, MatchMode};
 use crate::middleware::plugins::capture_filter::CaptureFilterConfig;
 use crate::middleware::plugins::mock::MockResponse;
@@ -828,15 +828,15 @@ fn mock_responses_from_args(args: &Value) -> Result<Vec<MockResponse>, String> {
     let mut headers = args
         .get("headers")
         .cloned()
-        .map(serde_json::from_value::<HashMap<String, String>>)
+        .map(serde_json::from_value::<HeaderMap>)
         .transpose()
         .map_err(|e| format!("invalid mock headers: {e}"))?
         .unwrap_or_default();
     let content_type = non_empty_string_arg(args, "content_type")
         .unwrap_or_else(|| "application/json".to_string());
-    headers
-        .entry("content-type".to_string())
-        .or_insert(content_type);
+    if !headers.contains_key("content-type") {
+        headers.insert("content-type", content_type);
+    }
     let delay_ms = optional_u64_arg(args, "delay_ms")?.unwrap_or(0);
 
     Ok(vec![MockResponse {
@@ -905,6 +905,7 @@ pub(super) fn tool_summary(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde::Deserialize;
+    use std::collections::HashMap;
 
     #[derive(Debug, Deserialize)]
     struct AssistantEvalSuite {

@@ -24,7 +24,7 @@ use crate::middleware::plugins::map_local::MapLocalRule;
 use crate::middleware::plugins::map_remote::MapRemoteRule;
 use crate::middleware::plugins::mock::{MockBehavior, MockResponse, MockRule};
 use crate::middleware::plugins::routing::ThrottlingConfig;
-use crate::middleware::plugins::rules::{CompiledPattern, RewriteAction, RewriteRuleSet};
+use crate::middleware::plugins::rules::{RewriteAction, RewriteRuleSet};
 use crate::webhooks::WebhookConfig;
 
 use super::forward::ForwardWsReq;
@@ -90,13 +90,18 @@ impl Validate for DnsOverrides {
 
 /// An IP address or a host name. A name cannot end in a number, so `999.1.1.1` is neither.
 fn names_a_host(value: &str) -> bool {
+    if value.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    // A complete name may end in the dot of the DNS root.
+    let value = value.strip_suffix('.').unwrap_or(value);
     let is_label = |label: &str| {
         let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
         !label.is_empty() && label.chars().all(allowed)
     };
     let last = value.rsplit('.').next().unwrap_or_default();
     let numeric = last.bytes().all(|byte| byte.is_ascii_digit());
-    value.parse::<IpAddr>().is_ok() || (!numeric && value.split('.').all(is_label))
+    !numeric && value.split('.').all(is_label)
 }
 
 impl Validate for Location {
@@ -155,8 +160,8 @@ impl Validate for RewriteAction {
                 Ok(host) if !host.as_str().contains('@') => Ok(()),
                 _ => Err(format!("{value:?} is not a host, with or without a port")),
             },
-            Self::SetPath { pattern, .. } => check_pattern("path", pattern),
-            Self::ReplaceBody { pattern, .. } => check_pattern("body", pattern),
+            Self::SetPath { pattern, .. } => check_regex("path", &pattern.pattern),
+            Self::ReplaceBody { pattern, .. } => check_body_regex(&pattern.pattern),
             Self::SetStatus { code } => check_status(*code),
             Self::Block { status } => check_status(*status),
             Self::Redirect { status, location } => {
@@ -288,8 +293,11 @@ fn check_header(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_pattern(part: &str, pattern: &CompiledPattern) -> Result<(), String> {
-    check_regex(part, &pattern.pattern)
+/// Bodies may hold any bytes, and so may patterns for them.
+fn check_body_regex(pattern: &str) -> Result<(), String> {
+    regex::bytes::Regex::new(pattern)
+        .map(|_| ())
+        .map_err(|error| format!("The body pattern is not a valid regex: {error}"))
 }
 
 fn check_regex(part: &str, pattern: &str) -> Result<(), String> {
@@ -316,6 +324,7 @@ mod tests {
             ("a.test", "::1"),
             ("a.test", "db_1"),
             ("10.1.1.1", "localhost"),
+            ("a.test.", "b.test."),
         ] {
             one(host, ip).unwrap();
         }
@@ -324,6 +333,8 @@ mod tests {
             ("http://a.test/", "10.0.0.1"),
             ("a.test:80", "10.0.0.1"),
             ("a.test", "999.1.1.1"),
+            ("a.test..", "10.0.0.1"),
+            (".", "10.0.0.1"),
             ("a.test", "http://10.0.0.1"),
             ("", "10.0.0.1"),
             ("a.test", ""),
@@ -453,5 +464,18 @@ mod tests {
         script("if request then request.method = 'PUT' end").unwrap();
         let error = script("x = 1\nif then").unwrap_err();
         assert!(error.starts_with("line 2: "), "{error}");
+    }
+
+    #[test]
+    fn body_patterns_may_match_bytes() {
+        let set = |pattern: &str| {
+            check::<RewriteRuleSet>(json!({
+                "id": "", "name": "x", "enabled": true, "applies_to": "response",
+                "location": {"mode": "glob"},
+                "actions": [{"type": "replace_body", "pattern": pattern, "replacement": ""}],
+            }))
+        };
+        set(r"(?-u:\xFF)").unwrap();
+        set("(").unwrap_err();
     }
 }

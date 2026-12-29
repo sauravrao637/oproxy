@@ -274,7 +274,9 @@ pub const OTHER_METHODS: &str = "OTHER";
 fn matches_session_filter(session: &Exchange, filter: &SessionListFilter) -> bool {
     if let Some(methods) = &filter.methods
         && !methods.iter().any(|method| match method.as_str() {
-            OTHER_METHODS => !COMMON_METHODS.contains(&session.shown_method()),
+            OTHER_METHODS => !COMMON_METHODS
+                .iter()
+                .any(|common| session.shown_method().eq_ignore_ascii_case(common)),
             method => session.shown_method().eq_ignore_ascii_case(method),
         })
     {
@@ -300,8 +302,9 @@ fn matches_session_filter(session: &Exchange, filter: &SessionListFilter) -> boo
 
     if !filter.host_focus.is_empty()
         && !filter.host_focus.iter().any(|host| {
-            let h = session.request.host.to_ascii_lowercase();
-            h == host.as_str() || h.ends_with(&format!(".{host}"))
+            let (shown, host) = (&session.request.host, host.to_ascii_lowercase());
+            let shown = shown.to_ascii_lowercase();
+            shown == host || shown.ends_with(&format!(".{host}"))
         })
     {
         return false;

@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use regex::{Regex, RegexBuilder};
 
 use super::Exchange;
+use crate::middleware::HeaderMap;
 
 pub enum Search {
     Words(Vec<SearchTerm>),
@@ -65,8 +66,10 @@ fn any_text(ex: &Exchange, matches: impl Fn(&str) -> bool) -> bool {
     let labels: Vec<_> = labels(ex).collect();
     let (method, uri, status) = (ex.shown_method(), &ex.request.uri, shown_status(ex));
     let line = format!("{method} {uri} {status} {}", labels.join(" "));
-    let request = std::iter::once((&ex.request.headers, ex.request.body_text()));
-    let response = ex.response.iter().map(|r| (&r.headers, r.body_text()));
+    let in_headers = |headers: &HeaderMap| {
+        let mut headers = headers.iter();
+        headers.any(|(name, value)| matches(&format!("{name}: {value}")))
+    };
     matches(&line)
         || matches(&ex.request.host)
         || ex.note.as_deref().is_some_and(&matches)
@@ -74,10 +77,11 @@ fn any_text(ex: &Exchange, matches: impl Fn(&str) -> bool) -> bool {
             .ws_frames
             .iter()
             .any(|frame| frame.payload_text.as_deref().is_some_and(&matches))
-        || request.chain(response).any(|(headers, body)| {
-            let mut headers = headers.iter();
-            headers.any(|(name, value)| matches(&format!("{name}: {value}"))) || matches(&body)
-        })
+        || in_headers(&ex.request.headers)
+        || ex.response.as_ref().is_some_and(|r| in_headers(&r.headers))
+        // Bodies come last, as they can take long to decode.
+        || matches(&ex.request.body_text())
+        || ex.response.as_ref().is_some_and(|r| matches(&r.body_text()))
 }
 
 fn shown_status(ex: &Exchange) -> Cow<'static, str> {
