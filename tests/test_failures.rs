@@ -468,9 +468,8 @@ async fn failures_are_recorded_as_the_client_got_them() {
         "{}",
         added.text().await.unwrap()
     );
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/", closed.local_addr().unwrap());
-    drop(closed);
+    let (_closed, port) = application::closed_port();
+    let url = format!("http://127.0.0.1:{port}/");
 
     let through = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(&app.base).unwrap())

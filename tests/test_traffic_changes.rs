@@ -654,9 +654,8 @@ async fn replays_send_the_recorded_request_again() {
     proxy.clear(list).await;
 
     // A replay that fails shows why, like any other request.
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/", closed.local_addr().unwrap());
-    drop(closed);
+    let (_closed, port) = application::closed_port();
+    let url = format!("http://127.0.0.1:{port}/");
     proxy.send(Sender::Client, &url).await;
     proxy.admin(Method::POST, playback, Value::Null).await;
     for session in proxy.sessions(2).await {

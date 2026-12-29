@@ -312,9 +312,7 @@ async fn websockets_that_do_not_open_are_recorded() {
         let _ = stream.write_all(reply).await;
     })
     .await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let (_closed, closed_port) = application::closed_port();
     let proxy = Proxy::start(true).await;
     let address = proxy.app.base.trim_start_matches("http://").to_string();
     let open = async |port: u16| {
@@ -393,9 +391,7 @@ async fn a_client_that_does_not_trust_oproxy_is_shown() {
 #[tokio::test]
 async fn silent_clients_hear_when_the_server_is_gone() {
     let leaving = server(|stream| async move { drop(stream) }).await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let (_closed, closed_port) = application::closed_port();
     let proxy = Proxy::start(true).await;
     for via in [Via::Connect, Via::Socks5] {
         for (port, status) in [(leaving, 200), (closed_port, 502)] {
@@ -432,9 +428,7 @@ const UNTIL_REFUSED: Duration = Duration::from_millis(2600);
 
 #[tokio::test]
 async fn slow_clients_get_mocks_of_servers_that_are_gone() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let (_closed, port) = application::closed_port();
     let proxy = Proxy::start(true).await;
     let mock = json!({
         "name": "stand-in", "enabled": true, "location": {"host": "127.0.0.1", "path": "/a"},

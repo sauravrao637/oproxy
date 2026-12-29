@@ -8,6 +8,16 @@ use std::{
     time::Duration,
 };
 
+/// A port that refuses connections. It stays so while the socket exists, as nothing
+/// else can take it.
+#[allow(dead_code, reason = "not every test that shares this file needs it")]
+pub fn closed_port() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
 pub struct Application {
     pub child: Child,
     pub base: String,
