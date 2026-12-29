@@ -61,9 +61,19 @@ async fn read_line(stream: &mut Connection) -> String {
 }
 
 async fn skip_head(stream: &mut Connection) -> String {
-    let start = read_line(stream).await;
-    while !read_line(stream).await.is_empty() {}
-    start
+    let head = read_head(stream).await;
+    head.lines().next().unwrap_or_default().to_string()
+}
+
+async fn read_head(stream: &mut Connection) -> String {
+    let mut head = String::new();
+    loop {
+        let line = read_line(stream).await;
+        if line.is_empty() {
+            return head;
+        }
+        head += &format!("{line}\n");
+    }
 }
 
 struct Proxy {
@@ -94,9 +104,19 @@ impl Proxy {
             "name": "change", "applies_to": applies_to,
             "location": location, "actions": [action],
         });
-        let url = format!("{}/admin/rule-sets", self.app.base);
-        let answer = self.app.client.post(url).json(&rule).send().await.unwrap();
+        self.post("/admin/rule-sets", &rule).await;
+    }
+
+    async fn post(&self, path: &str, content: &Value) {
+        let url = format!("{}{path}", self.app.base);
+        let request = self.app.client.post(url).json(content);
+        let answer = request.send().await.unwrap();
         assert!(answer.status().is_success(), "{answer:?}");
+    }
+
+    async fn add_script(&self, code: &str) {
+        let script = json!({"name": "script", "code": code, "enabled": true});
+        self.post("/admin/scripts", &script).await;
     }
 
     /// The only session, once `condition` holds.
@@ -158,13 +178,28 @@ async fn a_server_may_answer_before_the_upload_is_complete() {
     }
 }
 
+/// The rule cannot see a whole gRPC reply: its server waits for the client.
 #[tokio::test]
 async fn both_sides_may_take_turns() {
+    take_turns(&Proxy::start().await, "").await;
     let proxy = Proxy::start().await;
+    let rule = replace("one", "two");
+    proxy.add_rule("response", everything(), rule).await;
+    take_turns(&proxy, "content-type: application/grpc\r\n").await;
+}
+
+async fn take_turns(proxy: &Proxy, content_type: &str) {
     let origin = origin(|mut stream| async move {
-        skip_head(&mut stream).await;
-        let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
-        stream.write_all(head).await.unwrap();
+        let is_grpc = read_head(&mut stream).await.contains("grpc");
+        let mime = if is_grpc {
+            "application/grpc"
+        } else {
+            "text/plain"
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ntransfer-encoding: chunked\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
         loop {
             let (size, data) = (read_line(&mut stream).await, read_line(&mut stream).await);
             let echo = format!("{size}\r\n{data}\r\n");
@@ -172,8 +207,8 @@ async fn both_sides_may_take_turns() {
         }
     })
     .await;
-    let headers = "transfer-encoding: chunked\r\n";
-    let mut client = proxy.request("POST /", &origin, headers).await;
+    let headers = format!("{content_type}transfer-encoding: chunked\r\n");
+    let mut client = proxy.request("POST /", &origin, &headers).await;
     skip_head(&mut client).await;
     for turn in ["one", "two", "six"] {
         let chunk = format!("3\r\n{turn}\r\n");
@@ -189,11 +224,22 @@ async fn uploads_of_any_size_arrive_and_their_beginning_is_shown() {
     let origin = origin(count).await;
     let size = 4 * LIMIT;
     let by_length = format!("content-length: {size}\r\n");
-    for (headers, body, framing) in [
-        (&by_length[..], "x".repeat(size), "length"),
-        ("transfer-encoding: chunked\r\n", chunks(size), "chunked"),
+    // With a rule for replies, oproxy records the exchange in another way.
+    for (headers, body, framing, holds_reply) in [
+        (&by_length[..], "x".repeat(size), "length", false),
+        (&by_length[..], "x".repeat(size), "length", true),
+        (
+            "transfer-encoding: chunked\r\n",
+            chunks(size),
+            "chunked",
+            false,
+        ),
     ] {
         let proxy = Proxy::start().await;
+        if holds_reply {
+            let rule = replace("nothing", "");
+            proxy.add_rule("response", everything(), rule).await;
+        }
         let mut client = proxy.request("POST /", &origin, headers).await;
         client.write_all(body.as_bytes()).await.unwrap();
         let reply = Message::read(&mut client, |_| false).await.unwrap();
@@ -314,7 +360,13 @@ async fn graphql_is_recognised_with_and_without_a_rule_for_it() {
         "content-type: application/json\r\ncontent-length: {}\r\n",
         call.len()
     );
-    for has_rule in [false, true] {
+    let subscribing = format!("accept: text/event-stream\r\n{headers}");
+    for (headers, has_rule) in [
+        (&headers, false),
+        (&headers, true),
+        (&subscribing, false),
+        (&subscribing, true),
+    ] {
         let proxy = Proxy::start().await;
         if has_rule {
             let mut location = everything();
@@ -322,7 +374,7 @@ async fn graphql_is_recognised_with_and_without_a_rule_for_it() {
             let mark = json!({"type": "set_header", "name": "x-mark", "value": "graphql"});
             proxy.add_rule("request", location, mark).await;
         }
-        let mut client = proxy.request("POST /", &origin, &headers).await;
+        let mut client = proxy.request("POST /", &origin, headers).await;
         client.write_all(call.as_bytes()).await.unwrap();
         Message::read(&mut client, |_| false).await.unwrap();
         let session = proxy.finished().await;
@@ -368,4 +420,147 @@ async fn an_early_answer_waits_for_clients_that_send_everything_first() {
         client.write_all(body.as_bytes()).await.unwrap();
         assert!(skip_head(&mut client).await.contains("451"), "{headers}");
     }
+}
+
+/// They would replace a large body with the little that they add to it.
+#[tokio::test]
+async fn rules_leave_alone_what_was_too_large_to_show_them() {
+    let origin = origin(|mut stream| async move {
+        let mut upload = Message::read(&mut stream, |_| false).await.unwrap().body;
+        assert_eq!(upload.pop(), Some(b'.'));
+        let body = "y".repeat(upload.len());
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+    })
+    .await;
+    let size = 4 * LIMIT;
+    for is_script in [true, false] {
+        let proxy = Proxy::start().await;
+        if is_script {
+            let code = r#"
+                if response then response.body = response.body .. "!"
+                else request.body = request.body .. "!" end"#;
+            proxy.add_script(code).await;
+        } else {
+            proxy
+                .add_rule("both", everything(), replace("^", "!"))
+                .await;
+        }
+        let headers = format!("content-length: {}\r\n", size + 1);
+        let mut client = proxy.request("POST /", &origin, &headers).await;
+        let upload = "x".repeat(size) + ".";
+        client.write_all(upload.as_bytes()).await.unwrap();
+        let reply = Message::read(&mut client, |_| false).await.unwrap();
+        assert!(
+            reply.body == "y".repeat(size).as_bytes(),
+            "{}",
+            reply.body.len()
+        );
+        let tags = proxy.finished().await["tags"].to_string();
+        for tag in ["request-rules-skipped", "body-rules-skipped"] {
+            assert!(tags.contains(tag), "{tags}");
+        }
+    }
+}
+
+/// Nobody knows when such an upload ends, so a script cannot wait for that.
+#[tokio::test]
+async fn live_uploads_pass_even_if_a_script_would_like_to_see_them() {
+    let proxy = Proxy::start().await;
+    proxy.add_script("local unused = 1").await;
+    let origin = origin(|mut stream| async move {
+        skip_head(&mut stream).await;
+        let (_, event) = (read_line(&mut stream).await, read_line(&mut stream).await);
+        let reply = format!("HTTP/1.1 200 OK\r\n\r\n{event}\n");
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    })
+    .await;
+    let headers = "content-type: application/x-ndjson\r\ntransfer-encoding: chunked\r\n";
+    let mut client = proxy.request("POST /", &origin, headers).await;
+    client.write_all(b"3\r\n{}\n\r\n").await.unwrap();
+    assert!(skip_head(&mut client).await.contains("200"));
+}
+
+/// The mock is for the path that the rule before it makes.
+#[tokio::test]
+async fn bodies_are_shown_to_rules_that_match_after_a_rewrite() {
+    let proxy = Proxy::start().await;
+    let location = json!({"path": "/before", "mode": "glob", "methods": []});
+    let rewrite = json!({"type": "set_path", "pattern": "before", "replacement": "after"});
+    proxy.add_rule("request", location, rewrite).await;
+    let mock = json!({
+        "name": "mock", "enabled": true,
+        "location": {"path": "/after", "mode": "glob", "methods": []},
+        "responses": [{"status": 299, "headers": {}, "body": "", "delay_ms": 0}],
+    });
+    proxy.post("/admin/mock/rules", &mock).await;
+    let headers = "content-length: 4\r\n";
+    let mut client = proxy.request("POST /before", "192.0.2.1", headers).await;
+    client.write_all(b"body").await.unwrap();
+    assert!(skip_head(&mut client).await.contains("299"));
+    assert_eq!(proxy.finished().await["request"]["body"], "body");
+}
+
+/// Its length is only known once people have edited it.
+#[tokio::test]
+async fn an_edited_message_may_be_longer_than_the_client_announced() {
+    let proxy = Proxy::start().await;
+    let breakpoint = json!({
+        "location": everything(), "bp_type": "Request", "tier": "frame", "enabled": true,
+    });
+    proxy.post("/admin/breakpoints", &breakpoint).await;
+    let origin = origin(count).await;
+    let headers = "content-type: application/grpc\r\ncontent-length: 8\r\n";
+    let mut client = proxy
+        .request("POST /service/method", &origin, headers)
+        .await;
+    client.write_all(b"\0\0\0\0\x03\x0a\x01a").await.unwrap();
+
+    let pending = format!("{}/admin/breakpoints/pending", proxy.app.base);
+    let reply = async { Message::read(&mut client, |_| false).await.unwrap() };
+    let edit = async {
+        loop {
+            let answer = proxy.app.client.get(&pending).send().await.unwrap();
+            for mut held in answer.json::<Vec<Value>>().await.unwrap() {
+                let request = &mut held["context"]["Request"];
+                // The head is held first, without a message.
+                if request["body"] != "" {
+                    request["body"] = json!("CgJhYQ==");
+                }
+                let path = format!(
+                    "/admin/breakpoints/pending/{}/resolve",
+                    held["id"].as_str().unwrap()
+                );
+                let edited = json!({"action": "modify", "context": held["context"]});
+                proxy.post(&path, &edited).await;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let reply = tokio::select! { reply = reply => reply, () = edit => unreachable!() };
+    assert_eq!(reply.body, b"9 chunked");
+}
+
+/// It starts with the head, also if oproxy holds the reply for a rule.
+#[tokio::test]
+async fn sessions_show_how_long_a_held_reply_took() {
+    let proxy = Proxy::start().await;
+    proxy
+        .add_rule("response", everything(), replace("half", "all"))
+        .await;
+    let origin = origin(|mut stream| async move {
+        skip_head(&mut stream).await;
+        let half = b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nhalf";
+        stream.write_all(half).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        stream.write_all(b"half").await.unwrap();
+    })
+    .await;
+    let mut client = proxy.request("GET /", &origin, "").await;
+    let reply = Message::read(&mut client, |_| false).await.unwrap();
+    assert_eq!(reply.body, b"allall");
+    let session = proxy.finished().await;
+    let body_ms = session["metrics"]["body_ms"].as_u64().unwrap();
+    assert!(body_ms >= 250, "{body_ms}");
 }

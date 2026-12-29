@@ -322,11 +322,20 @@ impl BodyObserver for GrpcStreamObserver {
         self.handle_frames("request", chunk).await
     }
 
+    async fn may_resize_request(&mut self) -> bool {
+        self.breakpoint_manager.has_frame_rules().await
+    }
+
     async fn on_response_head(&mut self, res: &ResponseContext, _start: std::time::Instant) {
         self.response_head = Some(res.clone());
     }
 
     async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
+        // A gateway may answer a call with an error page, which has no messages.
+        let head = self.response_head.as_ref();
+        if head.is_some_and(|head| !is_grpc(&head.headers)) {
+            return Some(chunk);
+        }
         self.handle_frames("response", chunk).await
     }
 
@@ -817,6 +826,7 @@ mod tests {
     fn empty_res() -> crate::middleware::ResponseContext {
         crate::middleware::ResponseContext {
             status: 200,
+            headers: grpc_ctx("/").headers,
             ..Default::default()
         }
     }

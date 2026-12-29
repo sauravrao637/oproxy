@@ -20,7 +20,7 @@ pub struct GraphQLInspectorMiddleware;
 impl GraphQLInspectorMiddleware {
     /// Describes a request whose whole body is known, if it is a GraphQL call.
     pub fn inspect(headers: &HeaderMap, body: &[u8]) -> Option<GraphQLInfo> {
-        let announced = ApplicationProtocol::of(headers);
+        let announced = ApplicationProtocol::of_body(headers);
         matches!(
             announced,
             ApplicationProtocol::Json | ApplicationProtocol::Graphql

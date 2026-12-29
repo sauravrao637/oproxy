@@ -672,9 +672,19 @@ async fn a_large_reply_can_be_replaced() {
     assert_eq!(reply_in(&session["response"]).body, "short");
 
     // The new body is not compressed, so the reply must not say that it is.
-    let reply = proxy.client.post(url + "-gzip").send().await.unwrap();
+    let reply = proxy
+        .client
+        .post(format!("{url}-gzip"))
+        .send()
+        .await
+        .unwrap();
     assert!(!reply.headers().contains_key("content-encoding"));
     assert_eq!(reply.text().await.unwrap(), "short");
+
+    // Rules that come after the script see what it wrote.
+    let rule = json!({"type": "replace_body", "pattern": "short", "replacement": "shorter"});
+    proxy.add(Side::Response, &By::Rule(rule), "").await;
+    assert_eq!(proxy.send(Sender::Client, &url).await.body, "shorter");
 }
 
 /// An override replaces the address and nothing else: the server still sees

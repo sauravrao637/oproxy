@@ -169,8 +169,8 @@ impl Location {
         true
     }
 
-    /// Whether only the body of the request with this head can tell if it matches.
-    /// Most GraphQL calls look like any other JSON until then.
+    /// Whether a JSON request with this head matches if its body turns out to be a
+    /// GraphQL call.
     pub(crate) fn awaits_body(&self, head: &MatchTarget) -> bool {
         let protocol = self.application_protocol.as_deref().unwrap_or_default();
         let as_graphql = || MatchTarget {
@@ -178,7 +178,6 @@ impl Location {
             ..head.clone()
         };
         protocol.eq_ignore_ascii_case(ApplicationProtocol::Graphql.match_value())
-            && head.application_protocols == [ApplicationProtocol::Json]
             && self.matches(&as_graphql())
     }
 

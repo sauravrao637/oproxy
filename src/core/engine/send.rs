@@ -33,6 +33,7 @@ pub(crate) struct UpstreamReply {
     pub(super) headers: HeaderMap,
     pub(super) protocol: &'static str,
     pub(super) ttfb_ms: u64,
+    pub(super) head_at: Instant,
     /// The length that the server announced.
     pub(super) length: Option<u64>,
     pub(super) chunked: bool,
@@ -74,6 +75,11 @@ impl ProxyEngine {
             request = request.timeout(deadline.saturating_duration_since(Instant::now()));
         }
 
+        if matches!(body, RequestBody::Passing(_)) {
+            for observer in observers.lock().await.iter_mut() {
+                exchange.open_ended |= observer.may_resize_request().await;
+            }
+        }
         let held = &exchange.request.body;
         // The server gets the length if the client gave one, and else chunks. Hyper
         // would send no body at all if the method is GET or HEAD.
@@ -124,6 +130,7 @@ impl ProxyEngine {
             headers,
             protocol: protocol_label(reply.version()),
             ttfb_ms,
+            head_at: Instant::now(),
             length: reply.content_length(),
             chunked,
             body: PassingBody::new(reply.into()),

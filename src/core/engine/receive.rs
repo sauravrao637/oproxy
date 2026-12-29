@@ -3,7 +3,7 @@
 use super::{
     Ended, InFlight, ProxyEngine, RequestBody,
     passing_body::{Hold, RequestStream},
-    wire::{display_request_uri, infer_body_mode, protocol_label, request_scheme},
+    wire::{display_request_uri, infer_body_mode, is_live_stream, protocol_label, request_scheme},
 };
 use crate::core::forward::{ApplicationProtocol, ForwardClass, ProtocolContext};
 use crate::middleware::{HeaderMap, RequestContext, header_value};
@@ -34,12 +34,15 @@ impl ProxyEngine {
         exchange.open_ended = declared.is_none() && !body.is_finished();
 
         if !body.is_finished() && !self.wants_request_body(&exchange.request).await {
+            exchange.request.body_passes = true;
             return Ok((exchange, RequestBody::Passing(body)));
         }
         let limit = self.max_body_bytes();
-        let fits = declared.is_none_or(|length| length <= limit as u64);
+        let mime = header_value(&exchange.request.headers, "content-type").unwrap_or_default();
+        let fits = declared.map_or(!is_live_stream(&mime), |length| length <= limit as u64);
         if !fits || body.hold(limit).await == Hold::TooLarge {
             exchange.rules_skipped = true;
+            exchange.request.body_passes = true;
             return Ok((exchange, RequestBody::Passing(body)));
         }
         let held = &mut exchange.request;

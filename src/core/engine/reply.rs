@@ -49,8 +49,10 @@ impl ProxyEngine {
         let mime = header_value(&reply.headers, "content-type").unwrap_or_default();
         let limit = self.max_body_bytes();
         let fits = reply.length.is_none_or(|length| length <= limit as u64);
+        // The server of a call may wait for the client, which waits for its messages.
+        let is_live = is_live_stream(&mime) || is_grpc(&reply.headers);
         // What a server sent before it broke off is still passed on.
-        if !is_live_stream(&mime) && fits && reply.body.hold(limit).await == Hold::Complete {
+        if !is_live && fits && reply.body.hold(limit).await == Hold::Complete {
             Delivery::Whole
         } else {
             Delivery::AsItArrives {
@@ -69,7 +71,7 @@ impl ProxyEngine {
         reply: UpstreamReply,
     ) -> Result<(ResponseContext, Option<SentBody>), Ended> {
         let mut response = self.begin_reply(exchange, &reply).await;
-        let started_at = Instant::now();
+        let head_at = reply.head_at;
         (response.body, response.trailers) = match reply.body.collect().await {
             Ok(complete) => complete,
             Err(error) => {
@@ -77,7 +79,7 @@ impl ProxyEngine {
                 return Err(self.fail(exchange, explain(&error), reply.ttfb_ms).await);
             }
         };
-        response.body_ms = started_at.elapsed().as_millis() as u64;
+        response.body_ms = head_at.elapsed().as_millis() as u64;
         let sent_body = SentBody::decode(&mut response, self.max_body_bytes());
         self.apply_response_rules(exchange, &mut response).await?;
         Ok((response, sent_body))

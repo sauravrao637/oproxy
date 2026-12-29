@@ -842,6 +842,7 @@ pub trait ExchangeRecorder: Send + Sync {
             latency_ms: (Utc::now() - session.timestamp).num_milliseconds().max(0) as u64,
             request_size_bytes: sizes
                 .request
+                .or(session.request.full_size)
                 .unwrap_or_else(|| body_size(&session.request.headers, &session.request.body)),
             response_size_bytes: sizes.response.unwrap_or_else(|| match bodiless {
                 true => 0,
@@ -1002,7 +1003,7 @@ impl SessionStore<'_> {
         &mut self,
         id: &str,
         mut response: ResponseContext,
-        metrics: InspectionMetrics,
+        mut metrics: InspectionMetrics,
     ) {
         let added = response.body.len();
         let mut exchanges = write_lock(self.exchanges);
@@ -1014,6 +1015,9 @@ impl SessionStore<'_> {
                 exchange.add_tag(&tag);
             }
             exchange.flow.extend(response.flow.clone());
+            if let Some(size) = exchange.request.full_size {
+                metrics.request_size_bytes = size;
+            }
             exchange.response = Some(response);
             exchange.metrics = Some(metrics);
             exchange.updated_at = Some(Utc::now());
@@ -1062,6 +1066,7 @@ impl SessionStore<'_> {
             }
             if size > body.len() {
                 exchange.add_tag(REQUEST_CUT);
+                exchange.request.full_size = Some(size);
             } else {
                 exchange.recognise_graphql(&body);
             }

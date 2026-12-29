@@ -389,6 +389,10 @@ pub struct RequestContext {
     /// `"rewrite"` from this flag so the recorded exchange is tagged even
     /// when the rewrite only touched the request side. In-memory only.
     pub rewritten: bool,
+    /// Whether the body passes on as it arrives, so that rules cannot see it.
+    pub body_passes: bool,
+    /// How large the body was, if only its beginning is kept.
+    pub full_size: Option<usize>,
     /// Concise decision trace accumulated during request handling and persisted
     /// by inspection/session recording. In-memory only until the session record
     /// is written.
@@ -397,6 +401,12 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    /// Whether `body` is what will be sent. Otherwise it is empty because the body
+    /// passes on as it arrives, and no rule has written another one.
+    pub(crate) fn shows_body(&self) -> bool {
+        !self.body_passes || !self.body.is_empty()
+    }
+
     /// Lossy UTF-8 view of the body for text-oriented inspection/modification.
     pub fn body_text(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.body)
@@ -529,6 +539,12 @@ pub struct ResponseContext {
 }
 
 impl ResponseContext {
+    /// Whether `body` is what will be sent. Otherwise it is empty because the body
+    /// passes on as it arrives, and no rule has written another one.
+    pub(crate) fn shows_body(&self) -> bool {
+        !self.response_body_observer_pending || !self.body.is_empty()
+    }
+
     /// Lossy UTF-8 view of the body for text-oriented inspection/modification.
     pub fn body_text(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.body)
@@ -745,6 +761,10 @@ pub trait BodyObserver: Send + 'static {
     /// Called once the whole request body has arrived. A server may reply, or a
     /// client leave, before that.
     async fn on_request_end(&mut self) {}
+    /// Whether the request may arrive with another length than the client gave it.
+    async fn may_resize_request(&mut self) -> bool {
+        false
+    }
     /// Called once after the upstream response head is received and the
     /// response middleware chain has run. Lets observers capture response
     /// metadata (status, headers, protocol, timing) before body chunks arrive.
@@ -776,11 +796,12 @@ pub(crate) fn hint_for_rules<'a>(
     head: &RequestContext,
     rules: impl IntoIterator<Item = (&'a matcher::Location, bool)>,
 ) -> crate::core::forward::BodyHint {
-    use crate::core::forward::BodyHint;
+    use crate::core::forward::{ApplicationProtocol, BodyHint};
     let target = matcher::MatchTarget::from_request(head);
+    let is_json = ApplicationProtocol::of_body(&head.headers) == ApplicationProtocol::Json;
     let mut rules = rules.into_iter();
     if rules.any(|(location, reads_body)| {
-        (reads_body && location.matches(&target)) || location.awaits_body(&target)
+        (reads_body && location.matches(&target)) || (is_json && location.awaits_body(&target))
     }) {
         BodyHint::FullBody
     } else {
@@ -848,6 +869,11 @@ pub trait Middleware: Send + Sync {
     fn body_hint(&self, _head: &RequestContext) -> crate::core::forward::BodyHint {
         crate::core::forward::BodyHint::FullBody
     }
+
+    /// Changes this head as [`on_request`](Self::on_request) will, as far as that is
+    /// known before the body arrives. Plugins further down the chain then declare
+    /// their [`body_hint`](Self::body_hint) for the request that they will see.
+    fn preview(&self, _head: &mut RequestContext) {}
 
     /// Whether [`on_response`](Self::on_response) wants to read or change the
     /// body of this reply, of which only the head has arrived.
