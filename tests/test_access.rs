@@ -25,6 +25,9 @@ use tokio::{
 use tunnels::Via;
 
 const TOKEN: &str = "token-for-tests";
+/// On macOS, connections to 127.0.0.2 get no answer. On Windows, `localhost` takes
+/// two seconds, as it stands for an IPv6 address first.
+const CONNECT_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Client {
@@ -92,8 +95,9 @@ fn expected(attempt: &Attempt, policy: Policy, lan: &str) -> Answer {
     }
 }
 
-fn attempts(lan: &str) -> Vec<Attempt> {
-    let names = [
+/// Names for this machine.
+fn names(lan: &str) -> [&str; 8] {
+    [
         "localhost",
         "LOCALHOST",
         "localhost.",
@@ -102,7 +106,16 @@ fn attempts(lan: &str) -> Vec<Attempt> {
         "0.0.0.0",
         "[::ffff:127.0.0.1]",
         lan,
-    ];
+    ]
+}
+
+/// URLs and `CONNECT` need them around IPv6 addresses. Nothing else knows them.
+fn without_brackets(name: &str) -> &str {
+    name.trim_matches(['[', ']'])
+}
+
+fn attempts(lan: &str) -> Vec<Attempt> {
+    let names = names(lan);
     let mut attempts = Vec::new();
     for client in [Client::Local, Client::Remote] {
         for host in names {
@@ -159,9 +172,9 @@ impl Proxy {
                 return Some(reply.send().await.unwrap().status().as_u16());
             }
             Way::Tunnel(via) => {
-                let entry_port = match via {
-                    Via::Connect => port,
-                    Via::Socks5 => self.socks5_port,
+                let (entry_port, target) = match via {
+                    Via::Connect => (port, &target[..]),
+                    Via::Socks5 => (self.socks5_port, without_brackets(target)),
                 };
                 let opened = tunnels::open(via, (entry, entry_port), (target, port));
                 opened.await.ok()?
@@ -214,8 +227,7 @@ async fn check(policy: Policy, mitm: bool) {
         "bind_host": "0.0.0.0", "https_port": tls_port, "socks5_port": socks5_port,
         "allow_remote_admin": policy == Policy::AllClientsWithToken,
         "mitm": {"enabled": mitm, "root_ca_path": "certs"},
-        // On macOS, connections to 127.0.0.2 get no answer.
-        "connect_timeout_secs": 3,
+        "connect_timeout_secs": CONNECT_LIMIT.as_secs(),
     });
     if policy != Policy::LocalClients {
         settings["admin_token"] = TOKEN.into();
@@ -229,18 +241,27 @@ async fn check(policy: Policy, mitm: bool) {
         tls_port,
         socks5_port,
     };
+    // Not every system connects to all of these names.
+    let reachable: Vec<_> = stream::iter(names(&proxy.lan))
+        .filter(|name| {
+            let connecting = TcpStream::connect((without_brackets(name).to_string(), port));
+            async { matches!(timeout(CONNECT_LIMIT, connecting).await, Ok(Ok(_))) }
+        })
+        .map(str::to_string)
+        .collect()
+        .await;
     let wrong: Vec<_> = stream::iter(attempts(&proxy.lan))
         .map(|attempt| async {
             let attempt = attempt;
-            let expected = expected(&attempt, policy, &proxy.lan);
+            let leads_nowhere =
+                matches!(attempt.way, Way::Tunnel(_)) && !reachable.contains(&attempt.target);
+            let expected = if leads_nowhere {
+                Answer::Hidden
+            } else {
+                expected(&attempt, policy, &proxy.lan)
+            };
             let answer = proxy.answer(&attempt).await;
-            // Not every system connects to the other ways to write these.
-            let usual = ["localhost", "127.0.0.1", &proxy.lan];
-            let is_unreachable = matches!(attempt.way, Way::Tunnel(_))
-                && !usual.contains(&&attempt.target[..])
-                && answer == Answer::Hidden;
-            (answer != expected && !is_unreachable)
-                .then(|| format!("{attempt:?}: {answer:?} instead of {expected:?}"))
+            (answer != expected).then(|| format!("{attempt:?}: {answer:?} instead of {expected:?}"))
         })
         .buffer_unordered(64)
         .filter_map(std::future::ready)
