@@ -46,4 +46,21 @@ test.describe('Webhooks', () => {
     const after = await (await request.get('/admin/webhooks')).json();
     expect(after.some(w => w.id === created.id)).toBeFalsy();
   });
+
+  test('a double click saves once', async ({ page, request }) => {
+    await page.route('**/admin/webhooks', async route => {
+      if (route.request().method() === 'POST') await new Promise(resolve => setTimeout(resolve, 300));
+      await route.continue();
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Webhooks', exact: true }).click();
+    await page.getByRole('button', { name: /Add webhook/ }).click();
+    await page.locator('[name="name"]').fill('Clicked twice');
+    await page.locator('[name="url"]').fill('http://127.0.0.1:9/hook');
+    await page.getByRole('button', { name: 'Save', exact: true }).dblclick();
+    await expect(page.locator('[name="url"]')).toBeHidden();
+    const hooks = (await (await request.get('/admin/webhooks')).json()).filter(hook => hook.name === 'Clicked twice');
+    for (const { id } of hooks) await request.delete(`/admin/webhooks/${id}`);
+    expect(hooks).toHaveLength(1);
+  });
 });

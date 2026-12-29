@@ -139,9 +139,9 @@ pub(super) fn spawn_http_listener(
             let service = http_service.clone();
             let conn_shutdown = shutdown_rx.clone();
 
-            connections.spawn_connection("http", Some(peer), async move {
-                serve_http_connection(io, service, conn_shutdown, "http", Some(peer), slot).await;
-            });
+            let connection =
+                serve_http_connection(io, service, conn_shutdown, "http", Some(peer), slot);
+            connections.spawn_connection("http", Some(peer), connection);
         }
     });
 }

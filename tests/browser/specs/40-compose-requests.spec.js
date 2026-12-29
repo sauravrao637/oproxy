@@ -1,0 +1,217 @@
+// @ts-check
+const { test, expect } = require('@playwright/test');
+const { gotoRail, withServer } = require('./helpers');
+
+/** Tells what it received. */
+function echo(req, res) {
+  const chunks = [];
+  req.on('data', chunk => chunks.push(chunk));
+  req.on('end', () => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString(),
+    }));
+  });
+}
+
+test.describe('Compose requests', () => {
+  test.use({ permissions: ['clipboard-read', 'clipboard-write'] });
+  test.beforeEach(async ({ page }) => { await gotoRail(page, 'Compose'); });
+
+  const url = page => page.getByLabel('Request URL');
+  const reply = page => page.locator('.cmp-response');
+  const pane = (page, name) => page.locator('.cmp-body-tabs .tab', { hasText: name }).first().click();
+  const open = async (page, address, method = 'GET') => {
+    await page.getByLabel('New request tab').click();
+    await page.getByLabel('Request method').selectOption(method);
+    await url(page).fill(address);
+  };
+  const addRow = async (page, kind, key, value) => {
+    await page.getByRole('button', { name: `+ ${kind}` }).click();
+    const inputs = page.locator('.kvedit-row').last().locator('input');
+    await inputs.nth(0).fill(key);
+    await inputs.nth(1).fill(value);
+  };
+  /** Sends the open request and returns what the echo server saw. */
+  const send = async (page) => {
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    return JSON.parse(await reply(page).locator('.cmp-json').innerText());
+  };
+  const paste = async (page, text) => {
+    await url(page).focus();
+    await page.evaluate(value => navigator.clipboard.writeText(value), text);
+    await page.keyboard.press('Control+v');
+  };
+  const addVariable = async (page, name, value) => {
+    await page.getByTitle('New variable').click();
+    await page.getByLabel('Variable name').last().fill(name);
+    await page.getByLabel('Variable value').last().fill(value);
+  };
+
+  test('open tabs survive leaving the page, and a reply still arrives', async ({ page }) => {
+    await withServer((req, res) => setTimeout(() => echo(req, res), 700), async port => {
+      await open(page, `http://127.0.0.1:${port}/slow`);
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(page.getByRole('button', { name: 'Cancel' })).toBeVisible();
+      await page.getByRole('button', { name: 'Rules', exact: true }).click();
+      await page.waitForTimeout(900);
+      await page.getByRole('button', { name: 'Compose', exact: true }).click();
+      await expect(url(page)).toHaveValue(`http://127.0.0.1:${port}/slow`);
+      await expect(reply(page)).toContainText('/slow');
+      expect((await reply(page).boundingBox()).height).toBeGreaterThan(250);
+    });
+  });
+
+  test('waiting can be cancelled', async ({ page }) => {
+    await withServer(() => {}, async port => {
+      await open(page, `http://127.0.0.1:${port}/never`);
+      await url(page).press('Enter');
+      await page.getByRole('button', { name: 'Cancel' }).click();
+      await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+      await expect(reply(page)).toHaveCount(0);
+    });
+  });
+
+  test('closing a changed tab asks first', async ({ page }) => {
+    await open(page, 'http://a.test/');
+    await page.locator('.cmp-tab-x').click();
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(url(page)).toHaveValue('http://a.test/');
+    await page.locator('.cmp-tab-x').click();
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(page.locator('.cmp-tab')).toHaveCount(0);
+  });
+
+  test('a pasted cURL command keeps credentials, cookies and all data', async ({ page }) => {
+    await withServer(echo, async port => {
+      await page.getByLabel('New request tab').click();
+      await paste(page, `curl http://127.0.0.1:${port}/in -u me:pw -b 'c=1' -d a=1 -d 'b=it'\\''s'`);
+      await expect(page.getByLabel('Request method')).toHaveValue('POST');
+      const { method, body, headers } = await send(page);
+      expect([method, body]).toEqual(['POST', "a=1&b=it's"]);
+      expect(headers).toMatchObject({
+        authorization: 'Basic bWU6cHc=', cookie: 'c=1', 'content-type': 'application/x-www-form-urlencoded',
+      });
+      await page.getByLabel('New request tab').click();
+      await paste(page, 'curl http://a.test -d @body.json');
+      await expect(page.locator('.ui-toast')).toContainText('body.json');
+    });
+  });
+
+  test('sends what the editor shows', async ({ page }) => {
+    await withServer(echo, async port => {
+      await open(page, `http://127.0.0.1:${port}/echo?a=1#top`, 'POST');
+      await page.getByLabel('Request body', { exact: true }).fill('left over');
+      await page.getByLabel('Request method').selectOption('GET');
+      await pane(page, 'Params');
+      await addRow(page, 'Param', 'a', '2');
+      await addRow(page, 'Param', 'a', 'x&y');
+      await pane(page, 'Auth');
+      await page.getByLabel('Authentication type').selectOption('basic');
+      await page.getByLabel('Basic auth username').fill('j€');
+      const { method, url: path, body, headers } = await send(page);
+      expect([method, path, body]).toEqual(['GET', '/echo?a=1&a=2&a=x%26y', '']);
+      expect(headers.authorization).toBe(`Basic ${Buffer.from('j€:').toString('base64')}`);
+
+      await pane(page, 'Headers');
+      await addRow(page, 'Header', 'bad name', 'v');
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(reply(page).getByRole('alert')).toContainText('“bad name” is not a valid header name');
+    });
+  });
+
+  test('variables may have dashes or be empty, and unknown ones are pointed out', async ({ page }) => {
+    await withServer(echo, async port => {
+      await addVariable(page, 'base-url', `127.0.0.1:${port}`);
+      await addVariable(page, 'nothing', '');
+      await open(page, 'http://{{base-url}}/echo?e={{nothing}}&t={{ nothing }}');
+      expect((await send(page)).url).toBe('/echo?e=&t=');
+      await addRow(page, 'Header', 'x-token', '{{token}}');
+      await expect(page.locator('.cmp-error')).toContainText('There is no variable for {{token}}');
+      await url(page).fill('http://{{host}}/');
+      await expect(page.locator('.cmp-error').first()).toContainText('{{host}}');
+      await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+    });
+  });
+
+  test('replies show images, other charsets and empty bodies', async ({ page }) => {
+    const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    const replies = {
+      '/png': ['image/png', pixel],
+      '/latin1': ['text/plain; charset=iso-8859-1', Buffer.from('grün', 'latin1')],
+      '/empty': ['text/plain', ''],
+    };
+    await withServer((req, res) => {
+      const [type, body] = replies[req.url];
+      res.writeHead(200, { 'content-type': type });
+      res.end(body);
+    }, async port => {
+      await open(page, `http://127.0.0.1:${port}/png`);
+      await url(page).press('Enter');
+      await expect.poll(() => reply(page).locator('img').evaluate(img => img.naturalWidth)).toBe(1);
+      await expect(reply(page)).toContainText(`${pixel.length} B`);
+      await url(page).fill(`http://127.0.0.1:${port}/latin1`);
+      await url(page).press('Enter');
+      await expect(reply(page).locator('.cmp-json')).toHaveText('grün');
+      await url(page).fill(`http://127.0.0.1:${port}/empty`);
+      await url(page).press('Enter');
+      await expect(reply(page)).toContainText('The reply has no body.');
+    });
+  });
+
+  test('says why a WebSocket did not open', async ({ page }) => {
+    await withServer((req, res) => { res.writeHead(200); res.end('no'); }, async port => {
+      await page.getByLabel('New request tab').click();
+      await page.getByRole('button', { name: 'WS', exact: true }).click();
+      await url(page).fill(`ws://127.0.0.1:${port}/`);
+      await url(page).press('Enter');
+      await expect(reply(page).getByRole('alert')).toContainText('did not open a WebSocket');
+    });
+  });
+
+  test('copied commands match what is sent', async ({ page }) => {
+    const copied = async () => {
+      await page.locator('.cmp-req-line').getByRole('button', { name: 'cURL' }).click();
+      return page.evaluate(() => navigator.clipboard.readText());
+    };
+    await open(page, 'http://a.test/', 'POST');
+    await page.getByLabel('Request body', { exact: true }).fill('{"x":1}');
+    expect(await copied()).toBe(`curl -X 'POST' -H 'content-type: application/json' --data-raw '{"x":1}' 'http://a.test/'`);
+    await page.getByRole('button', { name: 'none', exact: true }).click();
+    expect(await copied()).toBe(`curl -X 'POST' 'http://a.test/'`);
+    await page.getByLabel('Request method').selectOption('HEAD');
+    expect(await copied()).toBe(`curl --head 'http://a.test/'`);
+    await page.getByRole('button', { name: 'raw', exact: true }).click();
+    await page.getByLabel('Request body', { exact: true }).fill('x');
+    expect(await copied()).toContain(`curl -X HEAD --ignore-content-length -H 'Connection: close'`);
+  });
+
+  test('exported collections can be imported again', async ({ page }) => {
+    await addVariable(page, 'host', 'a.test');
+    await open(page, 'http://{{host}}/saved');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByLabel('Save request name').press('Enter');
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Export', exact: true }).click();
+    const file = await (await download).path();
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await page.getByRole('button', { name: 'Compose', exact: true }).click();
+    await expect(page.locator('.cmp-coll')).toHaveCount(0);
+
+    await page.getByLabel('Collections file').setInputFiles(file);
+    await page.locator('.cmp-req').click();
+    await expect(url(page)).toHaveValue('http://{{host}}/saved');
+    await expect(page.locator('.cmp-resolved')).toContainText('http://a.test/saved');
+    await page.getByLabel('Collections file').setInputFiles({ name: 'other.json', mimeType: 'application/json', buffer: Buffer.from('{}') });
+    await expect(page.locator('.ui-toast')).toContainText('other.json cannot be imported');
+  });
+
+  test('files with broken frames and rows can be opened', async ({ page }) => {
+    const requests = [{ name: 'odd', kind: 'websocket', url: 'ws://a.test/', wsFrames: [null, { payload: 7 }], headers: [null] }, null];
+    const buffer = Buffer.from(JSON.stringify({ collections: [{ name: 'Bad', requests }, null], variables: [null] }));
+    await page.getByLabel('Collections file').setInputFiles({ name: 'bad.json', mimeType: 'application/json', buffer });
+    await page.locator('.cmp-req', { hasText: 'odd' }).click();
+    await expect(url(page)).toHaveValue('ws://a.test/');
+  });
+});

@@ -40,14 +40,21 @@ fn enabled_default() -> bool {
 
 pub type DnsOverrides = HashMap<String, DnsEntry>;
 
+/// Overrides by host name, which has one spelling however it was typed.
+pub fn by_host(entries: impl IntoIterator<Item = (String, DnsEntry)>) -> DnsOverrides {
+    let entries = entries.into_iter();
+    entries
+        .map(|(host, entry)| (host.to_ascii_lowercase(), entry))
+        .collect()
+}
+
 pub type SharedDnsOverrides = Arc<RwLock<DnsOverrides>>;
 
 /// The address to use for `host`, if an enabled override names one.
 pub async fn overridden(overrides: &RwLock<DnsOverrides>, host: &str) -> Option<String> {
     let overrides = overrides.read().await;
-    let mut entries = overrides.iter().filter(|(_, entry)| entry.enabled);
-    let (_, entry) = entries.find(|(name, _)| name.eq_ignore_ascii_case(host))?;
-    Some(entry.ip.clone())
+    let entry = overrides.get(&host.to_ascii_lowercase())?;
+    entry.enabled.then(|| entry.ip.clone())
 }
 
 #[cfg(test)]
@@ -60,7 +67,7 @@ mod tests {
             ip: ip.into(),
             enabled,
         };
-        let overrides = RwLock::new(DnsOverrides::from([
+        let overrides = RwLock::new(by_host([
             ("Shop.Example".into(), entry("10.0.0.1", true)),
             ("off.example".into(), entry("10.0.0.2", false)),
         ]));

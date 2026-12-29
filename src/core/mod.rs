@@ -10,4 +10,3 @@ mod integration_tests;
 mod massive_engine_tests;
 #[cfg(test)]
 mod perf_tests;
-pub mod playback;

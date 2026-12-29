@@ -39,6 +39,37 @@ Use it with curl:
 curl --cacert oproxy-ca.crt -x http://127.0.0.1:8080 https://example.com
 ```
 
+Other clients need the proxy and the CA too. `tests/client_tests.py` tries these settings on
+Linux with every client below:
+
+| Client | Proxy | Trust |
+|---|---|---|
+| curl | `https_proxy` | `CURL_CA_BUNDLE` |
+| Python Requests | `https_proxy` | `REQUESTS_CA_BUNDLE` |
+| Python HTTPX, Go | `https_proxy` | `SSL_CERT_FILE` |
+| Node.js 24+ `fetch` | `https_proxy` and `NODE_USE_ENV_PROXY=1` | `NODE_EXTRA_CA_CERTS` |
+| Java | `-Dhttps.proxyHost`, `-Dhttps.proxyPort` | `-Djavax.net.ssl.trustStore` and `-Djavax.net.ssl.trustStorePassword` |
+
+For Java, first make a trust store:
+
+```bash
+keytool -importcert -noprompt -alias oproxy -file oproxy-ca.crt -keystore oproxy.p12 -storepass changeit
+```
+
+Set `http_proxy`, or `-Dhttp.proxyHost` and `-Dhttp.proxyPort`, for `http://` URLs.
+
+## What oproxy reads in a tunnel
+
+Clients open a tunnel with `CONNECT` or through [SOCKS5](socks5.md). oproxy looks at what they
+send first:
+
+- TLS, on any port, and plain HTTP/1 are read. Every request has its own session, and all rules
+  apply to it.
+- Anything else passes through unread. The session shows how much went each way, and only access
+  rules, tunnel mocks and tunnel breakpoints apply.
+
+If a client ends the TLS handshake, for example because it does not trust the CA, its tunnel is
+recorded with status `499` and the reason.
 
 ## Limitations
 
@@ -47,7 +78,7 @@ curl --cacert oproxy-ca.crt -x http://127.0.0.1:8080 https://example.com
 - Certificate-pinned applications may reject the generated certificate.
 - Deleting `root.key` or `root.crt` changes the CA and invalidates previously installed trust.
 - The CA endpoint returns `404` only if CA initialization is unavailable; runtime initialization normally creates the CA even when MITM is disabled.
-- SOCKS5 captures sessions only when MITM is active and the target port is treated as TLS.
+- Without MITM, tunnels pass through unread.
 
 ## Security Considerations
 

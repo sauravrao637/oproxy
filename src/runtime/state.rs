@@ -15,7 +15,7 @@ use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
 use crate::middleware::plugins::grpc_inspector::GrpcInspectorMiddleware;
 use crate::middleware::plugins::inspection::InspectionMiddleware;
 use crate::middleware::plugins::jwt_inspector::JwtInspectorMiddleware;
-use crate::middleware::plugins::lua_engine::{LuaEngineMiddleware, LuaLimits};
+use crate::middleware::plugins::lua_engine::{LuaEngineMiddleware, LuaLimits, ScriptOutput};
 use crate::middleware::plugins::map_local::{MapLocalMiddleware, SharedMapLocalRules};
 use crate::middleware::plugins::map_remote::{MapRemoteMiddleware, SharedMapRemoteRules};
 use crate::middleware::plugins::mock::MockMiddleware;
@@ -48,6 +48,7 @@ pub(crate) struct AppState {
     pub(crate) webhooks: crate::webhooks::SharedWebhooks,
     pub(crate) mock_rules: crate::middleware::plugins::mock::SharedMockRules,
     pub(crate) lua_scripts: crate::middleware::plugins::lua_engine::SharedLuaScripts,
+    pub(crate) script_output: ScriptOutput,
     /// Live rule-set list — shared between the middleware and the control-plane API.
     pub(crate) rule_sets: SharedRuleSets,
     pub(crate) map_local_rules: SharedMapLocalRules,
@@ -69,11 +70,10 @@ struct RuntimeComponents {
     map_local_rules: SharedMapLocalRules,
     map_remote_rules: SharedMapRemoteRules,
     breakpoints: Arc<BreakpointManager>,
-    max_body_bytes: usize,
 }
 
 impl RuntimeComponents {
-    async fn load(storage_path: &std::path::Path, max_body_bytes: usize) -> Self {
+    async fn load(storage_path: &std::path::Path) -> Self {
         let breakpoints = Arc::new(BreakpointManager::new());
         for rule in storage::load_breakpoints(storage_path) {
             breakpoints.add_rule(rule).await;
@@ -87,7 +87,6 @@ impl RuntimeComponents {
             map_local_rules: Arc::new(RwLock::new(storage::load_map_local_rules(storage_path))),
             map_remote_rules: Arc::new(RwLock::new(storage::load_map_remote_rules(storage_path))),
             breakpoints,
-            max_body_bytes,
         }
     }
 
@@ -123,10 +122,7 @@ impl RuntimeComponents {
             session_manager: session_manager.clone(),
             breakpoint_manager: self.breakpoints.clone(),
         }));
-        chain.add_middleware(Arc::new(
-            InspectionMiddleware::new(session_manager)
-                .with_max_retained_body_bytes(self.max_body_bytes),
-        ));
+        chain.add_middleware(Arc::new(InspectionMiddleware::new(session_manager)));
         chain
     }
 }
@@ -193,7 +189,7 @@ async fn add_short_circuit_middlewares(
     storage_path: &std::path::Path,
     map_local_rules: SharedMapLocalRules,
     mock_rules: crate::middleware::plugins::mock::SharedMockRules,
-    lua_scripts: crate::middleware::plugins::lua_engine::SharedLuaScripts,
+    lua: LuaEngineMiddleware,
     session_manager: crate::session::SharedSessionManager,
 ) {
     let mut chain = chain.write().await;
@@ -205,15 +201,18 @@ async fn add_short_circuit_middlewares(
     map_local.rules = map_local_rules;
     chain.add_middleware(Arc::new(map_local));
     chain.add_middleware(Arc::new(MockMiddleware::new(mock_rules)));
-    let lua_limits = LuaLimits {
-        time: (config.lua_timeout_ms > 0).then(|| Duration::from_millis(config.lua_timeout_ms)),
-        memory: (config.lua_memory_limit_mb > 0)
-            .then(|| config.lua_memory_limit_mb.saturating_mul(1024 * 1024)),
-    };
-    chain.add_middleware(Arc::new(LuaEngineMiddleware::new(lua_scripts, lua_limits)));
+    chain.add_middleware(Arc::new(lua));
     chain.add_middleware(Arc::new(InspectionMiddleware::new_response_pass(
         session_manager,
     )));
+}
+
+fn lua_limits(config: &crate::config::Config) -> LuaLimits {
+    LuaLimits {
+        time: (config.lua_timeout_ms > 0).then(|| Duration::from_millis(config.lua_timeout_ms)),
+        memory: (config.lua_memory_limit_mb > 0)
+            .then(|| config.lua_memory_limit_mb.saturating_mul(1024 * 1024)),
+    }
 }
 
 pub(super) async fn build_runtime_services(
@@ -230,7 +229,7 @@ pub(super) async fn build_runtime_services(
 
     crate::examples::seed_first_run_examples(&storage_path).await;
 
-    let components = RuntimeComponents::load(&storage_path, config.max_body_bytes).await;
+    let components = RuntimeComponents::load(&storage_path).await;
     let middleware_chain = Arc::new(RwLock::new(
         components.build_request_chain(session_manager.clone()),
     ));
@@ -254,7 +253,6 @@ pub(super) async fn build_runtime_services(
     let api_handler = Arc::new(ApiHandler::new(
         session_manager.clone(),
         components.breakpoints.clone(),
-        crate::security::AdminEgressPolicy::from_config(config),
     ));
 
     let webhooks_shared = {
@@ -274,6 +272,12 @@ pub(super) async fn build_runtime_services(
     let lua_scripts_shared = Arc::new(tokio::sync::RwLock::new(storage::load_lua_scripts(
         &storage_path,
     )));
+    let script_output = ScriptOutput::default();
+    let lua = LuaEngineMiddleware::new(
+        lua_scripts_shared.clone(),
+        script_output.clone(),
+        lua_limits(config),
+    );
 
     add_short_circuit_middlewares(
         &middleware_chain,
@@ -281,7 +285,7 @@ pub(super) async fn build_runtime_services(
         &storage_path,
         components.map_local_rules.clone(),
         mock_rules_shared.clone(),
-        lua_scripts_shared.clone(),
+        lua,
         session_manager.clone(),
     )
     .await;
@@ -306,6 +310,7 @@ pub(super) async fn build_runtime_services(
         webhooks: webhooks_shared,
         mock_rules: mock_rules_shared,
         lua_scripts: lua_scripts_shared,
+        script_output,
         rule_sets: components.rule_sets,
         map_local_rules: components.map_local_rules,
         map_remote_rules: components.map_remote_rules,

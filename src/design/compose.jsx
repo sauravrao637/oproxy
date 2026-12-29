@@ -1,5 +1,8 @@
 import React from 'react';
-const { Icon, SurfaceShell, notifyError, Toggle, headerEntries, headerValues, headersFromEntries } = window;
+const {
+  Icon, SurfaceShell, notifyError, confirmAction, Toggle, headerEntries, headerValues, headersFromEntries,
+  decodeTextCapture, curlCommand, websocatCommand, copyText, downloadBytes, fmtBytes,
+} = window;
 /* Compose workspace — Postman-like, multi-tab, collections + variables. */
 
 const COMPOSE_INITIAL = {
@@ -12,21 +15,30 @@ const COMPOSE_KINDS = [
   { key: 'websocket', label: 'WS' },
   { key: 'grpc', label: 'gRPC' },
 ];
-const DEFAULT_WS_FRAMES = [{ id: 'wf_1', on: true, opcode: 'text', payload: 'hello' }];
+const UNTITLED = 'Untitled';
+const BODY_TYPES = [
+  'application/json', 'application/x-www-form-urlencoded', 'text/plain', 'text/html', 'application/xml',
+  'application/grpc+proto', 'application/grpc+json',
+];
+const METHODS_WITH_BODY = ['POST', 'PUT', 'PATCH'];
+
+const newId = prefix => `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
+const helloFrame = () => ({ id: newId('wf'), on: true, opcode: 'text', payload: 'hello' });
+
+/** Collections and variables from storage or from a file. */
+function composeState(saved) {
+  return {
+    collections: objectsIn(saved?.collections).map(c => ({
+      ...c,
+      requests: objectsIn(c.requests).map(normalizeComposeRequest),
+    })),
+    variables: objectsIn(saved?.variables),
+  };
+}
 
 function loadComposeState() {
   try {
-    const raw = localStorage.getItem(COMPOSE_STORAGE_KEY);
-    if (!raw) return COMPOSE_INITIAL;
-    const parsed = JSON.parse(raw);
-    const collections = Array.isArray(parsed?.collections) ? parsed.collections : [];
-    return {
-      collections: collections.map(c => ({
-        ...c,
-        requests: Array.isArray(c.requests) ? c.requests.map(normalizeComposeRequest) : [],
-      })),
-      variables: Array.isArray(parsed?.variables) ? parsed.variables : [],
-    };
+    return composeState(JSON.parse(localStorage.getItem(COMPOSE_STORAGE_KEY)));
   } catch {
     return COMPOSE_INITIAL;
   }
@@ -34,19 +46,28 @@ function loadComposeState() {
 
 function saveComposeState(state) {
   try {
-    localStorage.setItem(COMPOSE_STORAGE_KEY, JSON.stringify({
-      collections: (state.collections || []).map(c => ({
-        ...c,
-        requests: (c.requests || []).map(normalizeComposeRequest),
-      })),
-      variables: state.variables || [],
-    }));
+    localStorage.setItem(COMPOSE_STORAGE_KEY, JSON.stringify(state));
   } catch {
     // Browser storage can be disabled or full; Compose still works in-memory.
   }
 }
 
-const DEFAULT_HEADERS = [];
+/** The contents of an exported file, with ids that are new here. */
+function readCollections(text) {
+  const { collections, variables } = composeState(JSON.parse(text));
+  if (collections.length + variables.length === 0) throw new Error('It holds no collections or variables.');
+  return {
+    collections: collections.map(c => ({
+      id: newId('c'),
+      name: String(c.name || 'Imported'),
+      open: true,
+      requests: c.requests.map(r => ({ ...r, id: newId('r') })),
+    })),
+    variables: variables.map(v => ({
+      id: newId('v'), enabled: v.enabled !== false, key: String(v.key ?? ''), value: String(v.value ?? ''),
+    })),
+  };
+}
 
 const DEFAULT_BODY = '';
 
@@ -54,10 +75,19 @@ function normalizeComposeKind(kind) {
   return COMPOSE_KINDS.some(k => k.key === kind) ? kind : 'http';
 }
 
+/** Files may hold anything where a list of objects belongs. */
+const objectsIn = value => (Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : []);
+
+function normalizeFrames(items) {
+  const frames = objectsIn(items).map(({ id, on, opcode, payload }) => ({
+    id: id || newId('wf'), on: on !== false, opcode: String(opcode ?? 'text'), payload: String(payload ?? ''),
+  }));
+  return frames.length ? frames : [helloFrame()];
+}
+
 function normalizeRows(items) {
-  if (!Array.isArray(items)) return [];
-  return items.map(it => ({
-    id: it.id || ('n' + Date.now() + Math.random()),
+  return objectsIn(items).map(it => ({
+    id: it.id || newId('n'),
     on: it.on !== false,
     key: it.key ?? '',
     value: it.value ?? '',
@@ -69,6 +99,8 @@ function normalizeComposeRequest(req = {}) {
   return {
     ...req,
     kind,
+    name: String(req.name || UNTITLED),
+    url: String(req.url ?? ''),
     method: req.method || (kind === 'grpc' ? 'POST' : 'GET'),
     headers: normalizeRows(req.headers),
     params: normalizeRows(req.params),
@@ -82,7 +114,7 @@ function normalizeComposeRequest(req = {}) {
     authUser: req.authUser || '',
     authPass: req.authPass || '',
     applyProxyRules: req.applyProxyRules !== false,
-    wsFrames: Array.isArray(req.wsFrames) && req.wsFrames.length ? req.wsFrames : DEFAULT_WS_FRAMES.map(f => ({ ...f, id: 'wf_' + Math.random().toString(36).slice(2, 8) })),
+    wsFrames: normalizeFrames(req.wsFrames),
   };
 }
 
@@ -96,12 +128,12 @@ function savedRequest(tab, id, name) {
 
 function makeTab(overrides = {}) {
   return normalizeComposeRequest({
-    id: 't_' + Math.random().toString(36).slice(2, 8),
-    name: 'Untitled',
+    id: newId('t'),
+    name: UNTITLED,
     kind: 'http',
     method: 'GET',
     url: '',
-    headers: [...DEFAULT_HEADERS],
+    headers: [],
     params: [],
     body: DEFAULT_BODY,
     bodyMode: 'raw',
@@ -116,6 +148,53 @@ function makeTab(overrides = {}) {
   });
 }
 
+/** The name to offer when saving. Lists show the method next to it. */
+function suggestedName({ name, url }) {
+  return name !== UNTITLED ? name : url.replace(/^\w+:\/\//, '') || UNTITLED;
+}
+
+/**
+ * The open tabs. They outlive the page, so leaving it loses nothing and a reply
+ * finds its tab again.
+ */
+const openTabs = {
+  state: { tabs: [], activeId: null },
+  listeners: new Set(),
+  subscribe(listener) {
+    openTabs.listeners.add(listener);
+    return () => openTabs.listeners.delete(listener);
+  },
+  set(state) {
+    openTabs.state = state;
+    openTabs.listeners.forEach(listener => listener());
+  },
+  show(activeId) {
+    openTabs.set({ ...openTabs.state, activeId });
+  },
+  add(request) {
+    const tab = makeTab(request);
+    openTabs.set({ tabs: [...openTabs.state.tabs, tab], activeId: tab.id });
+  },
+  patch(id, patch) {
+    const tabs = openTabs.state.tabs.map(tab => (tab.id === id ? { ...tab, ...patch } : tab));
+    openTabs.set({ ...openTabs.state, tabs });
+  },
+  /** Shows the neighbour of a closed tab. */
+  close(id) {
+    const { tabs, activeId } = openTabs.state;
+    const at = tabs.findIndex(tab => tab.id === id);
+    tabs[at]?.sending?.abort();
+    const left = tabs.filter(tab => tab.id !== id);
+    const next = id === activeId ? left[Math.min(at, left.length - 1)]?.id ?? null : activeId;
+    openTabs.set({ tabs: left, activeId: next });
+  },
+};
+
+function openInCompose(request) {
+  const initialBodyTab = { websocket: 'frames', grpc: 'message' }[request.kind] || 'headers';
+  openTabs.add({ ...request, initialBodyTab });
+}
+
 function base64Size(text) {
   return Math.floor((text || '').replace(/=+$/, '').length * 3 / 4);
 }
@@ -128,23 +207,48 @@ function enabledWsFrames(items) {
   return (items || []).filter(x => x.on !== false);
 }
 
-function buildComposeUrl(tab, resolveVars) {
-  const base = resolveVars(tab.url || '');
-  if (!base) return '';
-  const params = enabledPairs(tab.params);
-  if (params.length === 0) return base;
-  try {
-    const url = new URL(base);
-    params.forEach(p => url.searchParams.set(p.key, resolveVars(p.value || '')));
-    return url.toString();
-  } catch {
-    const qs = params.map(p => `${encodeURIComponent(p.key)}=${encodeURIComponent(resolveVars(p.value || ''))}`).join('&');
-    return base + (base.includes('?') ? '&' : '?') + qs;
-  }
+/** Names in double braces, such as `{{base-url}}`. */
+const VARIABLE = /\{\{([^{}"]+)\}\}/g;
+
+/** Fills in variables. Unknown names stay as they are. */
+function variableResolver(variables) {
+  const values = new Map(variables.filter(v => v.enabled).map(v => [v.key.trim(), v.value]));
+  return text => String(text ?? '').replace(VARIABLE, (whole, name) => values.get(name.trim()) ?? whole);
 }
 
-function validateComposeTarget(url) {
-  return validateComposeTargetForKind('http', url);
+function unknownVariables(text) {
+  return [...new Set([...text.matchAll(VARIABLE)].map(match => match[0]))];
+}
+
+function buildComposeUrl(tab, resolveVars) {
+  const [, address, fragment] = /^([^#]*)(.*)$/s.exec(resolveVars(tab.url).trim());
+  const query = enabledPairs(tab.params)
+    .map(p => `${encodeURIComponent(resolveVars(p.key))}=${encodeURIComponent(resolveVars(p.value))}`)
+    .join('&');
+  if (!address || !query) return address + fragment;
+  const separator = /[?&]$/.test(address) ? '' : address.includes('?') ? '&' : '?';
+  return address + separator + query + fragment;
+}
+
+/** What a tab sends, with its variables filled in. */
+function composedRequest(tab, resolveVars) {
+  const headers = enabledPairs(tab.headers).map(h => [resolveVars(h.key).trim(), resolveVars(h.value)]);
+  const has = name => headers.some(([key]) => key.toLowerCase() === name);
+  const authorization = authHeaderValue(tab, resolveVars);
+  if (authorization && !has('authorization')) headers.push(['Authorization', authorization]);
+  const sendsBody = tab.kind !== 'websocket' && tab.bodyMode !== 'none' && !!tab.body;
+  if (((sendsBody && !tab.bodyEncoding) || tab.kind === 'grpc') && tab.contentType && !has('content-type')) {
+    headers.push(['content-type', tab.contentType]);
+  }
+  return {
+    kind: tab.kind,
+    method: tab.kind === 'grpc' ? 'POST' : tab.method,
+    url: buildComposeUrl(tab, resolveVars),
+    headers,
+    body: !sendsBody ? null : tab.bodyEncoding ? tab.body : resolveVars(tab.body),
+    bodyEncoding: sendsBody ? tab.bodyEncoding : null,
+    frames: enabledWsFrames(tab.wsFrames).map(f => ({ opcode: f.opcode || 'text', payload: resolveVars(f.payload) })),
+  };
 }
 
 function validateComposeTargetForKind(kind, url) {
@@ -153,7 +257,8 @@ function validateComposeTargetForKind(kind, url) {
       ? 'Enter an absolute ws:// or wss:// URL.'
       : 'Enter an absolute http:// or https:// URL.';
   }
-  if (url.includes('{{')) return 'Resolve all variables before sending.';
+  const unknown = unknownVariables(url);
+  if (unknown.length > 0) return `There is no variable for ${unknown.join(', ')}.`;
   try {
     const parsed = new URL(url);
     if (kind === 'websocket') {
@@ -169,26 +274,13 @@ function validateComposeTargetForKind(kind, url) {
   }
 }
 
-function buildComposeCurl(tab, resolveVars) {
-  const url = buildComposeUrl(tab, resolveVars);
-  if (tab.kind === 'websocket') return `websocat ${shellQuote(url)}`;
-  const parts = ['curl'];
-  const method = tab.kind === 'grpc' ? 'POST' : tab.method;
-  if (method && method !== 'GET') parts.push('-X', shellQuote(method));
-  enabledPairs(tab.headers).forEach(h => parts.push('-H', shellQuote(`${h.key}: ${resolveVars(h.value || '')}`)));
-  const authHeader = authHeaderValue(tab, resolveVars);
-  if (authHeader) parts.push('-H', shellQuote(`Authorization: ${authHeader}`));
-  if (tab.kind === 'grpc' && !enabledPairs(tab.headers).some(h => h.key.toLowerCase() === 'content-type')) {
-    parts.push('-H', shellQuote(`Content-Type: ${tab.contentType || 'application/grpc+proto'}`));
-  }
-  if (tab.bodyEncoding) parts.push('--data-binary', shellQuote('@body.bin'));
-  else if (tab.body) parts.push('--data-raw', shellQuote(resolveVars(tab.body)));
-  parts.push(shellQuote(url));
-  return parts.join(' ');
+function buildComposeCommand(tab, resolveVars) {
+  const request = composedRequest(tab, resolveVars);
+  return tab.kind === 'websocket' ? websocatCommand(request) : curlCommand(request);
 }
 
 function isCurlCommand(text) {
-  return String(text || '').trim().split(/\s+/, 1)[0]?.split('/').pop() === 'curl';
+  return /^\s*(\S*\/)?curl(\.exe)?\s/.test(text);
 }
 
 function headerRowsFromObject(headers) {
@@ -220,30 +312,59 @@ async function importCurlCommand(curl) {
 function authHeaderValue(tab, resolveVars) {
   if (tab.authType === 'bearer' && tab.authToken) return `Bearer ${resolveVars(tab.authToken)}`;
   if (tab.authType === 'basic' && tab.authUser) {
-    const raw = `${resolveVars(tab.authUser)}:${resolveVars(tab.authPass || '')}`;
-    return `Basic ${btoa(raw)}`;
+    const credentials = new TextEncoder().encode(`${resolveVars(tab.authUser)}:${resolveVars(tab.authPass)}`);
+    return `Basic ${btoa(String.fromCharCode(...credentials))}`;
   }
   return '';
 }
 
-function shellQuote(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+/** Sends a request through oproxy and describes the reply, or why there is none. */
+async function forward(tab, request, signal) {
+  const { url, body, bodyEncoding } = request;
+  const headers = headersFromEntries(request.headers);
+  const isWs = tab.kind === 'websocket';
+  const payload = isWs
+    ? { url, headers, frames: request.frames }
+    : {
+        kind: tab.kind,
+        method: request.method,
+        url,
+        headers,
+        body,
+        body_encoding: bodyEncoding,
+        apply_proxy_rules: tab.applyProxyRules !== false,
+      };
+  const started = performance.now();
+  const res = await fetch(isWs ? '/admin/forward/websocket' : '/admin/forward', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  const text = await res.text();
+  const timeMs = Math.round(performance.now() - started);
+  let data;
+  try { data = JSON.parse(text); } catch { data = { error: text }; }
+  if (!res.ok) return noReply(data.error || res.statusText, timeMs);
+  const grpcStatus = data.headers?.['grpc-status'];
+  return {
+    status: data.status,
+    statusText: grpcStatus
+      ? `· gRPC ${window.grpcResult({ status: grpcStatus, statusMessage: data.headers['grpc-message'] })}`
+      : data.status_text || '',
+    timeMs,
+    size: data.size ?? (data.frames || []).reduce((sum, frame) => sum + frame.payload_len, 0),
+    body: data.body || '',
+    body_encoding: data.body_encoding,
+    frames: data.frames || null,
+    headers: data.headers || {},
+    protocol: data.protocol || null,
+    when: Date.now(),
+  };
 }
 
-function copyText(text) {
-  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
-  else fallbackCopy(text);
-}
-
-function fallbackCopy(text) {
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand('copy');
-  ta.remove();
+function noReply(error, timeMs) {
+  return { status: 0, statusText: 'No reply', error, timeMs, size: 0, body: '', headers: {}, when: Date.now() };
 }
 
 function downloadText(text, filename, type = 'application/json') {
@@ -257,8 +378,7 @@ function downloadText(text, filename, type = 'application/json') {
 }
 
 function beautifyBody(tab, updateActive) {
-  if (!tab?.body) return;
-  if ((tab.contentType || '').includes('json')) {
+  if (tab.body) {
     try {
       updateActive({ body: JSON.stringify(JSON.parse(tab.body), null, 2) });
     } catch {
@@ -267,11 +387,11 @@ function beautifyBody(tab, updateActive) {
   }
 }
 
-function ComposeSurface({ incomingRequest }) {
+function ComposeSurface() {
   const [state, setState] = React.useState(loadComposeState);
-  const [tabs, setTabs] = React.useState([]);
-  const [activeTabId, setActiveTabId] = React.useState(null);
-  const active = tabs.find(t => t.id === activeTabId);
+  const { tabs, activeId } = React.useSyncExternalStore(openTabs.subscribe, () => openTabs.state);
+  const active = tabs.find(t => t.id === activeId);
+  const importInput = React.useRef(null);
 
   // Inline rename state for collections and tabs
   const [editingCollId, setEditingCollId] = React.useState(null);
@@ -279,10 +399,9 @@ function ComposeSurface({ incomingRequest }) {
   const [editingTabId, setEditingTabId] = React.useState(null);
   const [editingTabName, setEditingTabName] = React.useState('');
 
-  // Save-as bar state
-  const [savingMode, setSavingMode] = React.useState(false);
-  const [saveName, setSaveName] = React.useState('');
-  const [saveCollId, setSaveCollId] = React.useState('');
+  // What the save bar holds, and the tab it was opened for.
+  const [saving, setSaving] = React.useState(null);
+  const savedIn = (id) => id && state.collections.find(c => c.requests.some(r => r.id === id));
 
   const commitCollRename = () => {
     if (editingCollName.trim()) {
@@ -293,230 +412,132 @@ function ComposeSurface({ incomingRequest }) {
 
   const commitTabRename = () => {
     if (editingTabName.trim()) {
-      setTabs(prev => prev.map(t => t.id === editingTabId ? {...t, name: editingTabName.trim()} : t));
+      openTabs.patch(editingTabId, { name: editingTabName.trim(), dirty: true });
     }
     setEditingTabId(null);
   };
 
   const openSaveBar = () => {
-    if (!active) return;
-    // Pre-fill name from current tab
-    setSaveName(active.name || `${active.method} ${active.url || '/'}`);
-    // Pre-fill collection: find the one that already holds this request, else first
-    const currentColl = active.savedId
-      ? state.collections.find(c => c.requests.some(r => r.id === active.savedId))
-      : null;
-    setSaveCollId(currentColl?.id || state.collections[0]?.id || '');
-    setSavingMode(true);
+    const collection = savedIn(active.savedId) || state.collections[0];
+    setSaving({ tabId: active.id, name: suggestedName(active), collectionId: collection?.id || '' });
   };
 
-  const doSave = () => {
-    if (!active) return;
-    const name = saveName.trim() || `${active.method} ${active.url || '/'}`;
-    const savedId = active.savedId || 'r_' + Date.now();
-    setState(prev => {
-      let collections = prev.collections.length > 0
-        ? prev.collections
-        : [{ id: 'c_' + Date.now(), name: 'Collection 1', open: true, requests: [] }];
-      const targetId = saveCollId || collections[0].id;
-      const req = savedRequest(active, savedId, name);
-      return {
-        ...prev,
-        collections: collections.map(c => c.id === targetId
-          ? { ...c, open: true, requests: [...c.requests.filter(r => r.id !== req.id), req] }
-          : c),
-      };
-    });
+  /** Adds the open request to a collection, as a new entry. */
+  const saveAs = () => {
+    const collections = state.collections.length > 0
+      ? state.collections
+      : [{ id: newId('c'), name: 'Collection 1', open: true, requests: [] }];
+    const target = collections.find(c => c.id === saving.collectionId) || collections[0];
+    const name = saving.name.trim() || suggestedName(active);
+    const savedId = newId('r');
+    setState(prev => ({
+      ...prev,
+      collections: collections.map(c => c.id === target.id
+        ? { ...c, open: true, requests: [...c.requests, savedRequest(active, savedId, name)] }
+        : c),
+    }));
     updateActive({ savedId, name, dirty: false });
-    setSavingMode(false);
+    setSaving(null);
+  };
+
+  /** Updates the saved request that is open. */
+  const save = () => {
+    const request = savedRequest(active, active.savedId, active.name);
+    setState(prev => ({
+      ...prev,
+      collections: prev.collections.map(c => ({
+        ...c, requests: c.requests.map(r => r.id === request.id ? request : r),
+      })),
+    }));
+    updateActive({ dirty: false });
+  };
+
+  const removeRequest = async (request) => {
+    if (!await confirmAction(`Delete the saved request “${request.name}”?`, 'Delete', 'danger')) return;
+    setState(prev => ({
+      ...prev,
+      collections: prev.collections.map(c => ({ ...c, requests: c.requests.filter(r => r.id !== request.id) })),
+    }));
+  };
+
+  const removeCollection = async ({ id, name, requests }) => {
+    const contents = requests.length ? ` and its ${requests.length} saved request${requests.length === 1 ? '' : 's'}` : '';
+    if (!await confirmAction(`Delete “${name}”${contents}?`, 'Delete', 'danger')) return;
+    setState(prev => ({ ...prev, collections: prev.collections.filter(c => c.id !== id) }));
   };
 
   React.useEffect(() => {
     saveComposeState(state);
   }, [state]);
 
-  React.useEffect(() => {
-    if (!incomingRequest) return;
-    const t = makeTab({
-      ...incomingRequest,
-      initialBodyTab: incomingRequest.kind === 'websocket'
-        ? 'frames'
-        : incomingRequest.kind === 'grpc'
-          ? 'message'
-          : 'headers',
-    });
-    setTabs(prev => [...prev, t]);
-    setActiveTabId(t.id);
-  }, [incomingRequest?.importId]);
-
-  const updateActive = (patch) => {
-    setTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, ...patch, dirty: patch.dirty ?? true } : t));
-  };
+  const updateActive = (patch) => openTabs.patch(activeId, { dirty: true, ...patch });
 
   const toggleCollection = (cid) => setState(prev => ({
     ...prev,
     collections: prev.collections.map(c => c.id === cid ? { ...c, open: !c.open } : c),
   }));
 
-  const openRequestInTab = (req) => {
-    const exists = tabs.find(t => t.name === req.name);
-    if (exists) { setActiveTabId(exists.id); return; }
-    const t = makeTab(req);
-    setTabs(prev => [...prev, t]);
-    setActiveTabId(t.id);
+  const openRequestInTab = ({ id: savedId, ...request }) => {
+    const open = tabs.find(t => t.savedId === savedId);
+    if (open) openTabs.show(open.id);
+    else openTabs.add({ ...request, savedId });
   };
-  const newTab = () => {
-    const t = makeTab();
-    setTabs(prev => [...prev, t]);
-    setActiveTabId(t.id);
+  const newTab = () => openTabs.add();
+  const closeTab = async ({ id, name, url, body, dirty }, e) => {
+    e.stopPropagation();
+    const losesWork = dirty && (url || body);
+    if (losesWork && !await confirmAction(`Close “${name}” without saving it?`, 'Close', 'danger')) return;
+    openTabs.close(id);
   };
-  const closeTab = (id, e) => {
-    e?.stopPropagation();
-    setTabs(prev => {
-      const next = prev.filter(t => t.id !== id);
-      if (id === activeTabId) setActiveTabId(next[next.length - 1]?.id || null);
-      return next;
-    });
+
+  const importCollections = async (e) => {
+    const [file] = e.target.files;
+    e.target.value = '';
+    try {
+      const added = readCollections(await file.text());
+      setState(prev => {
+        const known = new Set(prev.variables.map(v => v.key));
+        return {
+          collections: [...prev.collections, ...added.collections],
+          variables: [...prev.variables, ...added.variables.filter(v => !known.has(v.key))],
+        };
+      });
+    } catch (err) {
+      notifyError(`${file.name} cannot be imported. ${err.message}`);
+    }
   };
 
   const addCollection = () => {
-    const id = 'c_' + Date.now();
     setState(prev => ({
       ...prev,
-      collections: [...prev.collections, { id, name: `Collection ${prev.collections.length + 1}`, open: true, requests: [] }],
+      collections: [...prev.collections, { id: newId('c'), name: `Collection ${prev.collections.length + 1}`, open: true, requests: [] }],
     }));
   };
 
   const addVariable = () => {
-    const id = 'v_' + Date.now();
     setState(prev => ({
       ...prev,
-      variables: [...prev.variables, { id, enabled: true, key: `var_${prev.variables.length + 1}`, value: '' }],
+      variables: [...prev.variables, { id: newId('v'), enabled: true, key: `var_${prev.variables.length + 1}`, value: '' }],
     }));
   };
 
-  const saveActive = () => {
-    if (!active) return;
-    const savedId = active.savedId || 'r_' + Date.now();
-    setState(prev => {
-      const collections = prev.collections.length > 0
-        ? prev.collections
-        : [{ id: 'c_' + Date.now(), name: 'Collection 1', open: true, requests: [] }];
-      const target = collections[0];
-      const req = savedRequest(active, savedId, active.name || `${active.method} ${active.url || '/'}`);
-      return {
-        ...prev,
-        collections: collections.map(c => c.id === target.id
-          ? { ...c, open: true, requests: [...c.requests.filter(r => r.id !== req.id), req] }
-          : c),
-      };
-    });
-    updateActive({ savedId, dirty: false });
-  };
+  const resolveVars = React.useMemo(() => variableResolver(state.variables), [state.variables]);
 
   const send = async () => {
-    if (!active) return;
-    const started = performance.now();
-    const url = buildComposeUrl(active, resolveVars);
-    const validationError = validateComposeTargetForKind(active.kind, url);
-    if (validationError) {
-      updateActive({
-        response: {
-          status: 0,
-          statusText: 'Not sent',
-          timeMs: 0,
-          size: validationError.length,
-          body: validationError,
-          headers: {},
-          when: Date.now(),
-        },
-      });
-      return;
-    }
-    const headers = headersFromEntries(enabledPairs(active.headers).map(h => [h.key, resolveVars(h.value || '')]));
-    const authHeader = authHeaderValue(active, resolveVars);
-    if (authHeader && !Object.keys(headers).some(k => k.toLowerCase() === 'authorization')) {
-      headers.Authorization = authHeader;
-    }
-    if (active.body && !active.bodyEncoding && active.bodyMode === 'raw' && active.contentType && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
-      headers['content-type'] = active.contentType;
-    }
-    try {
-      const isWs = active.kind === 'websocket';
-      const endpoint = isWs ? '/admin/forward/websocket' : '/admin/forward';
-      const payload = isWs
-        ? {
-            url,
-            headers,
-            frames: enabledWsFrames(active.wsFrames).map(f => ({
-              opcode: f.opcode || 'text',
-              payload: resolveVars(f.payload || ''),
-            })),
-          }
-        : {
-            kind: active.kind === 'grpc' ? 'grpc' : 'http',
-            method: active.kind === 'grpc' ? 'POST' : active.method,
-            url,
-            headers,
-            body: active.bodyMode === 'none' || !active.body ? null : active.bodyEncoding ? active.body : resolveVars(active.body),
-            body_encoding: active.bodyEncoding,
-            apply_proxy_rules: active.applyProxyRules !== false,
-          };
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const contentType = res.headers.get('content-type') || '';
-      const text = await res.text();
-      let data = {};
-      if (contentType.includes('application/json') && text) {
-        try { data = JSON.parse(text); } catch { data = { body: text }; }
-      } else {
-        data = { body: text };
-      }
-      updateActive({
-        response: {
-          status: data.status || res.status,
-          statusText: data.headers?.['grpc-status']
-            ? `· gRPC ${window.grpcResult({ status: data.headers['grpc-status'], statusMessage: data.headers['grpc-message'] })}`
-            : data.statusText || data.status_text || res.statusText || '',
-          timeMs: Math.round(performance.now() - started),
-          size: data.body ? String(data.body).length : JSON.stringify(data.frames || []).length,
-          body: data.error || data.body || '',
-          frames: data.frames || null,
-          headers: data.headers || {},
-          protocol: data.protocol || null,
-          when: Date.now(),
-        },
-        dirty: false,
-      });
-    } catch (err) {
-      updateActive({
-        response: {
-          status: 0,
-          statusText: 'Failed',
-          timeMs: Math.round(performance.now() - started),
-          size: 0,
-          body: String(err),
-          headers: {},
-          when: Date.now(),
-        },
-      });
-    }
-  };
-
-  const resolveVars = (str) => {
-    if (!str) return '';
-    const env = {};
-    state.variables.filter(v => v.enabled).forEach(v => { env[v.key] = v.value; });
-    return String(str).replace(/\{\{(\w+)\}\}/g, (_, k) => env[k] || `{{${k}}}`);
+    const { id, response } = active;
+    const cancel = new AbortController();
+    openTabs.patch(id, { sending: cancel });
+    const reply = await forward(active, composedRequest(active, resolveVars), cancel.signal)
+      .catch(err => (cancel.signal.aborted ? response : noReply(String(err), 0)));
+    openTabs.patch(id, { sending: null, response: reply });
   };
 
   const actions = (
     <>
       <button className="btn" onClick={addCollection}><span style={{fontSize:14, lineHeight:0}}>＋</span> Collection</button>
       <button className="btn" onClick={() => downloadText(JSON.stringify(state, null, 2), 'oproxy-collections.json')}><Icon name="download" size={11} stroke={1.8} /> Export</button>
+      <button className="btn" onClick={() => importInput.current.click()}><Icon name="upload" size={11} stroke={1.8} /> Import</button>
+      <input ref={importInput} type="file" accept=".json,application/json" hidden aria-label="Collections file" onChange={importCollections} />
     </>
   );
 
@@ -548,13 +569,15 @@ function ComposeSurface({ incomingRequest }) {
                       <span className="cmp-coll-name" onDoubleClick={e => { e.stopPropagation(); setEditingCollId(c.id); setEditingCollName(c.name); }} title="Double-click to rename">{c.name}</span>
                     )}
                     <span className="cmp-coll-count">{c.requests.length}</span>
+                    <RemoveButton label={`Delete collection ${c.name}`} onClick={() => removeCollection(c)} />
                   </div>
                   {c.open && c.requests.map(r => (
                     <div key={r.id}
-                         className={'cmp-req' + (active && active.name === r.name ? ' on' : '')}
+                         className={'cmp-req' + (active?.savedId === r.id ? ' on' : '')}
                          onClick={() => openRequestInTab(r)}>
                       <span className="cell-method" data-m={r.kind === 'websocket' ? 'WS' : r.method}>{r.kind === 'websocket' ? 'WS' : r.method}</span>
-                      <span className="cmp-req-name">{r.name}</span>
+                      <span className="cmp-req-name" title={r.name}>{r.name}</span>
+                      <RemoveButton label={`Delete saved request ${r.name}`} onClick={() => removeRequest(r)} />
                     </div>
                   ))}
                 </div>
@@ -571,9 +594,9 @@ function ComposeSurface({ incomingRequest }) {
               {state.variables.map(v => (
                 <div key={v.id} className={'cmp-var' + (v.enabled ? '' : ' off')}>
                   <Toggle label={`Toggle variable ${v.key}`} on={v.enabled} onChange={(on) => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, enabled: on} : x)}))} />
-                  <span style={{ fontSize: 11, color: 'var(--text-mid)', minWidth: 0 }}>{v.key}</span>
                   <div className="cmp-var-k"><input aria-label="Variable name" value={v.key} onChange={e => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, key: e.target.value} : x)}))} /></div>
-                  <div className="cmp-var-v"><input aria-label="Variable value" value={v.value} title={v.value} onChange={e => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, value: e.target.value} : x)}))} /></div>
+                  <div className="cmp-var-v"><input aria-label="Variable value" value={v.value} title={v.value} onChange={e => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, value: e.target.value} : x)}))} placeholder="value" /></div>
+                  <RemoveButton label={`Delete variable ${v.key}`} onClick={() => setState(p => ({...p, variables: p.variables.filter(x => x.id !== v.id)}))} />
                 </div>
               ))}
             </div>
@@ -584,8 +607,8 @@ function ComposeSurface({ incomingRequest }) {
           <div className="cmp-tabs">
             {tabs.map(t => (
               <div key={t.id}
-                   className={'cmp-tab' + (t.id === activeTabId ? ' on' : '')}
-                   onClick={() => { if (editingTabId !== t.id) setActiveTabId(t.id); }}>
+                   className={'cmp-tab' + (t.id === activeId ? ' on' : '')}
+                   onClick={() => { if (editingTabId !== t.id) openTabs.show(t.id); }}>
                 <span className="cell-method" data-m={t.kind === 'websocket' ? 'WS' : t.method} style={{ fontSize: 10 }}>{t.kind === 'websocket' ? 'WS' : t.method}</span>
                 {editingTabId === t.id ? (
                   <input
@@ -600,23 +623,25 @@ function ComposeSurface({ incomingRequest }) {
                 ) : (
                   <span className="cmp-tab-name" onDoubleClick={e => { e.stopPropagation(); setEditingTabId(t.id); setEditingTabName(t.name); }} title="Double-click to rename">{t.name}{t.dirty && <span className="cmp-dirty">●</span>}</span>
                 )}
-                <button className="cmp-tab-x" onClick={(e) => closeTab(t.id, e)} aria-label={`Close request tab ${t.name}`}>×</button>
+                <button className="cmp-tab-x" onClick={(e) => closeTab(t, e)} aria-label={`Close request tab ${t.name}`}>×</button>
               </div>
             ))}
             <button className="cmp-tab-new" onClick={newTab} title="New tab" aria-label="New request tab">＋</button>
           </div>
 
-          {savingMode && (
-            <div className="cmp-save-bar">
+          {active && saving?.tabId === active.id && (
+            <form className="cmp-save-bar"
+                  onSubmit={e => { e.preventDefault(); saveAs(); }}
+                  onKeyDown={e => { if (e.key === 'Escape') setSaving(null); }}>
               <span style={{ fontSize: 11, color: 'var(--text-mid)', whiteSpace: 'nowrap' }}>Save as</span>
-              <input className="kvedit-i" value={saveName} onChange={e => setSaveName(e.target.value)} placeholder="Request name" style={{ flex: 1, minWidth: 0 }} aria-label="Save request name" />
-              <select className="kvedit-i" value={saveCollId} onChange={e => setSaveCollId(e.target.value)} style={{ width: 160 }} aria-label="Save to collection">
+              <input className="kvedit-i" value={saving.name} onChange={e => setSaving({ ...saving, name: e.target.value })} placeholder="Request name" style={{ flex: 1, minWidth: 0 }} aria-label="Save request name" autoFocus />
+              <select className="kvedit-i" value={saving.collectionId} onChange={e => setSaving({ ...saving, collectionId: e.target.value })} style={{ width: 160 }} aria-label="Save to collection">
                 {state.collections.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                 {state.collections.length === 0 && <option value="">New collection</option>}
               </select>
-              <button className="btn primary sm" onClick={doSave}>Save</button>
-              <button className="btn sm ghost" onClick={() => setSavingMode(false)}>Cancel</button>
-            </div>
+              <button className="btn primary sm" type="submit">Save</button>
+              <button className="btn sm ghost" type="button" onClick={() => setSaving(null)}>Cancel</button>
+            </form>
           )}
 
           {!active && (
@@ -625,14 +650,22 @@ function ComposeSurface({ incomingRequest }) {
             </div>
           )}
 
-          {active && <ComposeEditor key={active.id} tab={active} updateActive={updateActive} send={send} saveActive={saveActive} openSaveBar={openSaveBar} resolveVars={resolveVars} />}
+          {active && <ComposeEditor key={active.id} tab={active} updateActive={updateActive} send={send} save={savedIn(active.savedId) && save} openSaveBar={openSaveBar} resolveVars={resolveVars} />}
         </div>
       </div>
     </SurfaceShell>
   );
 }
 
-function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resolveVars }) {
+function RemoveButton({ label, onClick }) {
+  return (
+    <button className="kvedit-x cmp-remove" title={label} aria-label={label}
+            onClick={e => { e.stopPropagation(); onClick(); }}>×</button>
+  );
+}
+
+/** `save` is missing while the request is in no collection. */
+function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars }) {
   const [bodyTab, setBodyTab] = React.useState(() => {
     // Default to 'body'/'message' sub-tab when the tab already has body content,
     // so reopening a saved request with a payload lands on the body immediately.
@@ -643,10 +676,13 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
     }
     return 'headers';
   });
-  const [resTab, setResTab] = React.useState('body');
-  const resolved = resolveVars(tab.url);
-  const showResolved = resolved !== tab.url && tab.url.includes('{{');
-  const validationError = validateComposeTargetForKind(tab.kind, resolved);
+  const request = composedRequest(tab, resolveVars);
+  const showResolved = tab.url.includes('{{');
+  const validationError = validateComposeTargetForKind(tab.kind, request.url);
+  const unknown = unknownVariables([
+    ...request.headers.flat(), ...(request.bodyEncoding ? [] : [request.body || '']),
+    ...(tab.kind === 'websocket' ? request.frames.map(f => f.payload) : []),
+  ].join('\n'));
   const requestTabs = tab.kind === 'websocket'
     ? ['headers','params','frames']
     : tab.kind === 'grpc'
@@ -663,9 +699,6 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
     }
   }, [tab.id]);
 
-  React.useEffect(() => {
-    if (tab.response?.frames && resTab !== 'frames') setResTab('frames');
-  }, [tab.response?.when]);
 
   const handleUrlPaste = async (event) => {
     if (tab.kind !== 'http') return;
@@ -675,7 +708,7 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
     try {
       const parsed = await importCurlCommand(text);
       updateActive({
-        name: `${parsed.method || 'GET'} ${parsed.url || ''}`.trim(),
+        name: suggestedName({ name: UNTITLED, url: parsed.url || '' }),
         method: parsed.method || 'GET',
         url: parsed.url || '',
         headers: headerRowsFromObject(parsed.headers),
@@ -683,6 +716,7 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
         body: parsed.body || '',
         bodyEncoding: null,
         bodyMode: parsed.body ? 'raw' : 'none',
+        authType: 'none',
         contentType: contentTypeFromHeaders(parsed.headers),
         response: null,
         dirty: true,
@@ -695,11 +729,12 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
 
   const switchKind = (kind) => {
     if (kind === tab.kind) return;
-    const patch = { kind, response: null };
+    const scheme = kind === 'websocket' ? 'ws' : 'http';
+    const patch = { kind, response: null, url: tab.url.replace(/^(http|ws)(?=s?:\/\/)/i, scheme) };
     if (kind === 'websocket') {
       patch.method = 'GET';
       patch.bodyMode = 'none';
-      patch.wsFrames = tab.wsFrames?.length ? tab.wsFrames : DEFAULT_WS_FRAMES.map(f => ({ ...f, id: 'wf_' + Math.random().toString(36).slice(2, 8) }));
+      patch.wsFrames = tab.wsFrames?.length ? tab.wsFrames : [helloFrame()];
       setBodyTab('frames');
     } else if (kind === 'grpc') {
       patch.method = 'POST';
@@ -710,10 +745,19 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
       patch.method = tab.method === 'WS' ? 'GET' : (tab.method || 'GET');
       patch.bodyMode = tab.bodyMode === 'none' && tab.body ? 'raw' : tab.bodyMode;
       patch.contentType = tab.contentType?.startsWith('application/grpc') ? 'application/json' : tab.contentType;
-      const hasBody = ['POST', 'PUT', 'PATCH'].includes((patch.method || '').toUpperCase());
-      setBodyTab(hasBody ? 'body' : 'headers');
+      setBodyTab(METHODS_WITH_BODY.includes(patch.method) ? 'body' : 'headers');
     }
     updateActive(patch);
+  };
+
+  /** A body that was typed for another method stays here, but is not sent. */
+  const switchMethod = (method) => {
+    if (METHODS_WITH_BODY.includes(method)) {
+      updateActive({ method, bodyMode: 'raw' });
+      setBodyTab('body');
+    } else {
+      updateActive({ method, bodyMode: ['GET', 'HEAD'].includes(method) ? 'none' : tab.bodyMode });
+    }
   };
 
   return (
@@ -734,12 +778,9 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
                   aria-label="Request method"
                   value={tab.kind === 'grpc' ? 'POST' : tab.method}
                   disabled={tab.kind === 'grpc'}
-                  onChange={e => {
-                    updateActive({ method: e.target.value });
-                    if (['POST', 'PUT', 'PATCH'].includes(e.target.value)) setBodyTab('body');
-                  }}
+                  onChange={e => switchMethod(e.target.value)}
                   data-m={tab.kind === 'grpc' ? 'POST' : tab.method}>
-            {['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'].map(m => <option key={m}>{m}</option>)}
+            {[...new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', tab.method])].map(m => <option key={m}>{m}</option>)}
           </select>
         )}
         <input className="cmp-url"
@@ -747,11 +788,15 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
                placeholder={tab.kind === 'websocket' ? 'wss://{{base}}/socket' : tab.kind === 'grpc' ? 'https://{{base}}/pkg.Service/Method' : 'https://{{base}}/api/resource'}
                value={tab.url}
                onChange={e => updateActive({ url: e.target.value })}
+               onKeyDown={e => { if (e.key === 'Enter' && !validationError && !tab.sending) send(); }}
                onPaste={handleUrlPaste} />
-        <button className="btn primary" onClick={send} disabled={!!validationError}>
-          <Icon name="resume" size={10} /> Send
+        {tab.sending
+          ? <button className="btn" onClick={() => tab.sending.abort()} title="Stop waiting for the reply">Cancel</button>
+          : <button className="btn primary" onClick={send} disabled={!!validationError}><Icon name="resume" size={10} /> Send</button>}
+        <button className="btn" title={tab.kind === 'websocket' ? 'Copy as a websocat command' : 'Copy as a cURL command'}
+                onClick={() => copyText(buildComposeCommand(tab, resolveVars))}>
+          {tab.kind === 'websocket' ? 'websocat' : 'cURL'}
         </button>
-        <button className="btn" onClick={() => copyText(buildComposeCurl(tab, resolveVars))}>cURL</button>
         {tab.kind !== 'websocket' && (
           <label className="cmp-rules-toggle"
                  style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-faint)', flexShrink: 0, cursor: 'pointer' }}
@@ -760,10 +805,10 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
             Rules
           </label>
         )}
-        {tab.savedId
+        {save
           ? <>
-              <button className="btn" onClick={saveActive} title="Save changes to current collection">Save</button>
-              <button className="btn" onClick={openSaveBar} title="Save to a different name or collection">Save as…</button>
+              <button className="btn" onClick={save} disabled={!tab.dirty} title={tab.dirty ? 'Update the saved request' : 'No changes to save'}>Save</button>
+              <button className="btn" onClick={openSaveBar} title="Save a copy with another name or in another collection">Save as…</button>
             </>
           : <button className="btn" onClick={openSaveBar}>Save</button>
         }
@@ -771,13 +816,16 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
       {showResolved && (
         <div className="cmp-resolved">
           <span className="mute">→</span>
-          <span>{resolved}</span>
+          <span>{request.url}</span>
         </div>
       )}
       {validationError && (
         <div className="cmp-error">
           {validationError}
         </div>
+      )}
+      {unknown.length > 0 && (
+        <div className="cmp-error">There is no variable for {unknown.join(', ')}. It is sent as it is.</div>
       )}
 
       <div className="cmp-body-tabs">
@@ -789,7 +837,7 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
             {k === 'headers' && <span className="count">{tab.headers.filter(h => h.on).length}</span>}
             {k === 'params' && <span className="count">{tab.params.filter(p => p.on).length}</span>}
             {k === 'auth' && tab.authType !== 'none' && <span className="count">1</span>}
-            {(k === 'body' || k === 'message') && tab.body && <span className="count">1</span>}
+            {(k === 'body' || k === 'message') && request.body && <span className="count">1</span>}
             {k === 'frames' && <span className="count">{enabledWsFrames(tab.wsFrames).length}</span>}
           </button>
         ))}
@@ -850,21 +898,16 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
                 <select className="cmp-ct" value={tab.contentType}
                         aria-label="Request body content type"
                         onChange={e => updateActive({ contentType: e.target.value })}>
-                  <option>application/json</option>
-                  <option>text/plain</option>
-                  <option>text/html</option>
-                  <option>application/xml</option>
-                  <option>application/grpc+proto</option>
-                  <option>application/grpc+json</option>
+                  {[...new Set([...BODY_TYPES, tab.contentType])].map(type => <option key={type}>{type}</option>)}
                 </select>
               )}
               <div className="spacer" />
-              {tab.bodyMode !== 'none' && !tab.bodyEncoding && <button className="copy-btn" onClick={() => beautifyBody(tab, updateActive)}>Beautify</button>}
+              {tab.bodyMode !== 'none' && !tab.bodyEncoding && tab.contentType.includes('json') && <button className="copy-btn" onClick={() => beautifyBody(tab, updateActive)}>Beautify</button>}
             </div>
             {tab.bodyMode !== 'none' && tab.bodyEncoding && (
               <div className="mute" style={{ padding: 14 }}>
                 <p>Binary body, {fmtBytes(base64Size(tab.body))}. It is sent exactly as captured and cannot be edited as text.</p>
-                <button className="btn sm" onClick={() => window.downloadBytes(tab.body, 'body.bin')}>Download body</button>
+                <button className="btn sm" onClick={() => downloadBytes(tab.body, 'body.bin')}>Download body</button>
                 {' '}
                 <button className="btn sm ghost" onClick={() => updateActive({ body: '', bodyEncoding: null })}>Replace with text</button>
               </div>
@@ -880,58 +923,74 @@ function ComposeEditor({ tab, updateActive, send, saveActive, openSaveBar, resol
         )}
       </div>
 
-      {tab.response && (
-        <div className="cmp-response">
-          <div className="cmp-res-bar">
-            <span className="cell-status" data-c={String(tab.response.status)[0]} style={{ fontFamily: 'var(--font-mono)' }}>
-              {tab.response.status} {tab.response.statusText}
-            </span>
-            <span className="mute" style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>·</span>
-            <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text)' }}>{tab.response.timeMs} ms</span>
-            <span className="mute" style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>·</span>
-            <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text)' }}>{fmtBytes(tab.response.size)}</span>
-            <div className="spacer" />
-            <div className="cmp-body-tabs" style={{ margin: 0, border: 0 }}>
-              {(tab.response.frames ? ['frames','body','headers','timing'] : ['body','headers','timing']).map(k => (
-                <button key={k} className={'tab' + (resTab === k ? ' on' : '')} onClick={() => setResTab(k)} style={{ padding: '4px 10px' }}>
-                  {k}
-                </button>
-              ))}
-            </div>
-            <button className="icon-btn" onClick={() => updateActive({ response: null })} title="Close response" aria-label="Close response"><Icon name="x" size={12} /></button>
-          </div>
-          <div className="cmp-res-body">
-            {resTab === 'frames' && <FrameList frames={tab.response.frames || []} />}
-            {resTab === 'body' && (
-              <pre className="cmp-json">{typeof tab.response.body === 'string' ? tab.response.body : JSON.stringify(tab.response.body, null, 2)}</pre>
-            )}
-            {resTab === 'headers' && <HeaderList obj={tab.response.headers} />}
-            {resTab === 'timing' && (
-              <div style={{ padding: 12, fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
-                <div className="kv">
-                  {tab.response.protocol && (
-                    <>
-                      <div className="k">Protocol</div><div className="v">{tab.response.protocol.downstream}{tab.response.protocol.upstream ? ` → ${tab.response.protocol.upstream}` : ''}</div>
-                      <div className="k">Application</div><div className="v">{tab.response.protocol.application}</div>
-                      <div className="k">Body mode</div><div className="v">{tab.response.protocol.body_mode}</div>
-                    </>
-                  )}
-                  <div className="k">Request</div><div className="v">{tab.response.timeMs} ms</div>
-                  <div className="k">Total</div><div className="v hi">{tab.response.timeMs} ms</div>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
+      {tab.sending && <div className="cmp-sending" role="status">Waiting for the reply…</div>}
+      {tab.response && !tab.sending && (
+        <ResponsePane key={tab.response.when} response={tab.response} onClose={() => openTabs.patch(tab.id, { response: null })} />
       )}
     </>
+  );
+}
+
+function ResponsePane({ response, onClose }) {
+  const { status, statusText, error, frames, timeMs, size, headers, protocol } = response;
+  const views = error ? [] : frames ? ['frames', 'timing'] : ['body', 'headers', 'timing'];
+  const [view, setView] = React.useState(views[0]);
+  return (
+    <div className="cmp-response">
+      <div className="cmp-res-bar">
+        <span className="cell-status" data-c={status ? String(status)[0] : '5'}>{status || ''} {statusText}</span>
+        <span className="mute">·</span>
+        <span>{timeMs} ms</span>
+        {!error && <><span className="mute">·</span><span>{fmtBytes(size)}</span></>}
+        <div className="spacer" />
+        <div className="cmp-body-tabs">
+          {views.map(k => (
+            <button key={k} className={'tab' + (view === k ? ' on' : '')} onClick={() => setView(k)}>{k}</button>
+          ))}
+        </div>
+        <button className="icon-btn" onClick={onClose} title="Close response" aria-label="Close response"><Icon name="x" size={12} /></button>
+      </div>
+      <div className="cmp-res-body">
+        {error && <div className="cmp-no-reply" role="alert">{error}</div>}
+        {view === 'frames' && <FrameList frames={frames} />}
+        {view === 'body' && <ResponseBody response={response} />}
+        {view === 'headers' && <HeaderList obj={headers} />}
+        {view === 'timing' && (
+          <div className="kv" style={{ padding: 12 }}>
+            {protocol && (
+              <>
+                <div className="k">Protocol</div><div className="v">{protocol.downstream}{protocol.upstream ? ` → ${protocol.upstream}` : ''}</div>
+                <div className="k">Application</div><div className="v">{protocol.application}</div>
+                <div className="k">Body mode</div><div className="v">{protocol.body_mode}</div>
+              </>
+            )}
+            <div className="k">Total</div><div className="v hi">{timeMs} ms</div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ResponseBody({ response }) {
+  const contentType = headerValues(response.headers, 'content-type')[0] || '';
+  const text = decodeTextCapture(response, contentType);
+  if (text) return <pre className="cmp-json">{text}</pre>;
+  if (response.size === 0) return <div className="empty">The reply has no body.</div>;
+  const mime = contentType.split(';')[0].trim();
+  return (
+    <div className="cmp-binary">
+      {mime.startsWith('image/') && <img src={`data:${mime};base64,${response.body}`} alt="The image in the reply" />}
+      <span className="mute">{mime || 'Binary data'}, {fmtBytes(response.size)}</span>
+      <button className="btn sm" onClick={() => downloadBytes(response.body, 'body.bin')}>Download body</button>
+    </div>
   );
 }
 
 function WsFramesEditor({ frames, onChange }) {
   const update = (id, patch) => onChange(frames.map(f => f.id === id ? { ...f, ...patch } : f));
   const remove = (id) => onChange(frames.filter(f => f.id !== id));
-  const add = () => onChange([...frames, { id: 'wf_' + Date.now(), on: true, opcode: 'text', payload: '' }]);
+  const add = () => onChange([...frames, { ...helloFrame(), payload: '' }]);
   return (
     <div className="kvedit">
       <div className="kvedit-head ws">
@@ -966,7 +1025,7 @@ function FrameList({ frames }) {
       {frames.map((f, idx) => (
         <React.Fragment key={idx}>
           <div className="k">{f.direction} · {f.opcode}</div>
-          <div className="v" title={f.payload || ''}>{f.payload || `${f.payload_len || 0} bytes`}</div>
+          <div className="v" title={f.payload || ''}>{f.payload || fmtBytes(f.payload_len || 0)}</div>
         </React.Fragment>
       ))}
     </div>
@@ -993,7 +1052,7 @@ function HeaderList({ obj }) {
 function KvEditor({ items, onChange, addLabel, placeholderK, placeholderV }) {
   const update = (id, patch) => onChange(items.map(it => it.id === id ? { ...it, ...patch } : it));
   const remove = (id) => onChange(items.filter(it => it.id !== id));
-  const add = () => onChange([...items, { id: 'n' + Date.now(), on: true, key: '', value: '' }]);
+  const add = () => onChange([...items, { id: newId('n'), on: true, key: '', value: '' }]);
   return (
     <div className="kvedit">
       <div className="kvedit-head">
@@ -1015,4 +1074,4 @@ function KvEditor({ items, onChange, addLabel, placeholderK, placeholderV }) {
   );
 }
 
-window.ComposeSurface = ComposeSurface;
+Object.assign(window, { ComposeSurface, openInCompose });

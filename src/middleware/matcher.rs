@@ -16,6 +16,7 @@
 //! [`MatchMode`]: glob (`*` = any run, `?` = single char, anchored/full-string)
 //! by default, or regex (unanchored `is_match`) when opted in.
 
+use crate::core::forward::{ApplicationProtocol, BodyMode, ProtocolContext};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -100,21 +101,24 @@ pub struct MatchTarget {
     pub path: String,
     pub query: String,
     pub wire_protocol: Option<String>,
-    pub application_protocol: Option<String>,
-    pub body_mode: Option<String>,
+    /// Of a reply: its own, and those of the request that it answers.
+    pub application_protocols: Vec<ApplicationProtocol>,
+    pub body_modes: Vec<BodyMode>,
 }
 
 impl Location {
     /// Returns `true` if every set condition matches `target`.
     pub fn matches(&self, target: &MatchTarget) -> bool {
-        if let Some(proto) = self.protocol.as_deref().filter(|p| !p.is_empty()) {
-            match &target.protocol {
-                Some(actual) if actual.eq_ignore_ascii_case(proto) => {}
-                _ => return false,
-            }
+        if let Some(expected) = self.protocol.as_deref().filter(|p| !p.is_empty())
+            && !target.protocol.as_deref().is_some_and(|actual| {
+                actual.eq_ignore_ascii_case(expected)
+                    || http_scheme(actual).eq_ignore_ascii_case(expected)
+            })
+        {
+            return false;
         }
         if let Some(port) = self.port
-            && Some(port) != target.port
+            && Some(port) != target.effective_port()
         {
             return false;
         }
@@ -135,17 +139,20 @@ impl Location {
             .application_protocol
             .as_deref()
             .filter(|p| !p.is_empty())
-            && !matches_token(&target.application_protocol, expected)
+            && !target.speaks(expected)
         {
             return false;
         }
         if let Some(expected) = self.body_mode.as_deref().filter(|p| !p.is_empty())
-            && !matches_token(&target.body_mode, expected)
+            && !target
+                .body_modes
+                .iter()
+                .any(|mode| mode.match_value().eq_ignore_ascii_case(expected))
         {
             return false;
         }
         if let Some(host) = self.host.as_deref().filter(|h| !h.is_empty())
-            && !self.match_str(host, &target.host)
+            && !self.matches_host(host, target)
         {
             return false;
         }
@@ -180,6 +187,19 @@ impl Location {
         })
     }
 
+    /// Host names have no case. A pattern may include the port.
+    fn matches_host(&self, pattern: &str, target: &MatchTarget) -> bool {
+        let pattern = match self.mode {
+            MatchMode::Glob => pattern.to_ascii_lowercase(),
+            MatchMode::Regex => format!("(?i){pattern}"),
+        };
+        let host = target.host.to_ascii_lowercase();
+        self.match_str(&pattern, &host)
+            || target
+                .effective_port()
+                .is_some_and(|port| self.match_str(&pattern, &format!("{host}:{port}")))
+    }
+
     fn match_str(&self, pattern: &str, value: &str) -> bool {
         match self.mode {
             MatchMode::Glob => glob_match(pattern, value),
@@ -198,6 +218,34 @@ impl Location {
 }
 
 impl MatchTarget {
+    /// Of the request, also if this is its reply.
+    pub(crate) fn request_body_mode(&self) -> Option<BodyMode> {
+        self.body_modes.first().copied()
+    }
+
+    fn speaks(&self, expected: &str) -> bool {
+        use ApplicationProtocol::{Graphql, Grpc, Json};
+        let expected = expected.to_ascii_lowercase();
+        self.application_protocols.iter().any(|actual| {
+            match (expected.as_str(), actual) {
+                // All that is not a protocol of its own.
+                ("http", _) => *actual != Grpc && !self.body_modes.contains(&BodyMode::Tunnel),
+                ("json", Graphql | Json) => true,
+                _ => actual.match_value() == expected,
+            }
+        })
+    }
+
+    /// The port, also if the URL leaves it to the scheme.
+    fn effective_port(&self) -> Option<u16> {
+        self.port
+            .or_else(|| match http_scheme(self.protocol.as_deref()?) {
+                "http" => Some(80),
+                "https" => Some(443),
+                _ => None,
+            })
+    }
+
     /// Build a target from a proxied request. Parses host/port from
     /// [`RequestContext::host`] and path/query from
     /// [`RequestContext::uri`] (which may be origin-form `/p?q` or
@@ -208,9 +256,10 @@ impl MatchTarget {
         // Prefer host parsed from an absolute URI; otherwise the Host header.
         let host_authority = uri_host.unwrap_or_else(|| ctx.host.clone());
         let (host, port) = split_host_port(&host_authority);
-        let protocol = protocol.or_else(|| ctx.destination.as_deref().and_then(|d| parse_uri(d).0));
-        let (wire_protocol, application_protocol, body_mode) =
-            protocol_tokens(ctx.protocol_context.as_ref());
+        let protocol = protocol
+            .or_else(|| ctx.destination.as_deref().and_then(|d| parse_uri(d).0))
+            .or_else(|| scheme_of(ctx.protocol_context.as_ref()));
+        let context = ctx.protocol_context.as_ref();
         MatchTarget {
             protocol,
             method: ctx.method.clone(),
@@ -218,54 +267,61 @@ impl MatchTarget {
             port,
             path,
             query,
-            wire_protocol,
-            application_protocol,
-            body_mode,
+            wire_protocol: context.map(|context| context.downstream.match_value().to_string()),
+            application_protocols: context
+                .map(|context| context.application)
+                .into_iter()
+                .collect(),
+            body_modes: context
+                .map(|context| context.body_mode)
+                .into_iter()
+                .collect(),
         }
     }
 
     /// Build a target for matching against a response. Uses the originating
     /// request metadata injected by the engine into [`ResponseContext`]:
     /// `request_host` (authority) and `request_method`. Path/query are parsed
-    /// from `request_uri`. Protocol is not reliably available on responses and
-    /// is left as `None` (a Location with `protocol` set will not match).
+    /// from `request_uri`.
     pub fn from_response(ctx: &crate::middleware::ResponseContext) -> Self {
-        let (_, _, path, query) = parse_uri(&ctx.request_uri);
+        let (protocol, _, path, query) = parse_uri(&ctx.request_uri);
         let (host, port) = split_host_port(&ctx.request_host);
+        let context = ctx.protocol_context.as_ref();
         MatchTarget {
-            protocol: None,
+            protocol: protocol.or_else(|| scheme_of(ctx.protocol_context.as_ref())),
             method: ctx.request_method.clone(),
             host,
             port,
             path,
             query,
-            wire_protocol: ctx
-                .protocol_context
-                .as_ref()
-                .map(|p| p.downstream.match_value().to_string()),
-            application_protocol: ctx
-                .protocol_context
-                .as_ref()
-                .map(|p| p.application.match_value().to_string()),
-            body_mode: ctx
-                .protocol_context
-                .as_ref()
-                .map(|p| p.body_mode.match_value().to_string()),
+            wire_protocol: context.map(|context| context.downstream.match_value().to_string()),
+            application_protocols: context
+                .map(|context| context.application)
+                .into_iter()
+                .chain([ApplicationProtocol::of(&ctx.headers)])
+                .collect(),
+            body_modes: context
+                .map(|context| context.body_mode)
+                .into_iter()
+                .chain(ctx.body_mode)
+                .collect(),
         }
     }
 }
 
-fn protocol_tokens(
-    protocol: Option<&crate::core::forward::ProtocolContext>,
-) -> (Option<String>, Option<String>, Option<String>) {
-    match protocol {
-        Some(p) => (
-            Some(p.downstream.match_value().to_string()),
-            Some(p.application.match_value().to_string()),
-            Some(p.body_mode.match_value().to_string()),
-        ),
-        None => (None, None, None),
+/// WebSockets start as HTTP, so rules for `http` and `https` cover them.
+fn http_scheme(scheme: &str) -> &str {
+    match scheme {
+        "ws" => "http",
+        "wss" => "https",
+        other => other,
     }
+}
+
+fn scheme_of(protocol: Option<&ProtocolContext>) -> Option<String> {
+    protocol
+        .map(|protocol| protocol.scheme.clone())
+        .filter(|scheme| !scheme.is_empty())
 }
 
 fn matches_token(actual: &Option<String>, expected: &str) -> bool {
@@ -322,7 +378,7 @@ fn split_path_query(path_query: &str) -> (String, String) {
 
 /// Anchored wildcard match. `*` matches any run (including empty); `?` matches
 /// exactly one character. Comparison is over Unicode scalar values.
-fn glob_match(pattern: &str, value: &str) -> bool {
+pub fn glob_match(pattern: &str, value: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
     // Iterative backtracking matcher (linear-ish, no recursion blowup on `*`).
@@ -433,8 +489,8 @@ mod tests {
             path: path.into(),
             query: query.into(),
             wire_protocol: None,
-            application_protocol: None,
-            body_mode: None,
+            application_protocols: vec![],
+            body_modes: vec![],
         }
     }
 
@@ -456,6 +512,66 @@ mod tests {
         assert!(!loc.matches(&target("GET", "api.example.com", None, "/v1/users", "")));
         // path matches but host does not
         assert!(!loc.matches(&target("GET", "other.com", None, "/v2/users", "")));
+    }
+
+    #[test]
+    fn hosts_match_in_any_case_and_with_a_port() {
+        for (pattern, mode, host, port, expected) in [
+            (
+                "API.Example.com",
+                MatchMode::Glob,
+                "api.example.COM",
+                None,
+                true,
+            ),
+            ("^API", MatchMode::Regex, "api.example.com", None, true),
+            ("api.test:443", MatchMode::Glob, "api.test", None, true),
+            (
+                "api.test:8443",
+                MatchMode::Glob,
+                "api.test",
+                Some(8443),
+                true,
+            ),
+            ("api.test:8443", MatchMode::Glob, "api.test", None, false),
+            (
+                r"api\.test:8443$",
+                MatchMode::Regex,
+                "api.test",
+                Some(8443),
+                true,
+            ),
+        ] {
+            let location = Location {
+                host: Some(pattern.into()),
+                mode,
+                ..Default::default()
+            };
+            let target = target("GET", host, port, "/", "");
+            assert_eq!(location.matches(&target), expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn schemes_match_websockets_and_responses() {
+        let https = Location {
+            protocol: Some("https".into()),
+            port: Some(443),
+            ..Default::default()
+        };
+        let response = |uri: &str| crate::middleware::ResponseContext {
+            request_uri: uri.into(),
+            request_host: "a.test".into(),
+            ..Default::default()
+        };
+        for (uri, expected) in [
+            ("https://a.test/", true),
+            ("wss://a.test/", true),
+            ("http://a.test/", false),
+        ] {
+            let target = MatchTarget::from_response(&response(uri));
+            assert_eq!(https.matches(&target), expected, "{uri}");
+        }
     }
 
     #[test]
@@ -502,11 +618,11 @@ mod tests {
         };
         let mut t = target("POST", "h", None, "/", "");
         t.wire_protocol = Some("http2".into());
-        t.application_protocol = Some("grpc".into());
-        t.body_mode = Some("stream_messages".into());
+        t.application_protocols = vec![ApplicationProtocol::Grpc];
+        t.body_modes = vec![BodyMode::StreamMessages];
         assert!(loc.matches(&t));
 
-        t.application_protocol = Some("json".into());
+        t.application_protocols = vec![ApplicationProtocol::Json];
         assert!(!loc.matches(&t));
     }
 
@@ -552,6 +668,39 @@ mod tests {
             body: Bytes::new(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_reply_speaks_for_itself_and_for_its_request() {
+        let expects = |application: &str, body_mode: &str| Location {
+            application_protocol: Some(application.into())
+                .filter(|value: &String| !value.is_empty()),
+            body_mode: Some(body_mode.into()).filter(|value: &String| !value.is_empty()),
+            ..Default::default()
+        };
+        let request = ProtocolContext {
+            application: ApplicationProtocol::Graphql,
+            ..Default::default()
+        };
+        let mime = |mime: &str| [("content-type".to_string(), mime.to_string())];
+        let reply = |content_type, body_mode| {
+            MatchTarget::from_response(&crate::middleware::ResponseContext {
+                headers: mime(content_type).into_iter().collect(),
+                protocol_context: Some(request.clone()),
+                body_mode: Some(body_mode),
+                ..Default::default()
+            })
+        };
+        let events = reply("text/event-stream", BodyMode::StreamBytes);
+        for (application, body_mode) in [("sse", "stream_bytes"), ("graphql", ""), ("json", "")] {
+            assert!(
+                expects(application, body_mode).matches(&events),
+                "{application}"
+            );
+        }
+        assert!(!expects("binary", "").matches(&events));
+        assert!(expects("binary", "full").matches(&reply("image/png", BodyMode::Full)));
+        assert!(!expects("grpc", "").matches(&events) && expects("http", "").matches(&events));
     }
 
     #[test]
@@ -601,8 +750,8 @@ mod tests {
 
         let t = MatchTarget::from_request(&r);
         assert_eq!(t.wire_protocol.as_deref(), Some("http2"));
-        assert_eq!(t.application_protocol.as_deref(), Some("grpc"));
-        assert_eq!(t.body_mode.as_deref(), Some("stream_messages"));
+        assert_eq!(t.application_protocols, [ApplicationProtocol::Grpc]);
+        assert_eq!(t.body_modes, [BodyMode::StreamMessages]);
     }
 
     #[test]

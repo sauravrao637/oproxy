@@ -3,6 +3,7 @@ mod certs;
 mod config;
 mod control_plane;
 mod core;
+mod curl;
 mod diff;
 mod examples;
 mod export;

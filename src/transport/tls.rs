@@ -5,7 +5,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use crate::core::engine::ProxyEngine;
 use crate::transport::TransportContext;
 use crate::transport::http::DownstreamPeer;
 use crate::transport::lifecycle::drive_connection;
@@ -15,11 +14,7 @@ use crate::transport::websocket::{handle_websocket, is_websocket_upgrade};
 /// The client side of an intercepted connection.
 #[derive(Clone)]
 pub struct InterceptedClient {
-    /// Needed to hand a MITM'd WebSocket upgrade off to the same upgrade-aware
-    /// handler the plain (non-MITM) HTTP listener uses. The SOCKS5 MITM path has
-    /// none, so WS upgrades there fall through to the generic forward path,
-    /// which cannot perform an HTTP Upgrade and drops its headers.
-    pub transport: Option<TransportContext>,
+    pub transport: TransportContext,
     pub peer: Option<SocketAddr>,
     /// The place the connection still holds. A `CONNECT` tunnel has given it back.
     pub slot: Option<Arc<ConnectionSlot>>,
@@ -34,10 +29,6 @@ pub struct InterceptedClient {
 /// provider explicitly keeps runtime startup and lib tests deterministic.
 pub(crate) fn install_default_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
-
-pub fn is_tls_port(port: u16) -> bool {
-    matches!(port, 443 | 8443 | 4443)
 }
 
 /// ALPN protocols advertised by the MITM interceptor, in preference order.
@@ -65,30 +56,24 @@ pub fn build_mitm_server_config(
     Ok(Arc::new(cfg))
 }
 
+/// Reads the requests that a client sends over TLS. Fails if the client does not
+/// complete the handshake.
 pub async fn mitm_intercept<IO>(
     io: IO,
     hostname: String,
     authority: String,
-    engine: Arc<ProxyEngine>,
     ca: Arc<crate::certs::CertificateAuthority>,
-    handshake_timeout: Duration,
     client: InterceptedClient,
-) where
+) -> Result<(), String>
+where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let Some(tls_stream) = accept_mitm_tls(io, &hostname, &ca, handshake_timeout).await else {
-        return;
-    };
-
-    let negotiated = tls_stream
-        .get_ref()
-        .1
-        .alpn_protocol()
-        .map(|protocol| String::from_utf8_lossy(protocol).into_owned())
-        .unwrap_or_else(|| "http/1.1".to_string());
-    tracing::debug!(host = %hostname, alpn = %negotiated, "MITM TLS established");
-
-    serve_intercepted_http(tls_stream, hostname, authority, engine, negotiated, client).await;
+    let handshake_timeout = client.transport.handshake_timeout;
+    let tls_stream = accept_mitm_tls(io, &hostname, &ca, handshake_timeout).await?;
+    let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    tracing::debug!(host = %hostname, http2, "MITM TLS established");
+    serve_intercepted_http(tls_stream, format!("https://{authority}"), http2, client).await;
+    Ok(())
 }
 
 async fn accept_mitm_tls<IO>(
@@ -96,54 +81,36 @@ async fn accept_mitm_tls<IO>(
     hostname: &str,
     ca: &crate::certs::CertificateAuthority,
     handshake_timeout: Duration,
-) -> Option<tokio_rustls::server::TlsStream<IO>>
+) -> Result<tokio_rustls::server::TlsStream<IO>, String>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (cert_der, key_der) = ca
         .get_certificate_for_domain(hostname)
         .await
-        .map_err(|error| {
-            tracing::error!(%error, host = %hostname, "MITM cert generation failed");
-        })
-        .ok()?;
+        .map_err(|error| format!("No certificate could be made for {hostname}: {error}"))?;
     let server_config = build_mitm_server_config(cert_der, key_der)
-        .map_err(|error| {
-            tracing::error!(%error, host = %hostname, "MITM TLS ServerConfig failed");
-        })
-        .ok()?;
+        .map_err(|error| format!("The certificate for {hostname} cannot be used: {error}"))?;
     let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
     match timeout(handshake_timeout, acceptor.accept(io)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            tracing::debug!(error = %e, host = %hostname, "MITM TLS accept failed (client may not trust CA)");
-            return None;
-        }
-        Err(_) => {
-            tracing::debug!(host = %hostname, timeout_secs = handshake_timeout.as_secs(), "MITM TLS accept timed out");
-            return None;
-        }
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(error)) => Err(format!(
+            "The client ended the TLS handshake ({error}). It may not trust the oproxy CA certificate."
+        )),
+        Err(_) => Err("The client did not complete the TLS handshake in time.".to_string()),
     }
-    .into()
 }
 
-async fn serve_intercepted_http<IO>(
-    tls_stream: tokio_rustls::server::TlsStream<IO>,
-    hostname: String,
-    authority: String,
-    engine: Arc<ProxyEngine>,
-    negotiated: String,
+/// Serves requests that came through a tunnel to `origin`, which includes the port.
+pub async fn serve_intercepted_http<IO>(
+    io: IO,
+    origin: String,
+    http2: bool,
     client: InterceptedClient,
 ) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let tls_io = hyper_util::rt::TokioIo::new(tls_stream);
-    let engine_ref = engine.clone();
-    // Forward to the FULL CONNECT authority (host:port). Using just the hostname
-    // here dropped non-443 ports, sending every intercepted request to :443 and
-    // 502-ing for origins on other ports. The cert above still uses the bare
-    // hostname for SNI/CN.
-    let dest_ref = format!("https://{}", authority);
+    let io = hyper_util::rt::TokioIo::new(io);
     // One downstream identity per intercepted connection so multiplexed
     // h2 streams to the same MITM'd origin group together.
     let conn = crate::transport::http::DownstreamConn::new();
@@ -151,9 +118,9 @@ async fn serve_intercepted_http<IO>(
     let slot = client.slot.clone();
     let request_slot = client.slot.clone();
 
+    let served_origin = origin.clone();
     let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-        let eng = engine_ref.clone();
-        let dest = dest_ref.clone();
+        let origin = served_origin.clone();
         let client = client.clone();
         if let Some(peer) = client.peer {
             req.extensions_mut().insert(DownstreamPeer(peer));
@@ -161,33 +128,22 @@ async fn serve_intercepted_http<IO>(
         req.extensions_mut().insert(conn.clone());
         let slot = request_slot.clone();
         let request = async move {
-            // Mirror the plain (non-MITM) HTTP listener's dispatch: a WS upgrade
-            // must be handed to the upgrade-aware handler *before* it's funneled
-            // into the generic reqwest-based forward path below, which cannot
-            // perform an HTTP Upgrade and silently drops the Upgrade/Connection
-            // headers on the upstream leg.
-            if is_websocket_upgrade(&req)
-                && let InterceptedClient {
-                    transport: Some(transport),
-                    peer,
-                    shutdown,
-                    ..
-                } = client
-            {
-                let session_id = uuid::Uuid::new_v4().to_string();
-                // `dest` (`https://{authority}`) is the same MITM-resolved
-                // destination the buffered path uses below; a decrypted WS
-                // upgrade's own request line carries no scheme, so without
-                // this `handle_websocket` would misdial `ws://host:80`
-                // instead of `wss://` on the real CONNECT'd port.
-                return Ok::<_, std::convert::Infallible>(
-                    handle_websocket(req, transport, session_id, peer, shutdown, Some(dest)).await,
-                );
-            }
-            let req = req.map(axum::body::Body::new);
-            Ok::<_, std::convert::Infallible>(
-                eng.handle_request_with_destination(req, Some(dest)).await,
-            )
+            let InterceptedClient {
+                transport,
+                peer,
+                shutdown,
+                ..
+            } = client;
+            let response = if is_websocket_upgrade(&req) {
+                handle_websocket(req, transport, peer, shutdown, Some(origin)).await
+            } else {
+                let req = req.map(axum::body::Body::new);
+                let engine = transport.engine;
+                engine
+                    .handle_request_with_destination(req, Some(origin))
+                    .await
+            };
+            Ok::<_, std::convert::Infallible>(response)
         };
         async move {
             match slot {
@@ -206,9 +162,9 @@ async fn serve_intercepted_http<IO>(
     // support for WebSocket) for http/1.1 and unknown.
     let executor = hyper_util::rt::TokioExecutor::new();
     let connection = async {
-        let result = if negotiated == "h2" {
+        let result = if http2 {
             drive_connection(
-                hyper::server::conn::http2::Builder::new(executor).serve_connection(tls_io, svc),
+                hyper::server::conn::http2::Builder::new(executor).serve_connection(io, svc),
                 |connection| connection.graceful_shutdown(),
                 connection_shutdown,
             )
@@ -217,14 +173,14 @@ async fn serve_intercepted_http<IO>(
         } else {
             drive_connection(
                 hyper_util::server::conn::auto::Builder::new(executor)
-                    .serve_connection_with_upgrades(tls_io, svc),
+                    .serve_connection_with_upgrades(io, svc),
                 |connection| connection.graceful_shutdown(),
                 connection_shutdown,
             )
             .await
         };
         if let Err(e) = result {
-            tracing::debug!(error = %e, host = %hostname, "MITM connection closed");
+            tracing::debug!(error = %e, %origin, "Intercepted connection closed");
         }
     };
     match slot {

@@ -105,7 +105,7 @@ pub(super) async fn update_webhook(
     }
     let mut hooks = state.webhooks.write().await;
     if let Some(h) = hooks.iter_mut().find(|h| h.id == id) {
-        *h = updated;
+        h.change_to(updated);
         if let Err(e) = storage::save_webhooks(&state.storage_path, &hooks).await {
             return storage_error_response(e);
         }

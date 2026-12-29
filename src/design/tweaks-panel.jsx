@@ -159,8 +159,16 @@ const __TWEAKS_STYLE = `
 // ── useTweaks ───────────────────────────────────────────────────────────────
 // Single source of truth for tweak values. setTweak persists via the host
 // (__edit_mode_set_keys → host rewrites the EDITMODE block on disk).
+const TWEAKS_KEY = 'oproxy.tweaks';
+function savedTweaks() {
+  try { return JSON.parse(localStorage.getItem(TWEAKS_KEY)); } catch { return null; }
+}
+
 function useTweaks(defaults) {
-  const [values, setValues] = React.useState(defaults);
+  const [values, setValues] = React.useState(() => ({ ...defaults, ...savedTweaks() }));
+  React.useEffect(() => {
+    try { localStorage.setItem(TWEAKS_KEY, JSON.stringify(values)); } catch { /* storage is off */ }
+  }, [values]);
   // Accepts either setTweak('key', value) or setTweak({ key: value, ... }) so a
   // useState-style call doesn't write a "[object Object]" key into the persisted
   // JSON block.

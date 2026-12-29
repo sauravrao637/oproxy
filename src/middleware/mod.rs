@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -319,11 +320,13 @@ pub struct ServedMock {
     pub behavior: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InterceptedResponse {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// Headers that follow the body.
+    pub trailers: HeaderMap,
     /// Session tags to attach when this response is recorded (e.g. "mock").
     pub tags: Vec<String>,
     /// Metadata for terminal mock behaviors. Kept separate from tags so the
@@ -517,6 +520,12 @@ pub struct ResponseContext {
     /// Headers that follow the body, such as the `grpc-status` of a call.
     #[serde(skip)]
     pub trailers: HeaderMap,
+    /// How the body arrives from the server, if it came from one.
+    #[serde(skip)]
+    pub body_mode: Option<crate::core::forward::BodyMode>,
+    /// The encoding that oproxy undid to read the body, and the size before that.
+    #[serde(skip)]
+    pub decoded_from: Option<(String, usize)>,
 }
 
 impl ResponseContext {
@@ -543,12 +552,6 @@ impl ResponseContext {
 
     pub fn push_flow(&mut self, event: RequestFlowEvent) {
         push_flow_event(&mut self.flow, event);
-    }
-
-    pub fn extend_flow(&mut self, events: Vec<RequestFlowEvent>) {
-        for event in events {
-            self.push_flow(event);
-        }
     }
 }
 
@@ -857,7 +860,11 @@ pub trait Middleware: Send + Sync {
     /// The engine then drives the observer through four lifecycle stages — see
     /// [`BodyObserver`]. The observer must own all state it needs; it must NOT
     /// borrow from `&self`.
-    fn stream_observer(&self, _req: &RequestContext) -> Option<Box<dyn BodyObserver>> {
+    fn stream_observer(
+        &self,
+        _req: &RequestContext,
+        _body_limit: usize,
+    ) -> Option<Box<dyn BodyObserver>> {
         None
     }
 }
@@ -917,8 +924,21 @@ fn query_parts(query: &str) -> impl Iterator<Item = &str> {
 }
 
 fn is_param(part: &str, name: &str) -> bool {
-    part.split('=').next() == Some(name)
+    let key = part.split('=').next().unwrap_or_default();
+    key == name || percent_decode_str(key).eq(name.bytes())
 }
+
+/// What would end a parameter or change its meaning. A `%` stays, because people
+/// also enter values that are encoded already.
+const IN_QUERY: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'&')
+    .add(b'+')
+    .add(b'<')
+    .add(b'=')
+    .add(b'>');
 
 fn with_query(path: &str, parts: &[&str]) -> String {
     if parts.is_empty() {
@@ -931,7 +951,8 @@ fn with_query(path: &str, parts: &[&str]) -> String {
 /// Changes one parameter and leaves the others exactly as they were.
 pub fn set_query_param(uri: &str, name: &str, value: &str) -> String {
     let (path, query) = split_path_query(uri);
-    let param = format!("{name}={value}");
+    let encoded = |text| utf8_percent_encode(text, IN_QUERY);
+    let param = format!("{}={}", encoded(name), encoded(value));
     let mut parts: Vec<_> = query_parts(&query).collect();
     match parts.iter_mut().find(|part| is_param(part, name)) {
         Some(part) => *part = &param,

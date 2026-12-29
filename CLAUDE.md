@@ -21,6 +21,9 @@ cargo test <test_name>
 # Run tests in a specific module
 cargo test middleware::plugins::jwt_inspector
 
+# Fuzz the parsers (Linux, nightly Rust, cargo-fuzz)
+make fuzz FUZZ_SECONDS=60
+
 # Lint
 cargo clippy -- -D warnings
 
@@ -35,7 +38,7 @@ cargo run
 
 ### Three-layer separation
 
-1. **Transport** (`main.rs`, `core/engine.rs`) — hyper accept loop, CONNECT handling, MITM TLS, reqwest forwarding  
+1. **Transport** (`main.rs`, `core/engine/`) — hyper accept loop, CONNECT handling, MITM TLS, reqwest forwarding  
 2. **Traffic manipulation** (`middleware/`) — inspect, rewrite, throttle, pause, mock  
 3. **Control plane** (`control_plane/`, `api/`, `storage.rs`) — axum REST API, web UI, JSON persistence
 
@@ -47,13 +50,20 @@ hyper accept loop (main.rs)
   └─ all other requests → proxy_dispatch_layer (axum middleware)
        ├─ Host == localhost → axum router (management UI / API)
        └─ else → ProxyEngine::handle_request()
-            1. Buffer body (up to max_body_bytes)
-            2. Run Request Middleware Chain (insertion order)
-            3. Strip internal headers, resolve target URL
-            4. Forward via reqwest
-            5. Run Response Middleware Chain (reverse order)
-            6. Return to client
+            1. receive_request        read the head; hold the body up to max_body_bytes
+            2. apply_request_rules    request middleware in insertion order; may answer itself
+            3. prepare_upstream       pick the server, apply DNS overrides, strip headers
+            4. send                   forward with reqwest
+            5. choose_delivery        hold the reply, or pass it on as it arrives
+            6. receive_whole / relay  response middleware in reverse order
+            7. record_reply           complete the session
 ```
+
+`core/engine/` has one module per step, and `InFlight` (`in_flight.rs`) is the exchange that
+moves through them. Compose and replay (`control_plane/forward.rs`) use the same steps, so a
+fix in one place holds for every sender. With no rule in the way, both sides must receive
+exactly what the other one sent: `tests/test_transparency.rs` checks that and lists the few
+allowed differences.
 
 ### Middleware system
 
@@ -106,7 +116,7 @@ any client-supplied `x-oproxy-*` request header before forwarding).
 | `RequestContext.inspector: InspectorData` | JWT / GraphQL / gRPC inspectors | InspectionMiddleware | Parsed inspector data → `Exchange.inspector_data` |
 | `RequestContext.mock_response: Option<InterceptedResponse>` | Mock / Rewrite / Lua abort / Breakpoint timeout | engine.rs on StopAndReturn | Short-circuit response returned instead of forwarding |
 
-`InterceptedResponse { status: u16, headers, body: Bytes, tags: Vec<String> }` carries
+`InterceptedResponse { status: u16, headers, body: Bytes, trailers, tags: Vec<String> }` carries
 the body as raw `Bytes`, so binary mock payloads survive without base64. The MITM TLS
 layer passes its target via `engine.handle_request_with_destination(req, dest)` rather
 than a header. `ResponseContext.tags: Vec<String>` carries session tags (e.g. `"mock"`)
@@ -171,9 +181,9 @@ Key env vars: `OPROXY_PORT`, `OPROXY_BIND_HOST`, `OPROXY_MITM_ENABLED`, `OPROXY_
 
 `SessionManager` is an `RwLock<IndexMap<String, Exchange>>` with a cap-based eviction (oldest dropped when `max_sessions` is reached) and a `broadcast::Sender<()>` that fires on every change (SSE + webhook dispatcher).
 
-### SOCKS5 listener
+### Tunnels
 
-`transport/socks5.rs` implements RFC 1928 no-auth handshake. Integrated in `main.rs` when `config.socks5_port` is set — second `TcpListener` calls `transport::socks5::handshake()` then either `tunnel()` (plain TCP) or MITM path.
+`transport/tunnel.rs` serves what `CONNECT` (`transport/connect.rs`) and the optional SOCKS5 listener (`transport/socks5.rs`, RFC 1928 without authentication, on `config.socks5_port`) open. `Tunnel::open` applies the rules for tunnels; `Tunnel::serve` looks at the first bytes: TLS goes to `transport/tls.rs`, plain HTTP/1 is served directly, and anything else is copied unread and recorded by `core/engine/tunnel_sessions.rs`. WebSockets (`transport/websocket.rs`) use the engine's clients to connect, so trust, DNS overrides and the upstream proxy apply to them.
 
 ### Lua scripting
 

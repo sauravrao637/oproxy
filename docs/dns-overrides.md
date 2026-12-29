@@ -35,8 +35,8 @@ start oproxy with `OPROXY_INSECURE_UPSTREAM=true`.
 ## Caveats
 
 - Matching is exact on the hostname and ignores case. Wildcards are not supported.
-- The address is not checked when it is saved. If it is neither an IP address nor a name
-  that resolves, matching requests fail with 502 and say why.
+- The address is an IP address or a host name. If the name does not resolve, matching requests
+  fail with 502 and say why.
 - Overridden hosts are connected to directly, even when an upstream proxy is set, because
   that proxy would look up the name itself.
 - Compose skips overrides when **Apply proxy rules** is off.

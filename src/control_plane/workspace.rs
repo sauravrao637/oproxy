@@ -10,6 +10,7 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::AppState;
+use crate::api::OTHER_METHODS;
 
 use super::assistant_payload_repair::repair_assistant_payload;
 
@@ -24,11 +25,20 @@ const MAX_FEATURE_VIEW_KEY_LEN: usize = 64;
 const MAX_FEATURE_VIEW_COUNT: usize = 32;
 
 const ALLOWED_METHODS: &[&str] = &[
-    "GET", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "HEAD",
+    "GET",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "CONNECT",
+    "OPTIONS",
+    "HEAD",
+    OTHER_METHODS,
 ];
 const ALLOWED_STATUS_BUCKETS: &[&str] = &["1", "2", "3", "4", "5", "-"];
 const ALLOWED_SORT_KEYS: &[&str] = &[
-    "idx", "method", "status", "host", "path", "type", "reqSize", "total", "ts", "protocol",
+    "idx", "method", "status", "host", "path", "type", "reqSize", "total", "ts", "protocol", "app",
+    "source", "tls", "size",
 ];
 const WORKSPACE_ACTION_PREFIX: &str = "wa_";
 
@@ -261,8 +271,8 @@ pub(crate) struct WorkspaceSort {
 impl Default for WorkspaceSort {
     fn default() -> Self {
         Self {
-            key: "idx".to_string(),
-            dir: SortDirection::Asc,
+            key: "ts".to_string(),
+            dir: SortDirection::Desc,
         }
     }
 }
@@ -890,15 +900,15 @@ mod tests {
         assert_eq!(
             workspace.sessions_view.methods,
             vec![
-                "GET", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "HEAD"
+                "GET", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "HEAD", "OTHER"
             ]
         );
         assert_eq!(
             workspace.sessions_view.status_buckets,
             vec!["1", "2", "3", "4", "5", "-"]
         );
-        assert_eq!(workspace.sessions_view.sort.key, "idx");
-        assert_eq!(workspace.sessions_view.sort.dir, SortDirection::Asc);
+        assert_eq!(workspace.sessions_view.sort.key, "ts");
+        assert_eq!(workspace.sessions_view.sort.dir, SortDirection::Desc);
         assert_eq!(
             workspace.sessions_view.view_mode,
             SessionsViewMode::Sequence
@@ -912,12 +922,12 @@ mod tests {
 
         assert_eq!(value["active_surface"], "sessions");
         assert_eq!(value["sessions_view"]["view_mode"], "sequence");
-        assert_eq!(value["sessions_view"]["sort"]["key"], "idx");
-        assert_eq!(value["sessions_view"]["sort"]["dir"], "asc");
+        assert_eq!(value["sessions_view"]["sort"]["key"], "ts");
+        assert_eq!(value["sessions_view"]["sort"]["dir"], "desc");
         assert_eq!(
             value["sessions_view"]["methods"],
             serde_json::json!([
-                "GET", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "HEAD"
+                "GET", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "HEAD", "OTHER"
             ])
         );
     }

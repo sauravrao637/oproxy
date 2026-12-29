@@ -1,14 +1,17 @@
+use crate::core::forward::BodyMode;
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
     Middleware, MiddlewareAction, RequestContext, ResponseContext, full_body_if,
 };
-use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
+use crate::session::{
+    FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent, SessionEvent, SharedSessionManager,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{RwLock, oneshot};
 use uuid::Uuid;
@@ -16,7 +19,7 @@ use uuid::Uuid;
 // Breakpoints auto-drop after this long so no request handler leaks if the UI is closed.
 const BREAKPOINT_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BreakpointType {
     Request,
     Response,
@@ -38,19 +41,15 @@ pub enum BreakpointTier {
 
 impl BreakpointTier {
     pub(crate) fn is_compatible_with_target(self, target: &MatchTarget) -> bool {
+        use BodyMode::{Frames, StreamBytes, StreamMessages, Tunnel};
+        let mode = target.request_body_mode();
         match self {
             BreakpointTier::Head => true,
-            BreakpointTier::Body => !matches!(
-                target.body_mode.as_deref(),
-                Some("tunnel" | "frames" | "stream_bytes" | "stream_messages")
-            ),
-            BreakpointTier::Frame => {
-                matches!(
-                    target.body_mode.as_deref(),
-                    Some("frames" | "stream_messages")
-                )
+            BreakpointTier::Body => {
+                !matches!(mode, Some(Tunnel | Frames | StreamBytes | StreamMessages))
             }
-            BreakpointTier::Tunnel => matches!(target.body_mode.as_deref(), Some("tunnel")),
+            BreakpointTier::Frame => matches!(mode, Some(Frames | StreamMessages)),
+            BreakpointTier::Tunnel => mode == Some(Tunnel),
         }
     }
 }
@@ -105,7 +104,8 @@ pub enum BreakpointResolution {
 
 pub struct BreakpointManager {
     pub rules: Arc<RwLock<Vec<BreakpointRule>>>,
-    pub pending: Arc<RwLock<HashMap<String, PendingBreakpoint>>>,
+    /// Exchanges on hold. The lock is never held for long.
+    pending: Mutex<HashMap<String, PendingBreakpoint>>,
     diagnostics: Arc<RwLock<Vec<BreakpointDiagnostic>>>,
 }
 
@@ -113,7 +113,7 @@ impl BreakpointManager {
     pub fn new() -> Self {
         Self {
             rules: Arc::new(RwLock::new(Vec::new())),
-            pending: Arc::new(RwLock::new(HashMap::new())),
+            pending: Mutex::default(),
             diagnostics: Arc::new(RwLock::new(Vec::new())),
         }
     }
@@ -127,13 +127,17 @@ impl BreakpointManager {
         id: &str,
         resolution: BreakpointResolution,
     ) -> Result<(), String> {
-        let mut pending = self.pending.write().await;
-        if let Some(bp) = pending.remove(id) {
+        let held = self.pending().remove(id);
+        if let Some(bp) = held {
             let _ = bp.tx.send(resolution);
             Ok(())
         } else {
             Err("Breakpoint not found".to_string())
         }
+    }
+
+    pub fn pending(&self) -> MutexGuard<'_, HashMap<String, PendingBreakpoint>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub async fn list_rules(&self) -> Vec<BreakpointRule> {
@@ -161,8 +165,13 @@ impl BreakpointManager {
             host: target.host.clone(),
             path: target.path.clone(),
             wire_protocol: target.wire_protocol.clone(),
-            application_protocol: target.application_protocol.clone(),
-            body_mode: target.body_mode.clone(),
+            application_protocol: target
+                .application_protocols
+                .first()
+                .map(|protocol| protocol.match_value().to_string()),
+            body_mode: target
+                .request_body_mode()
+                .map(|mode| mode.match_value().to_string()),
         });
         const MAX_DIAGNOSTICS: usize = 50;
         if diagnostics.len() > MAX_DIAGNOSTICS {
@@ -224,7 +233,8 @@ impl BreakpointManager {
                 target,
                 format!(
                     "{:?} breakpoint is incompatible with body mode {:?}",
-                    rule.tier, target.body_mode
+                    rule.tier,
+                    target.request_body_mode().map(BodyMode::match_value)
                 ),
             )
             .await;
@@ -244,13 +254,13 @@ impl BreakpointManager {
             .any(|r| r.enabled && r.tier == BreakpointTier::Frame)
     }
 
-    pub async fn pause_frame(
+    /// The rule of this tier that holds an exchange.
+    async fn pausing_rule(
         &self,
-        session_manager: &crate::session::SharedSessionManager,
-        session_id: &str,
-        context: BreakpointContext,
-    ) -> BreakpointResolution {
-        let (target, bp_type) = match &context {
+        tier: BreakpointTier,
+        context: &BreakpointContext,
+    ) -> Option<BreakpointRule> {
+        let (target, bp_type) = match context {
             BreakpointContext::Request(ctx) => {
                 (MatchTarget::from_request(ctx), BreakpointType::Request)
             }
@@ -258,55 +268,110 @@ impl BreakpointManager {
                 (MatchTarget::from_response(ctx), BreakpointType::Response)
             }
         };
-        // Per-frame hot path: find the matching rule under the read lock and
-        // clone only that rule (no whole-vec clone per frame).
-        let rule = {
-            let rules = self.rules.read().await;
-            rules
-                .iter()
-                .find(|rule| {
-                    rule.enabled
-                        && std::mem::discriminant(&rule.bp_type) == std::mem::discriminant(&bp_type)
-                        && rule.tier == BreakpointTier::Frame
-                        && rule.tier.is_compatible_with_target(&target)
-                        && rule.location.matches(&target)
-                })
-                .cloned()
-        };
-        let Some(rule) = rule else {
+        let rules = self.rules.read().await;
+        let pausing = rules.iter().find(|rule| {
+            rule.enabled
+                && rule.bp_type == bp_type
+                && rule.tier == tier
+                && rule.tier.is_compatible_with_target(&target)
+                && rule.location.matches(&target)
+        });
+        pausing.cloned()
+    }
+
+    pub async fn pauses(&self, tier: BreakpointTier, context: &BreakpointContext) -> bool {
+        self.pausing_rule(tier, context).await.is_some()
+    }
+
+    /// Holds a tunnel, a frame or a message if a rule of its tier says so. One that
+    /// nobody decides about is dropped.
+    pub async fn pause(
+        &self,
+        sessions: &SharedSessionManager,
+        session_id: &str,
+        tier: BreakpointTier,
+        context: BreakpointContext,
+    ) -> BreakpointResolution {
+        if !self.pauses(tier, &context).await {
             return BreakpointResolution::Continue;
-        };
+        }
+        self.hold(sessions, Some(session_id), context)
+            .await
+            .unwrap_or(BreakpointResolution::Drop)
+    }
 
-        let bp_id = Uuid::new_v4().to_string();
-        session_manager.mark_paused(session_id);
-        session_manager.append_event(
+    /// Waits for the user's decision. Returns nothing if it takes too long.
+    async fn hold(
+        &self,
+        sessions: &SharedSessionManager,
+        session_id: Option<&str>,
+        context: BreakpointContext,
+    ) -> Option<BreakpointResolution> {
+        let id = Uuid::new_v4().to_string();
+        if let Some(session_id) = session_id {
+            let breakpoint_id = id.clone();
+            let event = SessionEvent::BreakpointPaused { breakpoint_id };
+            sessions.mark_paused(session_id);
+            sessions.append_event(session_id, event);
+        }
+        let bp_type = match context {
+            BreakpointContext::Request(_) => BreakpointType::Request,
+            BreakpointContext::Response(_) => BreakpointType::Response,
+        };
+        let (tx, decision) = oneshot::channel();
+        let held = PendingBreakpoint {
+            id: id.clone(),
+            bp_type,
+            context,
+            tx,
+        };
+        self.pending().insert(id.clone(), held);
+        let _release = Release {
+            manager: self,
+            sessions,
             session_id,
-            crate::session::SessionEvent::BreakpointPaused {
-                breakpoint_id: bp_id.clone(),
-            },
-        );
-
-        let (tx, rx) = oneshot::channel();
-        self.pending.write().await.insert(
-            bp_id.clone(),
-            PendingBreakpoint {
-                id: bp_id.clone(),
-                bp_type: rule.bp_type,
-                context,
-                tx,
-            },
-        );
-
-        let resolution = match tokio::time::timeout(BREAKPOINT_TIMEOUT, rx).await {
-            Ok(Ok(resolution)) => resolution,
-            Ok(Err(_)) | Err(_) => {
-                self.pending.write().await.remove(&bp_id);
-                tracing::warn!(id = %bp_id, "Frame breakpoint timed out, dropping frame");
-                BreakpointResolution::Drop
-            }
+            id: &id,
         };
-        session_manager.clear_paused(session_id);
-        resolution
+        let decision = tokio::time::timeout(BREAKPOINT_TIMEOUT, decision).await;
+        if decision.is_err() {
+            tracing::warn!(%id, "Nobody decided about a breakpoint in time");
+        }
+        decision.ok()?.ok()
+    }
+}
+
+#[cfg(test)]
+impl BreakpointManager {
+    /// Waits until something is on hold.
+    pub(crate) async fn next_held(&self) -> (String, BreakpointContext) {
+        loop {
+            let held = self
+                .pending()
+                .iter()
+                .next()
+                .map(|(id, held)| (id.clone(), held.context.clone()));
+            if let Some(held) = held {
+                return held;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+/// Ends the hold on an exchange, also if its client gives up.
+struct Release<'a> {
+    manager: &'a BreakpointManager,
+    sessions: &'a SharedSessionManager,
+    session_id: Option<&'a str>,
+    id: &'a str,
+}
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.manager.pending().remove(self.id);
+        if let Some(session_id) = self.session_id {
+            self.sessions.clear_paused(session_id);
+        }
     }
 }
 
@@ -382,7 +447,6 @@ impl Middleware for BreakpointMiddleware {
         // generating a fresh one and creating a duplicate ghost session.
         ctx.session_id = Some(session_id.clone());
 
-        let bp_id = Uuid::new_v4().to_string();
         let flow_rule_name = "breakpoint".to_string();
         ctx.push_flow(RequestFlowEvent::RuleMatched {
             rule_kind: FlowRuleKind::Breakpoint,
@@ -403,71 +467,40 @@ impl Middleware for BreakpointMiddleware {
             crate::session::SessionSource::Proxy,
         );
         let _ = ctx.take_flow();
-        self.session_manager.mark_paused(&session_id);
-        self.session_manager.append_event(
-            &session_id,
-            crate::session::SessionEvent::BreakpointPaused {
-                breakpoint_id: bp_id.clone(),
-            },
-        );
 
-        let (tx, rx) = oneshot::channel();
-        self.manager.pending.write().await.insert(
-            bp_id.clone(),
-            PendingBreakpoint {
-                id: bp_id.clone(),
-                bp_type: BreakpointType::Request,
-                context: BreakpointContext::Request(Box::new(ctx.clone())),
-                tx,
-            },
-        );
-
-        match tokio::time::timeout(BREAKPOINT_TIMEOUT, rx).await {
-            Ok(Ok(BreakpointResolution::Continue)) => {
-                self.session_manager.clear_paused(&session_id);
-                ctx.push_flow(RequestFlowEvent::RuleApplied {
-                    rule_kind: FlowRuleKind::Breakpoint,
-                    rule_id: rule.id,
-                    rule_name: flow_rule_name,
-                    summary: "continued request".to_string(),
-                });
+        let held = BreakpointContext::Request(Box::new(ctx.clone()));
+        let decision = self
+            .manager
+            .hold(&self.session_manager, Some(&session_id), held)
+            .await;
+        let applied = |summary: &str| RequestFlowEvent::RuleApplied {
+            rule_kind: FlowRuleKind::Breakpoint,
+            rule_id: rule.id.clone(),
+            rule_name: flow_rule_name.clone(),
+            summary: summary.to_string(),
+        };
+        match decision {
+            Some(BreakpointResolution::Continue) => {
+                ctx.push_flow(applied("continued request"));
                 MiddlewareAction::Continue
             }
-            Ok(Ok(BreakpointResolution::Modify(bc))) => {
-                self.session_manager.clear_paused(&session_id);
-                if let BreakpointContext::Request(new_ctx) = *bc {
-                    ctx.apply_edits(*new_ctx);
-                    ctx.push_flow(RequestFlowEvent::RuleApplied {
-                        rule_kind: FlowRuleKind::Breakpoint,
-                        rule_id: rule.id,
-                        rule_name: flow_rule_name,
-                        summary: "modified request and continued".to_string(),
-                    });
-                    MiddlewareAction::Continue
-                } else {
-                    MiddlewareAction::StopAndReturn
-                }
+            Some(BreakpointResolution::Modify(edited)) => {
+                let BreakpointContext::Request(edited) = *edited else {
+                    return MiddlewareAction::StopAndReturn;
+                };
+                ctx.apply_edits(*edited);
+                ctx.push_flow(applied("modified request and continued"));
+                MiddlewareAction::Continue
             }
-            Ok(Ok(BreakpointResolution::Drop)) => {
-                self.session_manager.clear_paused(&session_id);
-                MiddlewareAction::StopAndReturn
-            }
-            Ok(Err(_)) => {
-                self.session_manager.clear_paused(&session_id);
-                MiddlewareAction::StopAndReturn
-            }
-            Err(_) => {
-                self.manager.pending.write().await.remove(&bp_id);
-                self.session_manager.clear_paused(&session_id);
-                tracing::warn!(id = %bp_id, "Breakpoint request timed out, dropping");
+            Some(BreakpointResolution::Drop) => MiddlewareAction::StopAndReturn,
+            None => {
                 let mut headers = crate::middleware::HeaderMap::new();
                 headers.insert("content-type".to_string(), "text/plain".to_string());
                 ctx.mock_response = Some(crate::middleware::InterceptedResponse {
                     status: 504,
                     headers,
                     body: Bytes::from_static(b"Breakpoint timed out"),
-                    tags: Vec::new(),
-                    served_mock: None,
+                    ..Default::default()
                 });
                 ctx.push_flow(RequestFlowEvent::ShortCircuited {
                     reason: FlowShortCircuitReason::BreakpointTimeout,
@@ -490,68 +523,21 @@ impl Middleware for BreakpointMiddleware {
             return MiddlewareAction::Continue;
         }
 
-        let bp_id = Uuid::new_v4().to_string();
-
-        // For response breakpoints, mark the session as paused if it exists
-        if let Some(session_id) = &ctx.session_id {
-            self.session_manager.mark_paused(session_id);
-            self.session_manager.append_event(
-                session_id,
-                crate::session::SessionEvent::BreakpointPaused {
-                    breakpoint_id: bp_id.clone(),
-                },
-            );
-        }
-
-        let (tx, rx) = oneshot::channel();
-        self.manager.pending.write().await.insert(
-            bp_id.clone(),
-            PendingBreakpoint {
-                id: bp_id.clone(),
-                bp_type: BreakpointType::Response,
-                context: BreakpointContext::Response(Box::new(ctx.clone())),
-                tx,
-            },
-        );
-
-        match tokio::time::timeout(BREAKPOINT_TIMEOUT, rx).await {
-            Ok(Ok(BreakpointResolution::Continue)) => {
-                if let Some(session_id) = &ctx.session_id {
-                    self.session_manager.clear_paused(session_id);
-                }
+        let held = BreakpointContext::Response(Box::new(ctx.clone()));
+        let decision = self
+            .manager
+            .hold(&self.session_manager, ctx.session_id.as_deref(), held)
+            .await;
+        match decision {
+            Some(BreakpointResolution::Continue) => MiddlewareAction::Continue,
+            Some(BreakpointResolution::Modify(edited)) => {
+                let BreakpointContext::Response(edited) = *edited else {
+                    return MiddlewareAction::StopAndReturn;
+                };
+                ctx.apply_edits(*edited);
                 MiddlewareAction::Continue
             }
-            Ok(Ok(BreakpointResolution::Modify(bc))) => {
-                if let Some(session_id) = &ctx.session_id {
-                    self.session_manager.clear_paused(session_id);
-                }
-                if let BreakpointContext::Response(new_ctx) = *bc {
-                    ctx.apply_edits(*new_ctx);
-                    MiddlewareAction::Continue
-                } else {
-                    MiddlewareAction::StopAndReturn
-                }
-            }
-            Ok(Ok(BreakpointResolution::Drop)) => {
-                if let Some(session_id) = &ctx.session_id {
-                    self.session_manager.clear_paused(session_id);
-                }
-                MiddlewareAction::StopAndReturn
-            }
-            Ok(Err(_)) => {
-                if let Some(session_id) = &ctx.session_id {
-                    self.session_manager.clear_paused(session_id);
-                }
-                MiddlewareAction::StopAndReturn
-            }
-            Err(_) => {
-                self.manager.pending.write().await.remove(&bp_id);
-                if let Some(session_id) = &ctx.session_id {
-                    self.session_manager.clear_paused(session_id);
-                }
-                tracing::warn!(id = %bp_id, "Breakpoint response timed out, dropping");
-                MiddlewareAction::StopAndReturn
-            }
+            Some(BreakpointResolution::Drop) | None => MiddlewareAction::StopAndReturn,
         }
     }
 }
@@ -672,16 +658,8 @@ mod tests {
     async fn auto_resolve(manager: Arc<BreakpointManager>, resolution: BreakpointResolution) {
         let m = manager.clone();
         tokio::spawn(async move {
-            loop {
-                let pending = m.pending.read().await;
-                if let Some(id) = pending.keys().next().cloned() {
-                    drop(pending);
-                    let _ = m.resolve_breakpoint(&id, resolution).await;
-                    return;
-                }
-                drop(pending);
-                tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
-            }
+            let (id, _) = m.next_held().await;
+            let _ = m.resolve_breakpoint(&id, resolution).await;
         });
     }
 
@@ -821,15 +799,16 @@ mod tests {
         let sm = session_manager_for_tests();
 
         let resolution = manager
-            .pause_frame(
+            .pause(
                 &sm,
                 "sess-1",
+                BreakpointTier::Frame,
                 BreakpointContext::Request(Box::new(ws_frame_req("/socket", "hello"))),
             )
             .await;
 
         assert!(matches!(resolution, BreakpointResolution::Continue));
-        assert!(manager.pending.read().await.is_empty());
+        assert!(manager.pending().is_empty());
     }
 
     #[tokio::test]
@@ -842,15 +821,16 @@ mod tests {
         let sm = session_manager_for_tests();
 
         let resolution = manager
-            .pause_frame(
+            .pause(
                 &sm,
                 "sess-drop",
+                BreakpointTier::Frame,
                 BreakpointContext::Request(Box::new(ws_frame_req("/socket", "drop me"))),
             )
             .await;
 
         assert!(matches!(resolution, BreakpointResolution::Drop));
-        assert!(manager.pending.read().await.is_empty());
+        assert!(manager.pending().is_empty());
     }
 
     #[tokio::test]
@@ -861,34 +841,20 @@ mod tests {
         manager.add_rule(rule).await;
         let resolver = manager.clone();
         tokio::spawn(async move {
-            loop {
-                let pending = resolver.pending.read().await;
-                if let Some(id) = pending.keys().next().cloned() {
-                    let context = pending.get(&id).unwrap().context.clone();
-                    drop(pending);
-                    if let BreakpointContext::Request(mut request) = context {
-                        request.set_body_text("modified-frame");
-                        let _ = resolver
-                            .resolve_breakpoint(
-                                &id,
-                                BreakpointResolution::Modify(Box::new(BreakpointContext::Request(
-                                    request,
-                                ))),
-                            )
-                            .await;
-                    }
-                    return;
-                }
-                drop(pending);
-                tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+            let (id, mut context) = resolver.next_held().await;
+            if let BreakpointContext::Request(request) = &mut context {
+                request.set_body_text("modified-frame");
             }
+            let edited = BreakpointResolution::Modify(Box::new(context));
+            let _ = resolver.resolve_breakpoint(&id, edited).await;
         });
         let sm = session_manager_for_tests();
 
         let resolution = manager
-            .pause_frame(
+            .pause(
                 &sm,
                 "sess-modify",
+                BreakpointTier::Frame,
                 BreakpointContext::Request(Box::new(ws_frame_req("/socket", "original-frame"))),
             )
             .await;
@@ -902,7 +868,7 @@ mod tests {
             },
             _ => panic!("expected modified frame resolution"),
         }
-        assert!(manager.pending.read().await.is_empty());
+        assert!(manager.pending().is_empty());
     }
 
     #[tokio::test]
@@ -935,27 +901,12 @@ mod tests {
         manager.add_rule(req_rule(r"/modify", true)).await;
         let m = manager.clone();
         tokio::spawn(async move {
-            loop {
-                let pending = m.pending.read().await;
-                if let Some(id) = pending.keys().next().cloned() {
-                    let ctx = pending.get(&id).unwrap().context.clone();
-                    drop(pending);
-                    if let BreakpointContext::Request(mut rq) = ctx {
-                        rq.set_body_text("modified-body");
-                        let _ = m
-                            .resolve_breakpoint(
-                                &id,
-                                BreakpointResolution::Modify(Box::new(BreakpointContext::Request(
-                                    rq,
-                                ))),
-                            )
-                            .await;
-                    }
-                    return;
-                }
-                drop(pending);
-                tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+            let (id, mut context) = m.next_held().await;
+            if let BreakpointContext::Request(request) = &mut context {
+                request.set_body_text("modified-body");
             }
+            let edited = BreakpointResolution::Modify(Box::new(context));
+            let _ = m.resolve_breakpoint(&id, edited).await;
         });
         let mw = BreakpointMiddleware::new(manager, session_manager_for_tests());
         let mut ctx = req("/modify", "original");
@@ -1105,21 +1056,8 @@ mod tests {
 
         let task = tokio::spawn(async move { mw.on_request(&mut ctx).await });
 
-        let pending_id = loop {
-            let pending = manager.pending.read().await;
-            if let Some((id, bp)) = pending.iter().next() {
-                assert!(matches!(bp.bp_type, BreakpointType::Request));
-                match &bp.context {
-                    BreakpointContext::Request(req) => {
-                        assert_eq!(req.uri, "/hold");
-                    }
-                    _ => panic!("expected request breakpoint context"),
-                }
-                break id.clone();
-            }
-            drop(pending);
-            tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
-        };
+        let (pending_id, held) = manager.next_held().await;
+        assert!(matches!(held, BreakpointContext::Request(request) if request.uri == "/hold"));
 
         manager
             .resolve_breakpoint(&pending_id, BreakpointResolution::Continue)
@@ -1127,8 +1065,25 @@ mod tests {
             .unwrap();
         assert_eq!(task.await.unwrap(), MiddlewareAction::Continue);
         assert!(
-            manager.pending.read().await.is_empty(),
+            manager.pending().is_empty(),
             "resolved breakpoints must leave the pending queue"
         );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_gives_up_releases_its_request() {
+        let manager = Arc::new(BreakpointManager::new());
+        manager.add_rule(req_rule(r"/hold", true)).await;
+        let sessions = session_manager_for_tests();
+        let mw = BreakpointMiddleware::new(manager.clone(), sessions.clone());
+
+        let client = tokio::spawn(async move { mw.on_request(&mut req("/hold", "")).await });
+        manager.next_held().await;
+        client.abort();
+        client.await.unwrap_err();
+
+        assert!(manager.pending().is_empty());
+        sessions.flush().await;
+        assert!(sessions.get_all_sessions()[0].paused_at.is_none());
     }
 }

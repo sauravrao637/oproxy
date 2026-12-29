@@ -6,6 +6,141 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Session details offer the raw view only where the redacted one hides something.
+- Replays are sent like requests from Compose: they do not follow redirects, a failed one shows
+  up as a failed session, and their method is no longer prefixed with `[REPLAY]`. The `replay`
+  tag marks them.
+- Rules, mocks, scripts and the upstream proxy are checked when they are saved. Those that
+  cannot work are refused with the reason, unless they are off.
+
+### Fixed
+- Access rules apply to SOCKS5 and `CONNECT` tunnels and to WebSockets. They could be bypassed.
+- Plain HTTP and WebSockets inside tunnels are read, and TLS is found on any port. Tunnels that
+  stay unread are recorded as such, for `CONNECT` as well as SOCKS5.
+- A client in a tunnel that never finishes its first request no longer fills the memory.
+- An upstream proxy without a scheme, such as `proxy.test:3128`, is used as an HTTP proxy.
+- Tunnel mocks apply to `CONNECT`, and tunnel breakpoints hold connections.
+- WebSockets that do not open are recorded with the server's reply or the reason, and `wss://`
+  servers are trusted like any other, which includes `OPROXY_INSECURE_UPSTREAM`.
+- A client that says nothing hears when the server cannot be reached or hangs up. Slow clients
+  no longer cause a second connection, and requests that arrive in pieces are read.
+- A shutdown no longer waits for tunnels that are still opening.
+- `Proxy-Authorization` no longer reaches servers, also when an imported session is replayed.
+- A DNS override for an IP address keeps that address in the certificate check.
+- A rule that sets a wrong `Content-Length` no longer breaks the reply.
+- When rules change the reply to a failed request, the client gets what the session shows.
+- A client that rejects oproxy's certificate shows up as a failed session.
+- Requests to `https://` servers over HTTP/3 reach them over TLS.
+- New clients are no longer refused while idle connections could make room, which happened when
+  many connected at once.
+- A request whose client gives up at a breakpoint no longer stays on hold.
+- gRPC clients accept mocked replies with messages. The status now follows them in the trailers.
+- Editing a mock keeps all of its headers, frames, messages, delays and binary payloads. A header
+  such as `Set-Cookie` may repeat, and messages may be large.
+- Output and errors of Lua scripts show up below the script, and code that is not saved yet
+  is kept while you look at another script or page.
+- Dialogs ask before Esc or a click beside them discards what you typed, and stay open when
+  saving fails.
+- The scheme in a rule matches replies and WebSockets, host names match in any case, and a host
+  in a rule may include a port.
+- Session list
+  - Every method is listed. The method filter has `Other` for the rare ones.
+  - Rows leave the list when they stop matching a filter, and new ones arrive whatever the
+    browser's clock says. Each browser tab keeps its own filters.
+  - Counts include the Wire and App filters, and the status bar counts all sessions.
+  - The search finds methods, statuses and tags, knows `status:4xx`, ignores case, and says
+    when a regex is not valid. Regexes search everything that words do.
+  - Columns sort by what they show, now also App, Source and TLS. The newest sessions come first.
+  - Closed details stay closed, and open ones follow every change. The structure view works with
+    the keyboard.
+  - With more sessions than the list shows, sorting covers all of them.
+- Compose
+  - Open tabs stay open while you use other pages, and closing one with changes asks first.
+    A request that is waiting can be cancelled, and collections can be imported.
+  - Requests are sent as shown: repeated parameters are kept, a body typed for `POST` is not
+    sent with `GET`, credentials may hold any character, and a header that is not valid is
+    reported instead of left out.
+  - Variables may have dashes in their names or be empty, and unknown ones are pointed out.
+  - Replies show images and text in any charset, and their size in bytes. `POST /admin/forward`
+    returns `body_encoding` and `size` in place of `is_binary`.
+- Assistant
+  - Claude models work. They refuse requests that set a `temperature`, which is no longer sent.
+  - Closing the panel keeps the chat and the changes that wait for approval.
+  - Errors of the provider show once and readable, and no longer cover the Send button. The API
+    reports them with status 502.
+  - The chat follows new messages. Enter sends, and Shift+Enter starts a new line.
+  - A secret in a message is hidden without hiding the rest of the message, and a change that
+    would save the hidden text in place of the secret is refused.
+  - Asking for latency no longer switches on a saved bandwidth limit, and the reverse.
+  - DNS overrides may point to host names, Map Remote rules need no source host, and header
+    values may be numbers or `true`. Cards show the address of DNS overrides.
+  - Providers at `[::1]` need no API key.
+- Rules
+  - Conditions on the protocol and the body look at replies as well, so `SSE`, `Binary` and `Stream`
+    match. GraphQL calls sent as JSON count as GraphQL and as JSON, and `HTTP` covers all but gRPC.
+    Requests from Compose are recognised the same way.
+  - `Set query param` encodes `&`, `=`, `#`, `+` and spaces. `Replace body` works in texts with
+    other charsets than UTF-8, leaves all other bytes alone, and may look for bytes.
+  - `Show disabled` works on every tab. Throttling is marked on only when it is applied, and
+    choices that are not applied yet are kept.
+- Other pages
+  - DNS overrides are checked: hosts are plain names, addresses are IP addresses or names. Adding
+    a host twice no longer replaces the first entry, and a host can be renamed. Names may end in
+    a dot.
+  - Globs in the capture filter work. An allowlist says what it leaves out, on its page and in the
+    status bar, and the example host is gone, which could hide all traffic by accident.
+  - Webhooks show when they were last called and what the receiver answered.
+  - Settings hide the password of the upstream proxy.
+  - The setup guide no longer sends other devices to an address where oproxy does not listen.
+  - Addresses that oproxy does not have answer with 404, not with a proxy loop error.
+  - The theme and other display options are remembered.
+  - Forms stay open when what they hold is refused, and a double click saves once.
+  - The UI fits tablets and phones.
+- Session details
+  - Sizes are those of the body that is shown. Compression is listed with the size on the wire,
+    and replies to `HEAD` count as empty.
+  - Timings add up to the total. Time spent in rules and at breakpoints has its own bar.
+  - gRPC calls that failed look failed, WebSockets show their size, duration and the time of each
+    frame, and GraphQL batches and the text of each query are shown. The operation that
+    `operationName` chooses is the one named.
+  - `Show raw` applies to the open session only, and the redacted view writes `[redacted]` like
+    exports do.
+  - The client's address is no longer called the remote address.
+- `alt-svc` is only sent to clients that use oproxy as a server. Browsers that use it as their
+  proxy would have looked for HTTP/3 at the site itself.
+- Pasted cURL commands keep `-u`, `-b`, `-G`, `--json`, `--url`, `--data-urlencode` and every
+  `-d`. Commands copied from a browser for bash or the Windows prompt work too. What cannot be
+  imported, such as files, is named. Headers given with `-H` win over those of other options.
+- Copied cURL commands work for `HEAD`, also with a body, compressed replies and brackets in the address, and
+  copied websocat commands run.
+- Imported HAR files keep WebSocket messages, and requests a browser blocked are no longer
+  shown as pending or found as such. HAR exports include WebSocket messages with their full size.
+- Redacted exports also hide a token or cookie that is repeated without `Bearer` or its name.
+- `Ctrl`+`1`–`9` opens the pages in the order of the menu.
+- With no rule in the way, traffic passes through unchanged:
+  - Compressed replies reach the client as the server sent them. Sessions still show them decoded.
+  - Bodies of GET and HEAD requests are no longer lost, and uploads keep their `Content-Length`.
+  - Replies no longer gain an `Allow` header.
+  - Headers that `Connection` names stay between the two sides they are meant for.
+- Compressed replies that unpack to more than `max_body_bytes` are passed on instead of
+  answered with `413`.
+- Sessions of uploads that are too large to hold show their size.
+- Replays keep the headers of the reply.
+- Compose
+  - Saving a request opened from a collection updates it instead of adding a copy, and requests
+    with the same name no longer open each other.
+  - Saved requests, collections and variables can be deleted.
+  - Save and the values of variables are no longer cut off in small windows.
+  - Sending a request no longer hides that it has unsaved changes.
+  - Switching between HTTP and WebSocket changes the address to match.
+- Imports, replays, Compose requests and Map Local fixtures larger than 2 MB are accepted.
+- The waterfall in the session list is drawn again, also when some times were not measured.
+- Mock Server, Webhooks and DNS Override show their column headings as a row again.
+- What you click or type while the UI is still loading is no longer undone.
+- Extreme timings in an imported HAR file no longer break its export.
+- Exchanges of proxied traffic are exported to OpenTelemetry (`otel` feature).
+
 ## [0.1.12] - 2026-12-28
 
 ### Upgrading

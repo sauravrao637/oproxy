@@ -2,9 +2,11 @@ use axum::{extract::State, response::IntoResponse};
 use std::sync::Arc;
 
 use crate::AppState;
+use crate::core::engine::check_upstream_proxy;
 use crate::storage;
 
 use super::storage_error_response;
+use super::validate::unprocessable;
 
 #[derive(serde::Deserialize, Default)]
 pub(super) struct HotReloadBody {
@@ -143,15 +145,10 @@ pub(super) async fn set_upstream_proxy_handler(
     axum::extract::Json(body): axum::extract::Json<UpstreamProxyBody>,
 ) -> impl IntoResponse {
     let url = body.upstream_proxy.filter(|s| !s.is_empty());
-    // Validate URL if provided
-    if let Some(ref u) = url
-        && reqwest::Proxy::all(u).is_err()
+    if let Some(url) = &url
+        && let Err(error) = check_upstream_proxy(url)
     {
-        return (
-            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-            axum::Json(serde_json::json!({ "error": "invalid proxy URL" })),
-        )
-            .into_response();
+        return unprocessable(error);
     }
     if let Err(e) = storage::save_upstream_proxy(&state.storage_path, &url).await {
         return storage_error_response(e);

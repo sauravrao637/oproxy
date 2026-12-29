@@ -39,27 +39,6 @@ pub fn protocol_label(v: axum::http::Version) -> &'static str {
     }
 }
 
-pub(super) fn infer_application_protocol(
-    headers: &crate::middleware::HeaderMap,
-) -> ApplicationProtocol {
-    let content_type = header_value(headers, "content-type")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if content_type.starts_with("application/grpc") {
-        ApplicationProtocol::Grpc
-    } else if content_type.starts_with("text/event-stream") {
-        ApplicationProtocol::Sse
-    } else if content_type.contains("graphql") {
-        ApplicationProtocol::Graphql
-    } else if content_type.contains("json") {
-        ApplicationProtocol::Json
-    } else if is_binary_content_type(&content_type) {
-        ApplicationProtocol::Binary
-    } else {
-        ApplicationProtocol::Http
-    }
-}
-
 pub(super) fn infer_body_mode(
     method: &axum::http::Method,
     headers: &crate::middleware::HeaderMap,
@@ -71,7 +50,7 @@ pub(super) fn infer_body_mode(
     {
         return BodyMode::Frames;
     }
-    if infer_application_protocol(headers) == ApplicationProtocol::Grpc {
+    if ApplicationProtocol::of(headers) == ApplicationProtocol::Grpc {
         return BodyMode::StreamMessages;
     }
     if (method == axum::http::Method::GET
@@ -103,35 +82,37 @@ pub(super) fn infer_body_mode(
 /// Shared by the buffered and streaming forward paths.
 pub(super) fn sanitize_forwarded_request_headers(headers: &mut crate::middleware::HeaderMap) {
     headers.retain(|name, _| !name.trim().to_ascii_lowercase().starts_with("x-oproxy-"));
-    for hdr in &[
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "transfer-encoding",
-        "trailer",
-        "trailers",
-        "upgrade",
-    ] {
-        headers.remove(hdr);
-    }
+    remove_connection_headers(headers);
     headers.retain(|name, value| name != "te" || value.trim().eq_ignore_ascii_case("trailers"));
 }
 
 /// Strips hop-by-hop headers from an upstream response before it is replayed
 /// to the downstream client. Shared by the buffered and streaming paths.
 pub(super) fn strip_hop_by_hop_response_headers(headers: &mut crate::middleware::HeaderMap) {
-    for hdr in &[
+    remove_connection_headers(headers);
+    remove_header(headers, "te");
+}
+
+/// Removes what concerns a single connection: the standard headers, and those
+/// that `Connection` names.
+fn remove_connection_headers(headers: &mut crate::middleware::HeaderMap) {
+    const STANDARD: [&str; 7] = [
         "connection",
         "keep-alive",
         "proxy-connection",
         "transfer-encoding",
-        "te",
         "trailer",
         "trailers",
         "upgrade",
-    ] {
-        remove_header(headers, hdr);
-    }
+    ];
+    let named: Vec<String> = headers
+        .get_all("connection")
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        // `TE` has a rule of its own.
+        .filter(|name| name != "te")
+        .collect();
+    headers.retain(|name, _| !STANDARD.contains(&name) && !named.iter().any(|named| named == name));
 }
 
 pub(super) fn request_scheme(uri: &axum::http::Uri, mitm_destination: Option<&str>) -> String {
@@ -231,6 +212,7 @@ pub(super) fn upstream_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::Uri;
 
     fn headers_with_content_length(len: u64) -> crate::middleware::HeaderMap {
         let mut headers = crate::middleware::HeaderMap::new();
@@ -276,5 +258,49 @@ mod tests {
             infer_body_mode(&axum::http::Method::GET, &headers, 512 * 1024),
             BodyMode::Empty
         );
+    }
+
+    #[test]
+    fn display_request_uri_uses_mitm_destination_for_origin_form_requests() {
+        let uri: Uri = "/login?next=1".parse().unwrap();
+
+        assert_eq!(
+            display_request_uri(&uri, Some("https://example.com"), "example.com"),
+            "https://example.com/login?next=1"
+        );
+    }
+
+    #[test]
+    fn display_request_uri_preserves_absolute_forward_proxy_uri() {
+        let uri: Uri = "http://api.example.test/v1?q=1".parse().unwrap();
+
+        assert_eq!(
+            display_request_uri(&uri, None, "api.example.test"),
+            "http://api.example.test/v1?q=1"
+        );
+    }
+
+    #[test]
+    fn display_request_uri_keeps_root_path_for_mitm_requests() {
+        let uri: Uri = "/".parse().unwrap();
+
+        assert_eq!(
+            display_request_uri(&uri, Some("https://example.com"), "example.com"),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn upstream_path_is_what_follows_the_host() {
+        for (uri, path) in [
+            ("http://h/a?b=1", "/a?b=1"),
+            ("http://h", "/"),
+            ("http://h?b=1", "/?b=1"),
+            ("https://h:1/a?u=http://x/y", "/a?u=http://x/y"),
+            ("/a?u=http://x/y", "/a?u=http://x/y"),
+            ("http://h/a#part", "/a"),
+        ] {
+            assert_eq!(upstream_path(uri), path, "{uri}");
+        }
     }
 }

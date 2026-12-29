@@ -150,7 +150,7 @@ This runs `cargo clippy --all-targets --all-features -- -D warnings`.
 
 ### Testing
 
-oproxy has three test suites:
+oproxy has these test suites:
 
 #### Rust Unit and Integration Tests
 
@@ -161,6 +161,15 @@ make test-rust
 This runs `RUSTFLAGS="-D warnings" cargo test --all-features`, which:
 - Treats all warnings as errors
 - Tests all feature flags including `http3` and `otel`
+
+Three of the integration tests guard what a proxy must never get wrong:
+
+- `tests/test_transparency.rs` sends random exchanges directly and through oproxy, and
+  compares the bytes. `PROPTEST_CASES` sets how many.
+- `tests/test_traffic_changes.rs` applies every kind of change to every way of sending, and
+  compares what arrives with what the session shows.
+- `tests/test_failures.rs` covers sides that stall, leave or break off, full pools and
+  shutdown. `OPROXY_TEST_PATIENCE_SECS` sets how long the slow side waits.
 
 #### Browser Tests (Playwright)
 
@@ -194,6 +203,28 @@ make test-qa
 # equivalent to: python tests/qa_runner.py all
 ```
 
+#### Fuzzing
+
+Everything that reads bytes from the network or from a file has a target in
+`fuzz/fuzz_targets/`. It needs Linux, nightly Rust and `cargo install cargo-fuzz`:
+
+```bash
+make fuzz FUZZ_SECONDS=60
+```
+
+A failure leaves its input in `fuzz/artifacts/`. Turn it into a unit test next to the parser
+with the fix. When you add a parser, add a target, and turn on the three lints that the
+existing ones have at the top of the file: no unchecked arithmetic, indexing or slicing.
+
+#### Real Clients
+
+`tests/client_tests.py` sends traffic with curl, Python, Node.js, Java, Go, Chromium, Firefox
+and WebKit, each set up as its own documentation says. It needs Linux and these tools:
+
+```bash
+make test-clients
+```
+
 ### Full Pre-Release Check
 
 Run all checks before submitting a PR:
@@ -223,8 +254,10 @@ oproxy/
 │   └── design/                    # React UI (separate package)
 ├── tests/
 │   ├── browser/                   # Playwright browser tests
+│   ├── clients/                   # Programs for the real-client tests
 │   ├── e2e_protocol_test.py       # Python protocol tests
 │   └── fixtures/                  # Test fixtures
+├── fuzz/                          # Fuzz targets (a separate workspace)
 ├── configs/
 │   └── default.yaml               # Default configuration
 ├── docs/                          # Documentation
@@ -321,8 +354,11 @@ Pull requests must pass:
 - `make test-qa`
 - `cargo audit` (security audit for dependencies)
 - `cargo test` from a fresh clone on Windows and macOS
+- the browser tests
+- a minute of fuzzing for each parser
 
-Browser tests are currently optional in CI (commented out) but recommended to run locally.
+"All checks passed" sums them up. Every night, `nightly.yaml` runs the failure tests with long
+waits, the real clients and three hours of load. Every week, `fuzz.yaml` fuzzes for longer.
 
 ## Feature Flags
 

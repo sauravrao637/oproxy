@@ -86,7 +86,7 @@ test.describe('Compose', () => {
   test('vars panel can add a variable row', async ({ page }) => {
     await page.getByTitle('New variable').click();
     await expect(page.locator('.cmp-var')).toHaveCount(1);
-    await expect(page.getByText('var_1')).toBeVisible();
+    await expect(page.getByLabel('Variable name')).toHaveValue('var_1');
   });
 
   test('collections and variables persist across reloads', async ({ page }) => {
@@ -99,14 +99,120 @@ test.describe('Compose', () => {
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(page.locator('.cmp-save-bar')).toBeVisible();
     await page.locator('.cmp-save-bar').getByRole('button', { name: 'Save', exact: true }).click();
-    await expect(page.locator('.cmp-req-name', { hasText: 'Untitled' })).toBeVisible();
+    await expect(page.locator('.cmp-req-name', { hasText: 'persist.example.com/api' })).toBeVisible();
 
     await page.reload();
     await page.getByRole('button', { name: 'Compose', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Compose' })).toBeVisible();
     await expect(page.getByText('Collection 1')).toBeVisible();
-    await expect(page.locator('.cmp-req-name', { hasText: 'Untitled' })).toBeVisible();
-    await expect(page.getByText('var_1')).toBeVisible();
+    await expect(page.locator('.cmp-req-name', { hasText: 'persist.example.com/api' })).toBeVisible();
+    await expect(page.getByLabel('Variable name')).toHaveValue('var_1');
+  });
+
+  const saved = (page) => page.locator('.cmp-req');
+  const saveBar = (page) => page.locator('.cmp-save-bar');
+  const button = (page, name) => page.getByRole('button', { name, exact: true });
+
+  async function saveNew(page, url, name) {
+    await page.locator('.cmp-tab-new').click();
+    await page.locator('.cmp-url').fill(url);
+    await button(page, 'Save').click();
+    if (name) await page.getByLabel('Save request name').fill(name);
+    await page.getByLabel('Save request name').press('Enter');
+    await expect(saveBar(page)).toHaveCount(0);
+  }
+
+  test('saving a reopened request updates it', async ({ page }) => {
+    await saveNew(page, 'https://one.example.com/a');
+    await page.locator('.cmp-tab-x').click();
+    await saved(page).click();
+    await expect(button(page, 'Save')).toBeDisabled();
+    await page.locator('.cmp-url').fill('https://one.example.com/changed');
+    await button(page, 'Save').click();
+    await expect(saved(page)).toHaveCount(1);
+    await page.locator('.cmp-tab-x').click();
+    await saved(page).click();
+    await expect(page.locator('.cmp-url')).toHaveValue('https://one.example.com/changed');
+  });
+
+  test('requests with the same name stay apart', async ({ page }) => {
+    await saveNew(page, 'https://one.example.com/', 'same');
+    await saveNew(page, 'https://two.example.com/', 'same');
+    await expect(page.locator('.cmp-req.on')).toHaveCount(1);
+    await saved(page).first().click();
+    await expect(page.locator('.cmp-url')).toHaveValue('https://one.example.com/');
+    await saved(page).last().click();
+    await expect(page.locator('.cmp-url')).toHaveValue('https://two.example.com/');
+    await expect(page.locator('.cmp-tab')).toHaveCount(2);
+  });
+
+  test('“Save as” keeps the original', async ({ page }) => {
+    await saveNew(page, 'https://one.example.com/', 'original');
+    await button(page, 'Save as…').click();
+    await page.getByLabel('Save request name').fill('copy');
+    await button(saveBar(page), 'Save').click();
+    await expect(page.locator('.cmp-req-name')).toHaveText(['original', 'copy']);
+    await expect(page.locator('.cmp-req.on')).toContainText('copy');
+  });
+
+  test('the save bar belongs to the tab it was opened for', async ({ page }) => {
+    await saveNew(page, 'https://one.example.com/');
+    await button(page, 'Save as…').click();
+    await page.locator('.cmp-tab-new').click();
+    await expect(saveBar(page)).toHaveCount(0);
+  });
+
+  test('saved requests, collections and variables can be deleted', async ({ page }) => {
+    await saveNew(page, 'https://one.example.com/', 'first');
+    await saveNew(page, 'https://two.example.com/', 'second');
+    const remove = async (label) => {
+      await page.getByLabel(label, { exact: true }).click();
+      await button(page, 'Delete').click();
+    };
+    await remove('Delete saved request second');
+    await expect(page.locator('.cmp-req-name')).toHaveText(['first']);
+    // Its tab is still open, and is an unsaved request again.
+    await expect(button(page, 'Save as…')).toHaveCount(0);
+    await button(page, 'Save').click();
+    await expect(saveBar(page)).toBeVisible();
+
+    await remove('Delete collection Collection 1');
+    await expect(page.locator('.cmp-coll')).toHaveCount(0);
+    await page.getByTitle('New variable').click();
+    await page.getByLabel('Delete variable var_1').click();
+    await expect(page.locator('.cmp-var')).toHaveCount(0);
+  });
+
+  test('sending does not count as saving', async ({ page }) => {
+    await saveNew(page, 'http://127.0.0.1:9/');
+    await expect(page.locator('.cmp-dirty')).toHaveCount(0);
+    await button(page, 'Send').click();
+    await expect(page.locator('.cmp-response')).toBeVisible();
+    await expect(page.locator('.cmp-dirty')).toHaveCount(0);
+    await page.locator('.cmp-url').fill('http://127.0.0.1:9/changed');
+    await button(page, 'Send').click();
+    await expect(page.locator('.cmp-response')).toBeVisible();
+    await expect(page.locator('.cmp-dirty')).toHaveCount(1);
+  });
+
+  test('switching the protocol keeps the address usable', async ({ page }) => {
+    await page.locator('.cmp-tab-new').click();
+    await page.locator('.cmp-url').fill('https://one.example.com/');
+    await button(page, 'WS').click();
+    await expect(page.locator('.cmp-url')).toHaveValue('wss://one.example.com/');
+    await expect(button(page, 'Send')).toBeEnabled();
+    await button(page, 'HTTP').click();
+    await expect(page.locator('.cmp-url')).toHaveValue('https://one.example.com/');
+  });
+
+  test('everything fits a small window', async ({ page }) => {
+    await saveNew(page, 'https://one.example.com/');
+    await page.getByTitle('New variable').click();
+    await page.setViewportSize({ width: 1024, height: 700 });
+    for (const target of [button(page, 'Save'), button(page, 'Save as…'), page.getByLabel('Variable value')]) {
+      await expect(target).toBeInViewport({ ratio: 1 });
+    }
+    expect((await page.getByLabel('Variable value').boundingBox()).width).toBeGreaterThan(60);
   });
 
   test('a saved request remembers that proxy rules are off', async ({ page }) => {
@@ -120,7 +226,7 @@ test.describe('Compose', () => {
 
     await page.reload();
     await page.getByRole('button', { name: 'Compose', exact: true }).click();
-    await page.locator('.cmp-req-name', { hasText: 'Untitled' }).click();
+    await page.locator('.cmp-req-name', { hasText: 'rules-off.example.com/' }).click();
     await expect(page.locator('.cmp-url')).toHaveValue('https://rules-off.example.com/');
     await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   });
@@ -135,7 +241,7 @@ test.describe('Compose', () => {
         contentType: 'application/json',
         body: JSON.stringify({
           status: 200,
-          statusText: 'OK',
+          status_text: 'OK',
           body: '{"ok":true}',
           headers: {
             'content-type': 'application/json',
@@ -154,7 +260,6 @@ test.describe('Compose', () => {
     await expect(page.getByText('application/json')).toBeVisible();
 
     await page.getByRole('button', { name: 'timing', exact: true }).click();
-    await expect(page.locator('.cmp-response .kv .k', { hasText: 'Request' })).toBeVisible();
     await expect(page.locator('.cmp-response .kv .k', { hasText: 'Total' })).toBeVisible();
 
     expect(errors).toEqual([]);
@@ -209,7 +314,7 @@ test.describe('Compose', () => {
         contentType: 'application/json',
         body: JSON.stringify({
           status: 200,
-          statusText: 'OK',
+          status_text: 'OK',
           body: 'grpc-ok',
           headers: { 'content-type': 'application/grpc+proto' },
           protocol: {

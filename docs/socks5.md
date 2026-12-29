@@ -20,8 +20,9 @@ Supported:
 - IPv6 targets
 - domain-name targets
 - DNS overrides before dialing
-- plain TCP tunneling
-- TLS MITM for TLS ports when MITM is enabled and a CA is available
+- reading HTTPS and HTTP in the tunnel when MITM is enabled, and passing on everything else;
+  see [what oproxy reads in a tunnel](https-mitm.md#what-oproxy-reads-in-a-tunnel)
+- access rules, tunnel mocks and tunnel breakpoints
 
 Status endpoint:
 
@@ -65,7 +66,7 @@ export ALL_PROXY=socks5h://127.0.0.1:1080
 
 - Only no-auth SOCKS5 is implemented.
 - Only CONNECT is implemented; BIND and UDP ASSOCIATE are rejected.
-- In tunnel-only mode, SOCKS5 does not capture full HTTP sessions.
+- In tunnel-only mode, sessions show each tunnel, not the requests in it.
 - `captures_sessions` is true only when SOCKS5 is enabled and MITM is active.
 - `OPROXY_SOCKS5_PORT` overrides `socks5_port` at startup (env vars win over YAML, per the standard precedence). Set it to `0` or leave it empty to disable the listener even if YAML sets a port.
 

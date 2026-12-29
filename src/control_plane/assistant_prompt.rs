@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::assistant::{AssistantChatRequest, AssistantMessage};
 use super::assistant_context::AssistantContext;
-use super::assistant_redaction::{redact_string, redact_value};
+use super::assistant_redaction::{redact_text, redact_value};
 use super::assistant_registry::{assistant_response_guidance, compact_feature_catalog};
 
 const MAX_HISTORY_MESSAGES: usize = 16;
@@ -30,14 +30,16 @@ fn build_initial_messages_from_history(
         .collect::<Vec<_>>();
     recent_history.reverse();
 
-    for message in recent_history {
-        if matches!(message.role.as_str(), "user" | "assistant") {
-            messages.push(json!({
-                "role": message.role,
-                "content": redact_string(&message.content),
-            }));
-        }
-    }
+    // Some providers want the conversation to start with the user.
+    let conversation = recent_history
+        .into_iter()
+        .skip_while(|message| message.role != "user");
+    messages.extend(conversation.map(|message| {
+        json!({
+            "role": message.role,
+            "content": redact_text(&message.content),
+        })
+    }));
     messages
 }
 
@@ -53,8 +55,8 @@ fn system_prompt(context: &AssistantContext) -> String {
          not require confirmation because they only change what the authenticated UI is showing. \
          For any change, replay, forward request, deletion, import/export, or external-network operation, \
          call propose_action or a specialized propose_* tool instead of claiming it is done. \
-         For mapping or routing traffic from one host to another, call propose_map_remote with source_host \
-         and destination; it creates POST /admin/map-remote-rules and preserves the original path and query. \
+         For mapping or routing traffic from one host to another, call propose_map_remote with destination and \
+         source_host, path or both; it creates POST /admin/map-remote-rules and preserves the original path and query. \
          For DNS changes use propose_dns_override; for throttling changes use propose_throttling. \
          For rewrite transformations use propose_rewrite_rule; for synthetic responses use propose_mock_rule. \
          For access allow/block rules use propose_access_rule; for capture filter changes use \
@@ -181,7 +183,7 @@ mod tests {
             &test_context(),
         );
 
-        assert_eq!(messages[1]["content"], "[REDACTED]");
+        assert_eq!(messages[1]["content"], "Bearer [REDACTED]");
     }
 
     #[test]
@@ -203,6 +205,19 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1]["role"], "user");
         assert_eq!(messages[1]["content"], "show failed requests");
+    }
+
+    #[test]
+    fn conversations_start_with_the_user() {
+        let message = |role: &str| AssistantMessage {
+            role: role.to_string(),
+            content: format!("from the {role}"),
+        };
+        let history = ["assistant", "user", "assistant", "user"].map(message);
+        let messages = build_initial_messages_from_history(&history, &test_context());
+
+        let roles: Vec<_> = messages.iter().map(|message| &message["role"]).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
     }
 
     #[test]

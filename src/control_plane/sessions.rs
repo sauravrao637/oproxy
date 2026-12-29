@@ -279,10 +279,8 @@ pub(super) fn aggregate_protocol_metrics(
         if let Some(p) = ex.metrics.as_ref().and_then(|x| x.protocol.clone()) {
             *upstream.entry(p).or_default() += 1;
         }
-        *downstream.entry(downstream_protocol_label(ex)).or_default() += 1;
-        *application
-            .entry(application_protocol_label(ex))
-            .or_default() += 1;
+        *downstream.entry(ex.wire_label()).or_default() += 1;
+        *application.entry(ex.app_label().to_string()).or_default() += 1;
         *source.entry(source_label(ex.source)).or_default() += 1;
         let code = ex
             .metrics
@@ -292,6 +290,7 @@ pub(super) fn aggregate_protocol_metrics(
             .unwrap_or(0);
         let class = match code {
             0 => "pending",
+            100..=199 => "1xx",
             200..=299 => "2xx",
             300..=399 => "3xx",
             400..=499 => "4xx",
@@ -334,56 +333,6 @@ pub(super) fn aggregate_protocol_metrics(
     m.latency_p95_ms = pct(0.95);
     m.latency_max_ms = latencies.last().copied().unwrap_or(0);
     m
-}
-
-fn downstream_protocol_label(ex: &crate::session::Exchange) -> String {
-    if let Some(ctx) = &ex.protocol_context {
-        return ctx.downstream.label().to_string();
-    }
-    match ex.downstream_protocol.as_deref() {
-        Some("admin") | None => ex
-            .metrics
-            .as_ref()
-            .and_then(|m| m.protocol.clone())
-            .unwrap_or_else(|| "HTTP/1.1".to_string()),
-        Some(label) => label.to_string(),
-    }
-}
-
-fn application_protocol_label(ex: &crate::session::Exchange) -> String {
-    if let Some(ctx) = &ex.protocol_context {
-        return match ctx.application {
-            crate::core::forward::ApplicationProtocol::Grpc => "gRPC".to_string(),
-            crate::core::forward::ApplicationProtocol::Http
-                if matches!(
-                    ctx.downstream,
-                    crate::core::forward::WireProtocol::WebSocket
-                ) =>
-            {
-                "WebSocket".to_string()
-            }
-            crate::core::forward::ApplicationProtocol::Http
-                if matches!(ctx.body_mode, crate::core::forward::BodyMode::Tunnel) =>
-            {
-                "Tunnel".to_string()
-            }
-            _ => "HTTP".to_string(),
-        };
-    }
-    if ex.request.method.eq_ignore_ascii_case("WS") {
-        "WebSocket".to_string()
-    } else if ex
-        .inspector_data
-        .as_ref()
-        .and_then(|i| i.grpc.as_ref())
-        .is_some()
-    {
-        "gRPC".to_string()
-    } else if matches!(ex.downstream_protocol.as_deref(), Some("SOCKS5")) {
-        "Tunnel".to_string()
-    } else {
-        "HTTP".to_string()
-    }
 }
 
 fn source_label(source: crate::session::SessionSource) -> String {
@@ -459,16 +408,10 @@ pub(super) async fn list_sessions(
 }
 
 fn session_filter_from_workspace(view: &SessionsViewState) -> SessionListFilter {
-    let mut methods = view.methods.clone();
-    if methods.iter().any(|m| m.eq_ignore_ascii_case("GET"))
-        && !methods.iter().any(|m| m.eq_ignore_ascii_case("WS"))
-    {
-        methods.push("WS".to_string());
-    }
     SessionListFilter {
         query: view.query.clone(),
         regex: view.regex,
-        methods: Some(methods),
+        methods: Some(view.methods.clone()),
         status_buckets: Some(view.status_buckets.clone()),
         host_focus: view.host_focus.clone(),
         host_filter: view.host_filter.clone(),
@@ -696,14 +639,8 @@ pub(super) struct CurlImportBody {
 pub(super) async fn import_curl(
     axum::extract::Json(body): axum::extract::Json<CurlImportBody>,
 ) -> impl IntoResponse {
-    match crate::export::parse_curl(&body.curl) {
-        Ok(parsed) => axum::Json(serde_json::json!({
-            "method": parsed.method,
-            "url": parsed.url,
-            "headers": parsed.headers,
-            "body": parsed.body,
-        }))
-        .into_response(),
+    match crate::curl::parse(&body.curl) {
+        Ok(request) => axum::Json(request).into_response(),
         Err(e) => (
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             axum::Json(serde_json::json!({ "error": e })),

@@ -1,9 +1,19 @@
+// This module reads bytes that others choose.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
 use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::core::forward::encode_grpc_frame;
 use crate::middleware::plugins::breakpoints::{
-    BreakpointContext, BreakpointManager, BreakpointResolution,
+    BreakpointContext, BreakpointManager, BreakpointResolution, BreakpointTier,
 };
 use crate::middleware::{
     BodyObserver, HeaderMap, Middleware, MiddlewareAction, RequestContext, ResponseContext,
@@ -27,18 +37,14 @@ impl GrpcInspectorMiddleware {
         let path = uri
             .trim_start_matches("http://")
             .trim_start_matches("https://");
-        let path = if let Some(slash) = path.find('/') {
-            &path[slash..]
-        } else {
-            path
-        };
-        let parts: Vec<&str> = path.trim_start_matches('/').splitn(2, '/').collect();
-        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-            (Some(parts[0].to_string()), Some(parts[1].to_string()))
-        } else if parts.len() == 1 && !parts[0].is_empty() {
-            (Some(parts[0].to_string()), None)
-        } else {
-            (None, None)
+        let path = path.split_once('/').map_or(path, |(_, path)| path);
+        let path = path.trim_start_matches('/');
+        match path.split_once('/') {
+            Some((service, method)) if !service.is_empty() && !method.is_empty() => {
+                (Some(service.to_string()), Some(method.to_string()))
+            }
+            None if !path.is_empty() => (Some(path.to_string()), None),
+            _ => (None, None),
         }
     }
 
@@ -58,119 +64,51 @@ impl GrpcInspectorMiddleware {
     }
 
     /// Wire-format decode without schema — extracts field_number, wire_type, value.
-    pub fn decode_wire_format(data: &[u8]) -> Vec<GrpcField> {
-        let mut fields = Vec::new();
-        let mut pos = 0;
-
-        while pos < data.len() {
-            // Read varint tag
-            let (tag, n) = match read_varint(data, pos) {
-                Some(v) => v,
-                None => break,
-            };
-            pos += n;
-            let field_number = (tag >> 3) as u32;
-            let wire_type = (tag & 0x7) as u8;
-
-            let value = match wire_type {
-                0 => {
-                    // Varint
-                    match read_varint(data, pos) {
-                        Some((v, n)) => {
-                            pos += n;
-                            serde_json::Value::Number(v.into())
-                        }
-                        None => break,
-                    }
-                }
-                1 => {
-                    // 64-bit
-                    if pos + 8 > data.len() {
-                        break;
-                    }
-                    let bytes = &data[pos..pos + 8];
-                    pos += 8;
-                    let hex = bytes
-                        .iter()
-                        .map(|b| format!("{:02x}", b))
-                        .collect::<String>();
-                    serde_json::Value::String(hex)
-                }
-                2 => {
-                    // Length-delimited
-                    match read_varint(data, pos) {
-                        Some((len, n)) => {
-                            pos += n;
-                            // The peer picks this length, so it can overflow.
-                            let Some(bytes) = usize::try_from(len)
-                                .ok()
-                                .and_then(|len| pos.checked_add(len))
-                                .and_then(|end| data.get(pos..end))
-                            else {
-                                break;
-                            };
-                            pos += bytes.len();
-                            // Try to decode as UTF-8 string, else hex
-                            match std::str::from_utf8(bytes) {
-                                Ok(s) => serde_json::Value::String(s.to_string()),
-                                Err(_) => {
-                                    let hex = bytes
-                                        .iter()
-                                        .map(|b| format!("{:02x}", b))
-                                        .collect::<String>();
-                                    serde_json::Value::String(hex)
-                                }
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                5 => {
-                    // 32-bit
-                    if pos + 4 > data.len() {
-                        break;
-                    }
-                    let bytes = &data[pos..pos + 4];
-                    pos += 4;
-                    let hex = bytes
-                        .iter()
-                        .map(|b| format!("{:02x}", b))
-                        .collect::<String>();
-                    serde_json::Value::String(hex)
-                }
-                _ => {
-                    // Unknown wire type — stop parsing
-                    break;
-                }
-            };
-
-            fields.push(GrpcField {
-                field_number,
-                wire_type,
-                value,
-            });
-        }
-        fields
+    /// Stops at the first field that is damaged.
+    pub fn decode_wire_format(mut data: &[u8]) -> Vec<GrpcField> {
+        std::iter::from_fn(|| read_field(&mut data)).collect()
     }
 }
 
-fn read_varint(data: &[u8], mut pos: usize) -> Option<(u64, usize)> {
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    let start = pos;
-    loop {
-        if pos >= data.len() || shift >= 64 {
-            return None;
+/// Reads a protobuf field and moves `data` past it.
+fn read_field(data: &mut &[u8]) -> Option<GrpcField> {
+    let tag = read_varint(data)?;
+    let wire_type = (tag & 0x7) as u8;
+    let value = match wire_type {
+        0 => read_varint(data)?.into(),
+        1 => hex(data.split_off(..8)?).into(),
+        2 => {
+            let length = usize::try_from(read_varint(data)?).ok()?;
+            let bytes = data.split_off(..length)?;
+            match std::str::from_utf8(bytes) {
+                Ok(text) => text.into(),
+                Err(_) => hex(bytes).into(),
+            }
         }
-        let byte = data[pos];
-        pos += 1;
-        result |= ((byte & 0x7f) as u64) << shift;
-        shift += 7;
+        5 => hex(data.split_off(..4)?).into(),
+        _ => return None,
+    };
+    Some(GrpcField {
+        field_number: (tag >> 3) as u32,
+        wire_type,
+        value,
+    })
+}
+
+fn read_varint(data: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..u64::BITS).step_by(7) {
+        let byte = *data.split_off_first()?;
+        value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
-            break;
+            return Some(value);
         }
     }
-    Some((result, pos - start))
+    None
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Incremental gRPC frame splitter for the streaming forwarder.
@@ -199,8 +137,6 @@ pub struct GrpcFrame {
 }
 
 impl GrpcFrameSplitter {
-    const HEADER: usize = 5;
-
     pub fn new() -> Self {
         Self::default()
     }
@@ -208,32 +144,32 @@ impl GrpcFrameSplitter {
     /// Feeds a chunk and returns every complete message now available. A partial
     /// trailing one stays buffered.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<GrpcFrame> {
-        let skipped = self.skip.min(chunk.len());
-        self.skip -= skipped;
-        self.buf.extend_from_slice(&chunk[skipped..]);
+        self.buf
+            .extend_from_slice(chunk.get(self.skip..).unwrap_or_default());
+        self.skip = self.skip.saturating_sub(chunk.len());
 
         let mut frames = Vec::new();
-        let mut start = 0;
-        while let Some(&[flag, a, b, c, d]) = self.buf[start..].first_chunk() {
+        let mut unread = self.buf.as_slice();
+        while let Some((&[flag, a, b, c, d], rest)) = unread.split_first_chunk() {
             let length = u32::from_be_bytes([a, b, c, d]);
-            let end = start + Self::HEADER + length as usize;
-            let kept = if self.limit.is_some_and(|limit| length as usize > limit) {
-                self.skip = end.saturating_sub(self.buf.len());
-                0
-            } else if end > self.buf.len() {
-                break;
+            let size = length as usize;
+            let message = if self.limit.is_some_and(|limit| size > limit) {
+                self.skip = size.saturating_sub(rest.len());
+                &[]
+            } else if let Some(message) = rest.get(..size) {
+                message
             } else {
-                length as usize
+                break;
             };
-            let message = start + Self::HEADER..start + Self::HEADER + kept;
             frames.push(GrpcFrame {
                 compressed: flag != 0,
                 length,
-                message: self.buf[message].to_vec(),
+                message: message.to_vec(),
             });
-            start = end.min(self.buf.len());
+            unread = rest.get(size..).unwrap_or_default();
         }
-        self.buf.drain(..start);
+        let read = self.buf.len().saturating_sub(unread.len());
+        self.buf.drain(..read);
         frames
     }
 
@@ -296,7 +232,11 @@ impl Middleware for GrpcInspectorMiddleware {
         }
     }
 
-    fn stream_observer(&self, req: &RequestContext) -> Option<Box<dyn BodyObserver>> {
+    fn stream_observer(
+        &self,
+        req: &RequestContext,
+        _body_limit: usize,
+    ) -> Option<Box<dyn BodyObserver>> {
         if !Self::is_grpc(req) {
             return None;
         }
@@ -455,7 +395,12 @@ impl GrpcStreamObserver {
             BreakpointContext::Response(Box::new(self.message_response_context(compressed, proto)))
         };
         self.breakpoint_manager
-            .pause_frame(&self.session_manager, &self.session_id, context)
+            .pause(
+                &self.session_manager,
+                &self.session_id,
+                BreakpointTier::Frame,
+                context,
+            )
             .await
     }
 
@@ -527,7 +472,7 @@ impl GrpcStreamObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::middleware::plugins::breakpoints::{BreakpointTier, BreakpointType};
+    use crate::middleware::plugins::breakpoints::BreakpointType;
     fn make_ctx(content_type: &str, uri: &str) -> RequestContext {
         let mut headers = crate::middleware::HeaderMap::new();
         headers.insert("content-type", content_type.to_string());
@@ -846,16 +791,8 @@ mod tests {
         resolution: BreakpointResolution,
     ) {
         tokio::spawn(async move {
-            loop {
-                let pending = manager.pending.read().await;
-                if let Some(id) = pending.keys().next().cloned() {
-                    drop(pending);
-                    let _ = manager.resolve_breakpoint(&id, resolution).await;
-                    return;
-                }
-                drop(pending);
-                tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
-            }
+            let (id, _) = manager.next_held().await;
+            let _ = manager.resolve_breakpoint(&id, resolution).await;
         });
     }
 
@@ -890,7 +827,7 @@ mod tests {
         record_call(&sm, grpc_ctx("/pkg.Svc/Method")).await;
         let mw = make_mw(sm.clone());
         let req = grpc_ctx("/pkg.Svc/Method");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
 
         let req_frame = grpc_frame(false, &[0x0a, 0x03, b'r', b'e', b'q']); // "req"
         let forwarded_req = obs.on_request_chunk(Bytes::from(req_frame.clone())).await;
@@ -922,7 +859,7 @@ mod tests {
         record_call(&sm, grpc_ctx("/pkg.Svc/Bidi")).await;
         let mw = make_mw(sm.clone());
         let req = grpc_ctx("/pkg.Svc/Bidi");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
         obs.on_response_head(&empty_res(), std::time::Instant::now())
             .await;
 
@@ -956,7 +893,7 @@ mod tests {
         record_call(&sm, grpc_ctx("/pkg.Svc/Unary")).await;
         let mw = make_mw(sm.clone());
         let req = grpc_ctx("/pkg.Svc/Unary");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
 
         let mut res = empty_res();
         res.headers
@@ -978,7 +915,9 @@ mod tests {
         let sm = make_sm();
         record_call(&sm, grpc_ctx("/pkg.Svc/Unary")).await;
         let mw = make_mw(sm.clone());
-        let mut obs = mw.stream_observer(&grpc_ctx("/pkg.Svc/Unary")).unwrap();
+        let mut obs = mw
+            .stream_observer(&grpc_ctx("/pkg.Svc/Unary"), usize::MAX)
+            .unwrap();
         obs.on_response_head(&empty_res(), std::time::Instant::now())
             .await;
         let mut trailers = HeaderMap::new();
@@ -1003,7 +942,9 @@ mod tests {
         record_call(&sm, grpc_ctx("/pkg.Svc/Bidi")).await;
         let manager = std::sync::Arc::new(BreakpointManager::new());
         let mw = make_mw_with_breakpoints(sm.clone(), manager.clone());
-        let mut obs = mw.stream_observer(&grpc_ctx("/pkg.Svc/Bidi")).unwrap();
+        let mut obs = mw
+            .stream_observer(&grpc_ctx("/pkg.Svc/Bidi"), usize::MAX)
+            .unwrap();
         let frame = grpc_frame(false, b"message");
         let (a, b) = frame.split_at(6);
 
@@ -1036,7 +977,7 @@ mod tests {
         auto_resolve(manager.clone(), BreakpointResolution::Drop).await;
         let mw = make_mw_with_breakpoints(sm.clone(), manager);
         let req = grpc_ctx("/pkg.Svc/Drop");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
 
         let frame = grpc_frame(false, &[0x0a, 0x03, b'd', b'r', b'p']);
         assert_eq!(
@@ -1066,28 +1007,18 @@ mod tests {
         let modified_proto = Bytes::from_static(b"\x0a\x03new");
         let manager_for_task = manager.clone();
         tokio::spawn(async move {
-            loop {
-                let pending = manager_for_task.pending.read().await;
-                if let Some((id, bp)) = pending.iter().next() {
-                    let mut context = bp.context.clone();
-                    let id = id.clone();
-                    drop(pending);
-                    if let BreakpointContext::Response(res) = &mut context {
-                        res.body = modified_proto.clone();
-                    }
-                    let _ = manager_for_task
-                        .resolve_breakpoint(&id, BreakpointResolution::Modify(Box::new(context)))
-                        .await;
-                    return;
-                }
-                drop(pending);
-                tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+            let (id, mut context) = manager_for_task.next_held().await;
+            if let BreakpointContext::Response(res) = &mut context {
+                res.body = modified_proto;
             }
+            let _ = manager_for_task
+                .resolve_breakpoint(&id, BreakpointResolution::Modify(Box::new(context)))
+                .await;
         });
 
         let mw = make_mw_with_breakpoints(sm.clone(), manager);
         let req = grpc_ctx("/pkg.Svc/Modify");
-        let mut obs = mw.stream_observer(&req).unwrap();
+        let mut obs = mw.stream_observer(&req, usize::MAX).unwrap();
         obs.on_response_head(&empty_res(), std::time::Instant::now())
             .await;
 

@@ -10,13 +10,14 @@
 
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
-    InterceptedResponse, Middleware, MiddlewareAction, RequestContext, ResponseContext,
-    append_header, full_body_if, path_of, remove_header, remove_query_param, set_header,
-    set_query_param, split_origin,
+    HeaderMap, InterceptedResponse, Middleware, MiddlewareAction, RequestContext, ResponseContext,
+    append_header, full_body_if, header_value, path_of, remove_header, remove_query_param,
+    set_header, set_query_param, split_origin,
 };
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 use async_trait::async_trait;
 use bytes::Bytes;
+use encoding_rs::{Encoding, UTF_8};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -43,7 +44,22 @@ impl CompiledPattern {
 
     /// Replaces matches in a body and leaves every other byte alone, text or
     /// not. Returns `None` when nothing changed.
-    fn replace_in_body(&self, body: &Bytes, replacement: &str) -> Option<Bytes> {
+    fn replace_in_body(
+        &self,
+        body: &Bytes,
+        headers: &HeaderMap,
+        replacement: &str,
+    ) -> Option<Bytes> {
+        // Some bytes have no text that leads back to them, and some patterns are for
+        // bytes alone.
+        if let Some(charset) = legacy_charset(headers)
+            && let Some(regex) = self.regex()
+            && let Some(text) = charset.decode_without_bom_handling_and_without_replacement(body)
+            && charset.encode(&text).0 == body.as_ref()
+        {
+            let replaced = regex.replace_all(&text, replacement);
+            return (replaced != text).then(|| charset.encode(&replaced).0.into_owned().into());
+        }
         let regex = self
             .bytes_regex
             .get_or_init(|| regex::bytes::Regex::new(&self.pattern).ok().map(Arc::new))
@@ -57,6 +73,18 @@ impl CompiledPattern {
             .get_or_init(|| Regex::new(&self.pattern).ok().map(Arc::new))
             .as_deref()
     }
+}
+
+/// The charset of a text, unless it is UTF-8 like patterns and replacements.
+fn legacy_charset(headers: &HeaderMap) -> Option<&'static Encoding> {
+    let content_type = header_value(headers, "content-type")?;
+    let mut parameters = content_type
+        .split(';')
+        .filter_map(|part| part.split_once('='));
+    let (_, label) = parameters.find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))?;
+    let charset = Encoding::for_label(label.trim().trim_matches('"').as_bytes())?;
+    // Text in UTF-16 cannot be encoded again, and is rare.
+    (charset != UTF_8 && charset.output_encoding() == charset).then_some(charset)
 }
 
 impl Clone for CompiledPattern {
@@ -326,7 +354,9 @@ fn apply_request_actions(
                 pattern,
                 replacement,
             } => {
-                if let Some(new_body) = pattern.replace_in_body(&ctx.body, replacement) {
+                if let Some(new_body) =
+                    pattern.replace_in_body(&ctx.body, &ctx.headers, replacement)
+                {
                     ctx.body = new_body;
                     remove_header(&mut ctx.headers, "content-length");
                     ctx.rewritten = true;
@@ -341,7 +371,7 @@ fn apply_request_actions(
                     headers,
                     body: Bytes::new(),
                     tags: vec!["rewrite".to_string()],
-                    served_mock: None,
+                    ..Default::default()
                 });
                 ctx.push_flow(RequestFlowEvent::ShortCircuited {
                     reason: FlowShortCircuitReason::RewriteRedirect,
@@ -357,7 +387,7 @@ fn apply_request_actions(
                     headers: crate::middleware::HeaderMap::new(),
                     body: Bytes::new(),
                     tags: vec!["rewrite".to_string()],
-                    served_mock: None,
+                    ..Default::default()
                 });
                 ctx.push_flow(RequestFlowEvent::ShortCircuited {
                     reason: FlowShortCircuitReason::RewriteBlock,
@@ -421,7 +451,9 @@ fn apply_response_actions(rule: &RewriteRuleSet, ctx: &mut ResponseContext) {
                 pattern,
                 replacement,
             } => {
-                if let Some(new_body) = pattern.replace_in_body(&ctx.body, replacement) {
+                if let Some(new_body) =
+                    pattern.replace_in_body(&ctx.body, &ctx.headers, replacement)
+                {
                     ctx.body = new_body;
                     remove_header(&mut ctx.headers, "content-length");
                     push_tag_once(&mut ctx.tags, "rewrite");
@@ -699,6 +731,41 @@ mod tests {
         );
         assert_eq!(set_query_param("http://h", "a", "1"), "http://h?a=1");
         assert_eq!(remove_query_param("/x?a=1", "a"), "/x");
+        assert_eq!(set_query_param("/x", "q", "a&b=c d"), "/x?q=a%26b%3Dc%20d");
+        assert_eq!(set_query_param("/x", "q", "a%26b"), "/x?q=a%26b");
+        assert_eq!(set_query_param("/x?a%5B%5D=1", "a[]", "2"), "/x?a[]=2");
+    }
+
+    #[test]
+    fn replacements_use_the_charset_of_the_text() {
+        let pattern = CompiledPattern::new("ü");
+        let replace = |mime: &str, body: &'static [u8]| {
+            let headers = [("content-type".to_string(), mime.to_string())];
+            pattern.replace_in_body(&body.into(), &headers.into_iter().collect(), "é")
+        };
+        let latin1 = replace("text/html; charset=ISO-8859-1", b"gr\xfcn").unwrap();
+        assert_eq!(latin1.as_ref(), b"gr\xe9n");
+        let utf8 = replace("text/html", "grün".as_bytes()).unwrap();
+        assert_eq!(utf8, "grén");
+        assert_eq!(replace("text/html; charset=latin1", b"green"), None);
+
+        // These bytes have no text that leads back to them, so they stay.
+        let shift_jis = [(
+            "content-type".to_string(),
+            "text/html; charset=shift_jis".to_string(),
+        )];
+        let body = Bytes::from_static(b"\xf0\x40 \x87\x90 cat");
+        let replaced = CompiledPattern::new("cat").replace_in_body(
+            &body,
+            &shift_jis.clone().into_iter().collect(),
+            "dog",
+        );
+        assert_eq!(replaced.unwrap().as_ref(), b"\xf0\x40 \x87\x90 dog");
+        let byte = CompiledPattern::new(r"(?-u:\x82)");
+        let body = Bytes::from_static(b"\x82\xa0");
+        let replaced = byte.replace_in_body(&body, &shift_jis.into_iter().collect(), "!");
+        assert_eq!(replaced.unwrap().as_ref(), b"!\xa0");
+        assert_eq!(replace("image/png", b"gr\xfcn"), None);
     }
 
     // ── ReplaceBody ────────────────────────────────────────────────────────
@@ -1047,9 +1114,15 @@ mod tests {
     fn replacing_in_a_binary_body_changes_only_the_match() {
         let body = Bytes::from_static(&[0x89, b'P', b'N', b'G', 0xff]);
         let pattern = CompiledPattern::new("PNG");
-        let replaced = pattern.replace_in_body(&body, "GIF").unwrap();
+        let replaced = pattern
+            .replace_in_body(&body, &HeaderMap::new(), "GIF")
+            .unwrap();
         assert_eq!(&replaced[..], &[0x89, b'G', b'I', b'F', 0xff]);
-        assert!(pattern.replace_in_body(&replaced, "GIF").is_none());
+        assert!(
+            pattern
+                .replace_in_body(&replaced, &HeaderMap::new(), "GIF")
+                .is_none()
+        );
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod sessions;
 mod settings;
 mod storage_paths;
 mod update;
+mod validate;
 mod webhooks;
 mod workspace;
 
@@ -50,7 +51,8 @@ use breakpoints::{
 };
 use extensions::{
     create_mock_rule, create_script, delete_mock_rule, delete_script, list_mock_rules,
-    list_plugins, list_scripts, reset_mock_rule, start_playback, update_mock_rule, update_script,
+    list_plugins, list_scripts, reset_mock_rule, script_output, start_playback, update_mock_rule,
+    update_script,
 };
 use forward::{forward_request, forward_websocket};
 use login::{get_login, post_login};
@@ -87,7 +89,6 @@ use workspace::{execute_workspace_action, get_workspace, patch_workspace};
 pub fn control_plane_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
-        .route("/login", get(get_login).post(post_login))
         .route("/health", get(health))
         .merge(session_routes())
         .merge(asset_routes())
@@ -96,6 +97,10 @@ pub fn control_plane_router(state: Arc<AppState>) -> Router {
         .merge(extension_routes())
         .merge(settings_routes())
         .fallback(proxy_fallback)
+        // Imports, fixtures and composed requests can be as large as traffic is.
+        // The login form is open to anyone, so it keeps the default limit.
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .route("/login", get(get_login).post(post_login))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_layer,
@@ -255,6 +260,7 @@ fn extension_routes() -> Router<Arc<AppState>> {
             axum::routing::post(reset_mock_rule),
         )
         .route("/admin/scripts", get(list_scripts).post(create_script))
+        .route("/admin/scripts/{id}/output", get(script_output))
         .route(
             "/admin/scripts/{id}",
             axum::routing::put(update_script).delete(delete_script),

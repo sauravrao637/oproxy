@@ -101,10 +101,14 @@ The Lua environment removes selected globals such as `io`, `os`, `package`, `req
 
 For each message, a script may run for 500 ms and use 64 MB of memory, plus room for copies of the body. Change this with `lua_timeout_ms` and `lua_memory_limit_mb`, or set either to `0` for no limit.
 
+`log(...)` and `print(...)` write to the output below the script in the UI, where its errors show up with their line. It keeps the last 200 lines of each script, in memory only. `GET /admin/scripts/{id}/output` returns them.
+
 Bodies reach scripts as Lua strings holding the exact bytes, so binary traffic is safe to inspect and passes through unchanged.
 
 ## Webhooks
 
 Webhooks can be configured for `request_captured` and `response_captured`. Payloads include event type, session id, timestamp, request method, URI, and response status if present.
+
+The Webhooks page shows when each one was last called and what the receiver answered. Calls that do not get through are tried three times.
 
 If a webhook secret is set, oproxy sends an `x-oproxy-signature` HMAC-SHA256 header over the JSON payload.

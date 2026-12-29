@@ -1,10 +1,20 @@
+// This module reads bytes that others choose.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
 use std::io::Read;
 
 use bytes::Bytes;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use zstd::stream::read::Decoder as ZstdDecoder;
 
-use crate::middleware::{HeaderMap, header_value, remove_header};
+use crate::middleware::{HeaderMap, ResponseContext, header_value, remove_header};
 
 /// `None` when the data is damaged or decodes to more than `limit` bytes.
 fn read_decoder_to_bytes<R: Read>(reader: R, limit: usize) -> Option<Vec<u8>> {
@@ -77,6 +87,42 @@ pub fn decoded_response_body(
     res_bytes.clone()
 }
 
+/// A reply body as the server encoded it.
+///
+/// Rules and people work with the decoded body. The client gets this one,
+/// unless something changed the reply.
+pub(crate) struct SentBody {
+    encoding: String,
+    encoded: Bytes,
+    decoded: Bytes,
+}
+
+impl SentBody {
+    /// Decodes the body of `response`, and returns the original if it was encoded.
+    pub(crate) fn decode(response: &mut ResponseContext, limit: usize) -> Option<Self> {
+        let encoding = header_value(&response.headers, "content-encoding")?;
+        let encoded = response.body.clone();
+        response.body = decoded_response_body(&mut response.headers, &encoded, limit);
+        if response.headers.contains_key("content-encoding") {
+            return None;
+        }
+        response.decoded_from = Some((encoding.clone(), encoded.len()));
+        Some(Self {
+            encoding,
+            encoded,
+            decoded: response.body.clone(),
+        })
+    }
+
+    /// Puts the original body back if the reply still has the same content.
+    pub(crate) fn restore(self, response: &mut ResponseContext) {
+        if response.body == self.decoded && !response.headers.contains_key("content-encoding") {
+            response.headers.insert("content-encoding", self.encoding);
+            response.body = self.encoded;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +181,68 @@ mod tests {
             decoded_response_body(&mut headers, &Bytes::new(), 1024);
             assert_eq!(headers.len(), 2, "{encoding}");
         }
+    }
+
+    #[test]
+    fn decoded_response_body_decodes_zlib_wrapped_deflate() {
+        let compressed = compress("deflate", b"hello-deflate-body");
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Encoding".to_string(), "deflate".to_string());
+        headers.insert("Content-Length".to_string(), compressed.len().to_string());
+
+        let bytes = decoded_response_body(&mut headers, &compressed, 1024);
+
+        assert_eq!(&bytes[..], b"hello-deflate-body");
+        assert!(!headers.contains_key("Content-Encoding"));
+        assert!(!headers.contains_key("Content-Length"));
+    }
+
+    #[test]
+    fn decoded_response_body_decodes_zstd() {
+        let compressed = zstd::stream::encode_all(&b"hello-zstd-body"[..], 0).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Encoding".to_string(), "zstd".to_string());
+        headers.insert("Content-Length".to_string(), compressed.len().to_string());
+
+        let bytes = decoded_response_body(&mut headers, &Bytes::from(compressed), 1024);
+
+        assert_eq!(&bytes[..], b"hello-zstd-body");
+        assert!(!headers.contains_key("Content-Encoding"));
+        assert!(!headers.contains_key("Content-Length"));
+    }
+
+    #[test]
+    fn decoded_response_body_preserves_invalid_zstd_frames() {
+        let complete = zstd::stream::encode_all(&b"complete decoded payload"[..], 0).unwrap();
+        let malformed = vec![0x28, 0xb5, 0x2f, 0xfd, 0xff];
+        for frame in [malformed, complete[..complete.len() - 1].to_vec()] {
+            let mut headers = HeaderMap::new();
+            headers.insert("Content-Encoding".to_string(), "zstd".to_string());
+            headers.insert("Content-Length".to_string(), frame.len().to_string());
+            let original_headers = headers.clone();
+            let original = Bytes::from(frame);
+
+            let decoded = decoded_response_body(&mut headers, &original, 1024);
+
+            assert_eq!(
+                decoded, original,
+                "invalid frames must not return partial data"
+            );
+            assert_eq!(headers, original_headers);
+        }
+    }
+
+    #[test]
+    fn decoded_response_body_strips_stale_zstd_header_for_plain_body() {
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Encoding".to_string(), "zstd".to_string());
+        headers.insert("Content-Length".to_string(), "15".to_string());
+
+        let bytes =
+            decoded_response_body(&mut headers, &Bytes::from_static(b"already decoded"), 1024);
+
+        assert_eq!(&bytes[..], b"already decoded");
+        assert!(!headers.contains_key("Content-Encoding"));
+        assert!(!headers.contains_key("Content-Length"));
     }
 }

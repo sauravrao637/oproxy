@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -40,6 +41,35 @@ pub struct WebhookConfig {
     pub events: Vec<WebhookEvent>,
     pub enabled: bool,
     pub secret: Option<String>,
+    /// How the last attempt to call it went, as seen by the dispatcher.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub last_delivery: Option<Delivery>,
+}
+
+impl WebhookConfig {
+    /// Takes over other settings for the same webhook.
+    pub fn change_to(&mut self, settings: Self) {
+        *self = Self {
+            id: std::mem::take(&mut self.id),
+            last_delivery: self.last_delivery.take(),
+            ..settings
+        };
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Delivery {
+    pub at: DateTime<Utc>,
+    #[serde(flatten)]
+    pub outcome: DeliveryOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOutcome {
+    /// The receiver answered with this status.
+    Status(u16),
+    Error(String),
 }
 
 pub fn sanitize_webhook_events(events: &mut Vec<WebhookEvent>) {
@@ -123,9 +153,22 @@ impl WebhookDispatcher {
                                 .as_deref()
                                 .map(|s| hmac_sha256_hex(s, &payload_str));
                             let c = client.clone();
+                            let id = hook.id.clone();
+                            let configs = configs.clone();
                             tokio::spawn(async move {
-                                fire_webhook(&c, egress_policy, &url, &payload_str, sig.as_deref())
-                                    .await;
+                                let outcome = fire_webhook(
+                                    &c,
+                                    egress_policy,
+                                    &url,
+                                    &payload_str,
+                                    sig.as_deref(),
+                                )
+                                .await;
+                                let mut hooks = configs.write().await;
+                                if let Some(hook) = hooks.iter_mut().find(|hook| hook.id == id) {
+                                    let at = Utc::now();
+                                    hook.last_delivery = Some(Delivery { at, outcome });
+                                }
                             });
                         }
                     }
@@ -143,30 +186,33 @@ async fn fire_webhook(
     url: &str,
     payload: &str,
     signature: Option<&str>,
-) {
+) -> DeliveryOutcome {
     if let Err(error) = validate_webhook_destination(url, policy).await {
         warn!("webhook {url} skipped: {error}");
-        return;
+        return DeliveryOutcome::Error(error);
     }
 
-    for attempt in 1..=WEBHOOK_ATTEMPTS {
+    let mut attempt = 1;
+    loop {
         match send_webhook(client, url, payload, signature).await {
             Ok(resp) => {
                 info!("webhook {url} fired, status {}", resp.status());
-                return;
+                return DeliveryOutcome::Status(resp.status().as_u16());
             }
-            Err(error) => {
-                if attempt == WEBHOOK_ATTEMPTS {
-                    warn!(
-                        "webhook {} failed after {} attempts: {error}",
-                        url, WEBHOOK_ATTEMPTS
-                    );
-                    return;
-                }
-                let delay = WEBHOOK_RETRY_BASE * (1 << attempt);
-                tokio::time::sleep(delay).await;
+            Err(error) if attempt == WEBHOOK_ATTEMPTS => {
+                warn!("webhook {url} failed after {WEBHOOK_ATTEMPTS} attempts: {error}");
+                let reason = if error.is_timeout() {
+                    "it did not answer in time"
+                } else if error.is_connect() {
+                    "it could not be reached"
+                } else {
+                    "the call broke off"
+                };
+                return DeliveryOutcome::Error(reason.into());
             }
+            Err(_) => tokio::time::sleep(WEBHOOK_RETRY_BASE * (1 << attempt)).await,
         }
+        attempt += 1;
     }
 }
 
@@ -229,6 +275,34 @@ mod tests {
         assert_eq!(hook.id, "");
     }
 
+    #[tokio::test]
+    async fn the_last_delivery_is_kept_when_a_webhook_is_edited() {
+        let new_hook = |url: &str| -> WebhookConfig {
+            let forged = serde_json::json!({ "at": Utc::now(), "status": 200 });
+            serde_json::from_value(serde_json::json!({
+                "id": "hook", "url": url, "events": ["request_captured"], "enabled": true,
+                "last_delivery": forged,
+            }))
+            .unwrap()
+        };
+        let client = reqwest::Client::new();
+        let policy = crate::security::AdminEgressPolicy::from_config(&Default::default());
+        let outcome = fire_webhook(&client, policy, "http://127.0.0.1:1/", "{}", None).await;
+        assert_eq!(
+            outcome,
+            DeliveryOutcome::Error("it could not be reached".into())
+        );
+
+        let mut hook = new_hook("http://a.test/");
+        assert!(hook.last_delivery.is_none(), "clients cannot set it");
+        let at = Utc::now();
+        hook.last_delivery = Some(Delivery { at, outcome });
+        hook.change_to(new_hook("http://b.test/"));
+        assert_eq!(hook.url, "http://b.test/");
+        let shown = serde_json::to_value(&hook).unwrap();
+        assert_eq!(shown["last_delivery"]["error"], "it could not be reached");
+    }
+
     #[test]
     fn webhook_config_serializes_roundtrip() {
         let hook = WebhookConfig {
@@ -241,6 +315,7 @@ mod tests {
             ],
             enabled: true,
             secret: Some("s3cr3t".to_string()),
+            last_delivery: None,
         };
         let json = serde_json::to_string(&hook).unwrap();
         let decoded: WebhookConfig = serde_json::from_str(&json).unwrap();
@@ -258,6 +333,7 @@ mod tests {
             events: vec![WebhookEvent::ResponseCaptured],
             enabled: false,
             secret: None,
+            last_delivery: None,
         };
         // disabled hook should be filtered out
         let hooks = [hook];
@@ -274,6 +350,7 @@ mod tests {
             events: vec![WebhookEvent::RequestCaptured],
             enabled: true,
             secret: None,
+            last_delivery: None,
         };
         assert!(!hook.events.contains(&WebhookEvent::ResponseCaptured));
         assert!(hook.events.contains(&WebhookEvent::RequestCaptured));

@@ -1,4 +1,4 @@
-use crate::middleware::{RequestContext, ResponseContext};
+use crate::middleware::{RequestContext, ResponseContext, header_value};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
@@ -67,6 +67,12 @@ pub struct InspectionMetrics {
     /// None when not captured (e.g. CONNECT tunnels, synthetic error responses).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    /// How the recorded body was compressed on its way, such as `br`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_encoding: Option<String>,
+    /// The size of the body while it was compressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_size_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -311,7 +317,7 @@ impl From<GrpcInfo> for InspectorData {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Exchange {
     pub id: String,
     pub timestamp: DateTime<Utc>,
@@ -388,10 +394,6 @@ enum WriteOp {
         source: SessionSource,
     },
     RecordResponse {
-        id: String,
-        response: ResponseContext,
-    },
-    RecordResponseWithMetrics {
         id: String,
         response: ResponseContext,
         metrics: InspectionMetrics,
@@ -537,17 +539,13 @@ impl SessionManager {
         });
     }
 
-    pub fn record_response(&self, id: String, response: ResponseContext) {
-        self.enqueue(WriteOp::RecordResponse { id, response });
-    }
-
-    pub fn record_response_with_metrics(
+    pub fn record_response(
         &self,
         id: String,
         response: ResponseContext,
         metrics: InspectionMetrics,
     ) {
-        self.enqueue(WriteOp::RecordResponseWithMetrics {
+        self.enqueue(WriteOp::RecordResponse {
             id,
             response,
             metrics,
@@ -731,6 +729,24 @@ impl SessionManager {
     }
 }
 
+/// How large the bodies of an exchange were. `None` stands for the recorded
+/// ones, which differ if a body was cut or not recorded at all.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BodySizes {
+    pub request: Option<usize>,
+    pub response: Option<usize>,
+}
+
+/// The size of a body, or the announced one if the body was not held.
+fn body_size(headers: &crate::middleware::HeaderMap, body: &[u8]) -> usize {
+    if !body.is_empty() {
+        return body.len();
+    }
+    header_value(headers, "content-length")
+        .and_then(|length| length.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 #[async_trait]
 pub trait ExchangeRecorder: Send + Sync {
     fn subscribe(&self) -> broadcast::Receiver<SessionChange>;
@@ -742,13 +758,7 @@ pub trait ExchangeRecorder: Send + Sync {
         request: RequestContext,
         source: SessionSource,
     );
-    fn record_response(&self, id: String, response: ResponseContext);
-    fn record_response_with_metrics(
-        &self,
-        id: String,
-        response: ResponseContext,
-        metrics: InspectionMetrics,
-    );
+    fn record_response(&self, id: String, response: ResponseContext, metrics: InspectionMetrics);
     fn import_sessions(&self, exchanges: Vec<Exchange>);
     fn append_ws_frame(&self, id: &str, frame: WsFrame);
     fn append_event(&self, id: &str, event: SessionEvent);
@@ -778,6 +788,53 @@ pub trait ExchangeRecorder: Send + Sync {
         self.flush().await;
         self.get_session(id)
     }
+
+    /// Records the reply that ended an exchange, unless it has one already.
+    async fn finish_exchange(&self, mut response: ResponseContext, sizes: BodySizes) {
+        let Some(id) = response.session_id.clone() else {
+            return;
+        };
+        let session = self.get_recorded_session(&id).await;
+        let Some(mut session) = session.filter(|session| session.response.is_none()) else {
+            return;
+        };
+        let (content_encoding, encoded_size_bytes) = response.decoded_from.clone().unzip();
+        // These describe a body that they do not carry.
+        let bodiless = response.request_method == "HEAD" || response.status == 304;
+        let metrics = InspectionMetrics {
+            latency_ms: (Utc::now() - session.timestamp).num_milliseconds().max(0) as u64,
+            request_size_bytes: sizes
+                .request
+                .unwrap_or_else(|| body_size(&session.request.headers, &session.request.body)),
+            response_size_bytes: sizes.response.unwrap_or_else(|| match bodiless {
+                true => 0,
+                false => body_size(&response.headers, &response.body),
+            }),
+            status_code: response.status,
+            ttfb_ms: response.ttfb_ms,
+            body_ms: response.body_ms,
+            protocol: response.protocol.clone(),
+            content_encoding,
+            encoded_size_bytes,
+            ..Default::default()
+        };
+        let tags = std::mem::take(&mut response.tags);
+        #[cfg(feature = "otel")]
+        crate::telemetry::export_exchange(&Exchange {
+            response: Some(response.clone()),
+            metrics: Some(metrics.clone()),
+            ..session.clone()
+        });
+        self.record_response(id.clone(), response, metrics);
+        if !tags.is_empty() {
+            for tag in tags {
+                if !session.tags.contains(&tag) {
+                    session.tags.push(tag);
+                }
+            }
+            self.annotate(&id, None, Some(session.tags)).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -799,16 +856,8 @@ impl ExchangeRecorder for SessionManager {
     ) {
         self.record_request_with_source(id, request, source)
     }
-    fn record_response(&self, id: String, response: ResponseContext) {
-        self.record_response(id, response)
-    }
-    fn record_response_with_metrics(
-        &self,
-        id: String,
-        response: ResponseContext,
-        metrics: InspectionMetrics,
-    ) {
-        self.record_response_with_metrics(id, response, metrics)
+    fn record_response(&self, id: String, response: ResponseContext, metrics: InspectionMetrics) {
+        self.record_response(id, response, metrics)
     }
     fn import_sessions(&self, exchanges: Vec<Exchange>) {
         self.import_sessions(exchanges)
@@ -921,12 +970,7 @@ impl SessionStore<'_> {
         self.enforce_body_budget(&mut exchanges);
     }
 
-    fn record_response(
-        &mut self,
-        id: &str,
-        response: ResponseContext,
-        metrics: Option<InspectionMetrics>,
-    ) {
+    fn record_response(&mut self, id: &str, response: ResponseContext, metrics: InspectionMetrics) {
         let added = response.body.len();
         let mut exchanges = write_lock(self.exchanges);
         if let Some(exchange) = exchanges.get_mut(id) {
@@ -935,9 +979,7 @@ impl SessionStore<'_> {
             }
             exchange.flow.extend(response.flow.clone());
             exchange.response = Some(response);
-            if let Some(metrics) = metrics {
-                exchange.metrics = Some(metrics);
-            }
+            exchange.metrics = Some(metrics);
             exchange.updated_at = Some(Utc::now());
             self.body_bytes += added;
         }
@@ -1101,17 +1143,12 @@ fn process_write_op(
             publish_change(change_tx, Some(id), SessionChangeKind::RequestCaptured);
         }
 
-        WriteOp::RecordResponse { id, response } => {
-            store.record_response(&id, response, None);
-            publish_change(change_tx, Some(id), SessionChangeKind::ResponseCaptured);
-        }
-
-        WriteOp::RecordResponseWithMetrics {
+        WriteOp::RecordResponse {
             id,
             response,
             metrics,
         } => {
-            store.record_response(&id, response, Some(metrics));
+            store.record_response(&id, response, metrics);
             publish_change(change_tx, Some(id), SessionChangeKind::ResponseCaptured);
         }
 
@@ -1231,9 +1268,115 @@ fn enforce_budget(
     }
 }
 
+impl Exchange {
+    /// WebSockets open with a GET, and are shown as one.
+    pub fn shown_method(&self) -> &str {
+        match self.request.method.as_str() {
+            "WS" => "GET",
+            method => method,
+        }
+    }
+
+    /// How the client reached oproxy, such as `HTTP/2`.
+    pub fn wire_label(&self) -> String {
+        if let Some(context) = &self.protocol_context {
+            // The context does not tell the two versions of HTTP/1 apart.
+            let version = self.downstream_protocol.as_deref();
+            let label = version.filter(|version| *version == "HTTP/1.0");
+            return label.unwrap_or(context.downstream.label()).to_string();
+        }
+        let recorded = self.downstream_protocol.clone().filter(|p| p != "admin");
+        let sent = || self.metrics.as_ref().and_then(|m| m.protocol.clone());
+        recorded
+            .or_else(sent)
+            .unwrap_or_else(|| "HTTP/1.1".to_string())
+    }
+
+    /// What was sent, by the names of the Content column. Nothing if there is no content.
+    pub fn content_label(&self) -> String {
+        let shown = match self.app_label() {
+            "WebSocket" => "FRAMES",
+            "Tunnel" => "BYTES",
+            "gRPC" => "PROTO",
+            _ => match &self.inspector_data {
+                Some(data) if data.graphql.is_some() => "GRAPHQL",
+                _ => {
+                    let headers = match &self.response {
+                        Some(response) => &response.headers,
+                        None => &self.request.headers,
+                    };
+                    return media_label(headers.get("content-type").map_or("", |value| value));
+                }
+            },
+        };
+        shown.into()
+    }
+
+    /// What was spoken on top of it.
+    pub fn app_label(&self) -> &'static str {
+        use crate::core::forward::{ApplicationProtocol, BodyMode, WireProtocol};
+        if let Some(context) = &self.protocol_context {
+            return match (
+                &context.application,
+                &context.downstream,
+                &context.body_mode,
+            ) {
+                (ApplicationProtocol::Grpc, ..) => "gRPC",
+                (_, WireProtocol::WebSocket, _) => "WebSocket",
+                (_, _, BodyMode::Tunnel) => "Tunnel",
+                _ => "HTTP",
+            };
+        }
+        let is_grpc = |data: &InspectorData| data.grpc.is_some();
+        if self.request.method.eq_ignore_ascii_case("WS") {
+            "WebSocket"
+        } else if self.inspector_data.as_ref().is_some_and(is_grpc) {
+            "gRPC"
+        } else if self.downstream_protocol.as_deref() == Some("SOCKS5") {
+            "Tunnel"
+        } else {
+            "HTTP"
+        }
+    }
+}
+
+/// What the Content column calls a media type.
+fn media_label(content_type: &str) -> String {
+    /// The first match counts, as in the UI.
+    const LABELS: [(&str, &str); 18] = [
+        ("json", "JSON"),
+        ("html", "HTML"),
+        ("javascript", "JS"),
+        ("ecmascript", "JS"),
+        ("css", "CSS"),
+        ("image/", "IMAGE"),
+        ("font", "FONT"),
+        ("video/", "VIDEO"),
+        ("audio/", "AUDIO"),
+        ("event-stream", "SSE"),
+        ("xml", "XML"),
+        ("protobuf", "PROTOBUF"),
+        ("form", "FORM"),
+        ("zip", "ARCHIVE"),
+        ("x-tar", "ARCHIVE"),
+        ("compressed", "ARCHIVE"),
+        ("octet-stream", "BINARY"),
+        ("text/", "TEXT"),
+    ];
+    let media = content_type.split(';').next().unwrap_or_default().trim();
+    let media = media.to_ascii_lowercase();
+    match LABELS.iter().find(|(part, _)| media.contains(part)) {
+        Some((_, label)) => label.to_string(),
+        None => {
+            let subtype = media.rsplit('/').next().unwrap_or_default();
+            subtype.trim_start_matches("x-").to_ascii_uppercase()
+        }
+    }
+}
+
 // ── Search ────────────────────────────────────────────────────────────────────
 pub mod search;
-pub use search::parse_search_query;
+pub use search::Search;
 
 #[cfg(test)]
 mod tests {
@@ -1281,7 +1424,7 @@ mod tests {
     async fn record_response_attaches_to_existing_exchange() {
         let sm = SessionManager::new(10_000);
         sm.record_request("id1".to_string(), req("/test"));
-        sm.record_response("id1".to_string(), res("/test", 200));
+        sm.record_response("id1".to_string(), res("/test", 200), Default::default());
         sm.flush().await;
         let session = sm.get_session("id1").unwrap();
         assert_eq!(session.response.unwrap().status, 200);
@@ -1319,7 +1462,7 @@ mod tests {
             status: 200,
             latency_ms: 12,
         });
-        sm.record_response("id1".to_string(), response);
+        sm.record_response("id1".to_string(), response, Default::default());
         sm.flush().await;
 
         let session = sm.get_session("id1").unwrap();
@@ -1348,8 +1491,8 @@ mod tests {
             ttfb_ms: 2,
         });
 
-        sm.record_response("id1".to_string(), first);
-        sm.record_response("id1".to_string(), duplicate);
+        sm.record_response("id1".to_string(), first, Default::default());
+        sm.record_response("id1".to_string(), duplicate, Default::default());
         sm.flush().await;
 
         let session = sm.get_session("id1").unwrap();
@@ -1366,7 +1509,7 @@ mod tests {
     #[tokio::test]
     async fn record_response_for_unknown_id_is_noop() {
         let sm = SessionManager::new(10_000);
-        sm.record_response("ghost".to_string(), res("/test", 200));
+        sm.record_response("ghost".to_string(), res("/test", 200), Default::default());
         sm.flush().await;
         assert!(sm.get_all_sessions().is_empty());
     }
@@ -1417,7 +1560,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_response_with_metrics_stores_all_fields() {
+    async fn record_response_stores_all_fields() {
         let sm = SessionManager::new(10_000);
         sm.record_request("id1".to_string(), req("/x"));
         let metrics = InspectionMetrics {
@@ -1429,7 +1572,7 @@ mod tests {
             body_ms: 0,
             ..Default::default()
         };
-        sm.record_response_with_metrics("id1".to_string(), res("/x", 404), metrics);
+        sm.record_response("id1".to_string(), res("/x", 404), metrics);
         sm.flush().await;
         let session = sm.get_session("id1").unwrap();
         let m = session.metrics.unwrap();
@@ -1530,6 +1673,7 @@ mod tests {
                 body: bytes::Bytes::from_static(b"old-response-body"),
                 ..res("/old", 200)
             },
+            Default::default(),
         );
         sm.record_request("new".to_string(), req("/new"));
         sm.flush().await;
@@ -1587,7 +1731,7 @@ mod tests {
         let sm = SessionManager::new(10_000);
         sm.record_request("id1".to_string(), req("/test"));
         let before = Utc::now();
-        sm.record_response("id1".to_string(), res("/test", 200));
+        sm.record_response("id1".to_string(), res("/test", 200), Default::default());
         sm.flush().await;
         let after = Utc::now();
         let session = sm.get_session("id1").unwrap();
@@ -1598,30 +1742,6 @@ mod tests {
             updated_at >= before && updated_at <= after,
             "updated_at must be recent"
         );
-    }
-
-    #[tokio::test]
-    async fn record_response_with_metrics_sets_updated_at() {
-        let sm = SessionManager::new(10_000);
-        sm.record_request("id1".to_string(), req("/test"));
-        let metrics = InspectionMetrics {
-            latency_ms: 10,
-            request_size_bytes: 0,
-            response_size_bytes: 0,
-            status_code: 200,
-            ttfb_ms: 0,
-            body_ms: 0,
-            ..Default::default()
-        };
-        let before = Utc::now();
-        sm.record_response_with_metrics("id1".to_string(), res("/test", 200), metrics);
-        sm.flush().await;
-        let after = Utc::now();
-        let session = sm.get_session("id1").unwrap();
-        let updated_at = session
-            .updated_at
-            .expect("updated_at must be set after record_response_with_metrics");
-        assert!(updated_at >= before && updated_at <= after);
     }
 
     // ── annotations ──────────────────────────────────────────────────────────
@@ -1769,6 +1889,7 @@ mod tests {
             tcp_connect_ms: Some(15),
             tls_ms: Some(25),
             protocol: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&m).unwrap();
         let m2: InspectionMetrics = serde_json::from_str(&json).unwrap();
@@ -1807,50 +1928,15 @@ mod tests {
             tcp_connect_ms: Some(10),
             tls_ms: Some(20),
             protocol: None,
+            ..Default::default()
         };
-        sm.record_response_with_metrics("id1".to_string(), res("/test", 200), metrics);
+        sm.record_response("id1".to_string(), res("/test", 200), metrics);
         sm.flush().await;
         let ex = sm.get_session("id1").unwrap();
         let m = ex.metrics.unwrap();
         assert_eq!(m.dns_ms, Some(5));
         assert_eq!(m.tcp_connect_ms, Some(10));
         assert_eq!(m.tls_ms, Some(20));
-    }
-
-    #[test]
-    fn parse_search_query_tag_term() {
-        let terms = parse_search_query("tag:auth");
-        assert_eq!(terms.len(), 1);
-        let ex = Exchange {
-            id: "x".to_string(),
-            timestamp: Utc::now(),
-            updated_at: None,
-            request: RequestContext {
-                method: "GET".to_string(),
-                uri: "/x".to_string(),
-                headers: crate::middleware::HeaderMap::new(),
-                body: bytes::Bytes::new(),
-                host: "localhost".to_string(),
-                ..Default::default()
-            },
-            response: None,
-            metrics: None,
-            source: SessionSource::Proxy,
-            ws_frames: vec![],
-            events: vec![],
-            flow: vec![],
-            note: None,
-            tags: vec!["auth".to_string()],
-            inspector_data: None,
-            paused_at: None,
-            connection_id: None,
-            stream_id: None,
-            downstream_protocol: None,
-            protocol_context: None,
-        };
-        assert!(terms[0].matches(&ex));
-        let ex2 = Exchange { tags: vec![], ..ex };
-        assert!(!terms[0].matches(&ex2));
     }
 
     #[tokio::test]

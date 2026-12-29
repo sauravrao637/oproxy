@@ -43,9 +43,9 @@ test.describe('Encoded response captures', () => {
     });
   }
 
-  for (const { name, mime, bytes, expected } of [
+  for (const { name, mime, bytes, expected, plain } of [
     { name: 'Latin-1 page', mime: 'text/html; charset=iso-8859-1', bytes: Buffer.from('<h1>Café password=private-text-secret</h1>', 'latin1'), expected: '<h1>Café' },
-    { name: 'UTF-8 text cut mid-character', mime: 'text/plain', bytes: Buffer.from('visible café').subarray(0, -1), expected: 'visible caf' },
+    { name: 'UTF-8 text cut mid-character', mime: 'text/plain', bytes: Buffer.from('visible café').subarray(0, -1), expected: 'visible caf', plain: true },
   ]) {
     test(`${name} stays readable`, async ({ page, request }) => {
       const session = sampleSession({ id: 'text-bytes', responseHeaders: { 'content-type': mime }, responseBody: bytes.toString('base64') });
@@ -60,7 +60,9 @@ test.describe('Encoded response captures', () => {
       await expect(panel).toContainText(expected);
       await expect(panel).not.toContainText('Encoded capture withheld');
       await expect(panel).not.toContainText('private-text-secret');
-      await page.getByRole('button', { name: 'Raw', exact: true }).click();
+      const raw = page.getByRole('button', { name: 'Raw', exact: true });
+      if (plain) return expect(raw).toHaveCount(0);
+      await raw.click();
       await page.getByRole('button', { name: 'Show raw', exact: true }).click();
       await expect(panel).toContainText(expected);
     });

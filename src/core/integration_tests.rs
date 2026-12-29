@@ -79,7 +79,7 @@ mod tests {
                     ..Default::default()
                 };
                 self.session_manager
-                    .record_response_with_metrics(id, ctx.clone(), metrics);
+                    .record_response(id, ctx.clone(), metrics);
             }
             crate::middleware::MiddlewareAction::Continue
         }
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn encoded_stream_too_large_records_terminal_413() {
+    async fn encoded_stream_over_the_limit_still_passes() {
         for encoding in ["gzip", "zstd"] {
             assert_encoded_stream_limit(encoding, false).await;
         }
@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn encoded_stream_at_limit_decodes_and_records_success() {
+    async fn encoded_stream_passes_as_sent_and_is_shown_decoded() {
         for encoding in ["gzip", "zstd"] {
             assert_encoded_stream_limit(encoding, true).await;
         }
@@ -540,12 +540,12 @@ mod tests {
             _ => panic!("unsupported fixture encoding"),
         });
         assert!(payload.len() > encoded.len());
+        let sent = encoded.clone();
         let cap = if at_limit {
             payload.len()
         } else {
             encoded.len() - 1
         };
-        let expected_status = if at_limit { 200 } else { 413 };
 
         let upstream = Router::new().route(
             "/encoded",
@@ -581,26 +581,23 @@ mod tests {
             )
             .await;
 
-        assert_eq!(response.status().as_u16(), expected_status);
-        if at_limit {
-            assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
-        }
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], encoding);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        if at_limit {
-            assert_eq!(body.as_ref(), payload.as_slice());
-        } else {
-            assert!(
-                String::from_utf8_lossy(&body).contains("encoded response exceeded max_body_bytes")
-            );
-        }
+        assert_eq!(body, sent);
 
         sessions.flush().await;
         let recorded = sessions.get_all_sessions();
         assert_eq!(recorded.len(), 1);
         let exchange = &recorded[0];
-        assert_eq!(exchange.response.as_ref().unwrap().body, body);
+        let shown = if at_limit {
+            Bytes::from(payload)
+        } else {
+            sent.slice(..cap)
+        };
+        assert_eq!(exchange.response.as_ref().unwrap().body, shown);
         let path =
             std::env::temp_dir().join(format!("encoded-session-{}.json", uuid::Uuid::new_v4()));
         sessions.save_to_file(&path).await.unwrap();
@@ -618,7 +615,7 @@ mod tests {
         assert!(origin.await.unwrap_err().is_cancelled());
         assert_eq!(
             exchange.response.as_ref().map(|response| response.status),
-            Some(expected_status)
+            Some(200)
         );
         assert!(
             exchange.flow.iter().any(|event| matches!(
@@ -629,7 +626,7 @@ mod tests {
         );
         assert!(matches!(
             exchange.flow.last(),
-            Some(crate::session::RequestFlowEvent::Completed { status, .. }) if *status == expected_status
+            Some(crate::session::RequestFlowEvent::Completed { status: 200, .. })
         ));
     }
 
@@ -888,9 +885,9 @@ no-op is visible instead of silent"
         ));
     }
 
-    /// Streaming responses must include the configured `alt-svc` header.
+    /// A proxied client cannot use it: it would look for HTTP/3 at the server itself.
     #[tokio::test]
-    async fn streamed_response_still_advertises_alt_svc() {
+    async fn only_direct_clients_are_told_about_http3() {
         use axum::routing::get;
         use bytes::Bytes;
 
@@ -929,34 +926,21 @@ no-op is visible instead of silent"
             async move { engine.handle_request(req).await }
         });
 
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("http://127.0.0.1:{}/stream", addr.port()))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get("alt-svc")
-                .expect("streamed responses must advertise alt-svc once configured"),
-            "h3=\":8443\"; ma=86400",
-        );
-
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            body,
-            Bytes::from_static(b"hello world"),
-            "client must still receive every byte unmodified"
-        );
+        let direct = "/stream".to_string();
+        let proxied = format!("http://{addr}/stream");
+        for (uri, told) in [(direct, true), (proxied, false)] {
+            let request = Request::builder()
+                .uri(&uri)
+                .header("host", addr.to_string())
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let advertised = response.headers().get("alt-svc");
+            assert_eq!(advertised.is_some(), told, "{uri}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+            assert_eq!(body.await.unwrap(), Bytes::from_static(b"hello world"));
+        }
     }
 
     /// Requests above the capture limit must be forwarded without buffering.

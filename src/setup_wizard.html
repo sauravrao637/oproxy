@@ -388,10 +388,10 @@ client := &amp;http.Client{Transport: &amp;http.Transport{
       show('proxy-info');
 
       const localIp = '127.0.0.1';
-      const lanIp   = d.lan_ip || localIp;
+      const lanIp   = d.lan_listening ? d.lan_ip || localIp : localIp;
       const port    = String(d.port || 8080);
       const localCa = `http://${localIp}:${port}/admin/ca`;
-      const lanCa   = d.ca_url || localCa;
+      const lanCa   = d.lan_listening ? d.ca_url || localCa : localCa;
 
       // ── Config pills ──────────────────────────────────────────────
       const pills = document.getElementById('config-pills');
@@ -419,6 +419,10 @@ client := &amp;http.Client{Transport: &amp;http.Transport{
         } else {
           document.getElementById('lan-badge').innerHTML = '<span class="badge badge-on">LAN</span>';
         }
+      } else if (!d.lan_listening) {
+        setText('lan-addr', 'not reachable');
+        setText('lan-sub', 'oproxy only accepts connections from this computer. Restart it with OPROXY_BIND_HOST=0.0.0.0 to let others in.');
+        document.getElementById('lan-badge').innerHTML = '<span class="badge badge-off">this computer only</span>';
       } else {
         setText('lan-addr', 'not detected');
         setText('lan-sub', 'No LAN interface found');

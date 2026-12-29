@@ -15,15 +15,39 @@ function redirectToLogin() {
   window.location.href = `/login?next=${next}`;
 }
 
+/** Why oproxy did not answer the last requests for these addresses. */
+const unanswered = new Map();
+const unansweredListeners = new Set();
+let unansweredReason = null;
+
+/** Counts the pages that were opened, to tell late answers to an earlier one. */
+let openedPages = 0;
+
+function noteAnswer(url, error) {
+  if (error) unanswered.set(url, error);
+  else unanswered.delete(url);
+  unansweredReason = [...unanswered.values()][0] || null;
+  unansweredListeners.forEach(notify => notify());
+}
+
+const useUnanswered = () => React.useSyncExternalStore(
+  notify => { unansweredListeners.add(notify); return () => unansweredListeners.delete(notify); },
+  () => unansweredReason,
+);
+
 async function fetchJson(url, fallback) {
+  const page = openedPages;
   try {
     // no-store: admin JSON has no Cache-Control, so without this the browser may
     // serve a stale cached response on the refetch right after a save/delete.
     const res = await fetch(url, { cache: 'no-store' });
     if (res.status === 401) { redirectToLogin(); return fallback; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch {
+    const data = await res.json();
+    noteAnswer(url);
+    return data;
+  } catch (error) {
+    if (page === openedPages) noteAnswer(url, error.message || String(error));
     return fallback;
   }
 }
@@ -75,11 +99,22 @@ function keepFocusInside(dialog, event) {
   (event.shiftKey ? items.at(-1) : items[0])?.focus();
 }
 
+/** Leaves out calls while an earlier one runs, as a double click makes them. */
+function oneAtATime(action) {
+  let running = false;
+  return async (...args) => {
+    if (running) return;
+    running = true;
+    try { await action(...args); } finally { running = false; }
+  };
+}
+
 /**
  * Shows a form over the page. Resolves to `read(form)` once submitted, or to
- * `dismissed`. `fields` is HTML, so callers escape what they put in it.
+ * `dismissed`. `fields` is HTML, so callers escape what they put in it. The form
+ * stays open when `save` fails.
  */
-function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role = 'dialog', className = '', dismissed = null, read }) {
+function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role = 'dialog', className = '', dismissed = null, read, save }) {
   return new Promise(resolve => {
     const previous = document.activeElement;
     const overlay = document.createElement('div');
@@ -96,12 +131,22 @@ function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role 
     document.body.appendChild(overlay);
     const form = overlay.querySelector('form');
     const close = (result) => { overlay.remove(); previous?.focus?.(); resolve(result); };
-    form.addEventListener('submit', e => { e.preventDefault(); close(read(form)); });
+    let edited = false;
+    form.addEventListener('input', () => { edited = true; });
+    const leave = async () => { if (await mayDiscard(edited)) close(dismissed); };
+    const submitForm = oneAtATime(async () => {
+      const result = read(form);
+      try {
+        await save?.(result);
+        close(result);
+      } catch (error) { notifyError(error.message || error); }
+    });
+    form.addEventListener('submit', e => { e.preventDefault(); submitForm(); });
     overlay.querySelector('[data-cancel]').addEventListener('click', () => close(dismissed));
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(dismissed); });
+    overlay.addEventListener('click', e => { if (e.target === overlay) leave(); });
     overlay.addEventListener('keydown', e => {
       e.stopPropagation();
-      if (e.key === 'Escape') close(dismissed);
+      if (e.key === 'Escape') leave();
       keepFocusInside(form, e);
     });
     const first = form.querySelector('input, textarea, select, [data-cancel]');
@@ -110,9 +155,13 @@ function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role 
   });
 }
 
-function ask(label, value = '') {
+/** Esc and a click beside a dialog are easy to hit by mistake. */
+const mayDiscard = async (edited) => !edited || confirmAction('Discard your changes?', 'Discard', 'danger');
+
+function ask(label, value = '', save) {
   return showForm({
     title: label,
+    save,
     fields: `<input class="cmp-input" aria-label="${escapeHtml(label)}" value="${escapeHtml(value)}" />`,
     read: form => form.querySelector('input').value.trim(),
   });
@@ -138,9 +187,10 @@ function formField(field) {
   }
 }
 
-function formDialog(title, fields) {
+function formDialog(title, fields, save) {
   return showForm({
     title,
+    save,
     className: 'ui-form-dialog',
     fields: fields.map(formField).join(''),
     read: form => {
@@ -163,15 +213,22 @@ function confirmAction(message, confirmLabel = 'Confirm', tone = 'primary') {
   });
 }
 
-Object.assign(window, { Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, LocationEditor, applyTrafficKind });
+Object.assign(window, { Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, Field, LocationEditor, applyTrafficKind });
 
 function nonEmpty(v) {
   return v != null && String(v).trim() !== '';
 }
 
 function SurfaceShell({ title, sub, tabs, activeTab, onTab, actions, children }) {
+  const problem = useUnanswered();
+  // Another page may have left a failure behind. This comes before any request of
+  // this page, which effects make.
+  React.useLayoutEffect(() => {
+    openedPages += 1;
+    [...unanswered.keys()].forEach(url => noteAnswer(url));
+  }, []);
   return (
-    <div className="surface">
+    <div className={'surface' + (problem ? ' unanswered' : '')}>
       <div className="surface-head">
         <div>
           <h2>{title}</h2>
@@ -189,6 +246,7 @@ function SurfaceShell({ title, sub, tabs, activeTab, onTab, actions, children })
           ))}
         </div>
       )}
+      {problem && <div className="warn-strip" role="alert">oproxy did not answer ({problem}), so this page is incomplete.</div>}
       <div className="surface-body">{children}</div>
     </div>
   );
@@ -276,11 +334,14 @@ function summarizeLocation(loc) {
 
 /** Without `onSave` the dialog only shows things, so its one button closes it. */
 function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, children }) {
+  const [saveOnce] = React.useState(() => oneAtATime(save => save()));
   const ref = React.useRef(null);
   // Read before `autoFocus` moves it.
   const opener = React.useRef(document.activeElement);
+  const edited = React.useRef(false);
+  const leave = async () => { if (await mayDiscard(edited.current)) onClose(); };
   React.useEffect(() => {
-    const h = (e) => { if (e.key === 'Escape') onClose(); };
+    const h = (e) => { if (e.key === 'Escape') leave(); };
     document.addEventListener('keydown', h);
     return () => document.removeEventListener('keydown', h);
   }, [onClose]);
@@ -293,15 +354,15 @@ function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, childr
   }, []);
 
   return (
-    <div className="ui-dialog-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div ref={ref} tabIndex={-1} onKeyDown={event => keepFocusInside(ref.current, event)} className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
+    <div className="ui-dialog-backdrop" onClick={e => { if (e.target === e.currentTarget) leave(); }}>
+      <div ref={ref} tabIndex={-1} onKeyDown={event => keepFocusInside(ref.current, event)} onChange={() => { edited.current = !!onSave; }} className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
         style={{ maxWidth: width, width: '92vw', maxHeight: '92vh', outline: 'none', display: 'flex', flexDirection: 'column' }}
         onClick={e => e.stopPropagation()}>
         <h3 style={{ margin: '0 0 12px', flexShrink: 0 }}>{title}</h3>
         <div style={{ flex: '0 1 auto', minHeight: 0, overflowY: 'auto' }}>{children}</div>
         <div className="ui-dialog-actions" style={{ flexShrink: 0 }}>
           <button className="btn ghost" onClick={onClose}>{onSave ? 'Cancel' : 'Close'}</button>
-          {onSave && <button className="btn primary" onClick={onSave}>{saveLabel}</button>}
+          {onSave && <button className="btn primary" onClick={() => saveOnce(onSave)}>{saveLabel}</button>}
         </div>
       </div>
     </div>
@@ -385,7 +446,7 @@ function applyTrafficKind(loc, kind) {
     next.application_protocol = 'grpc';
     next.body_mode = 'stream_messages';
   } else if (kind === 'tunnel') {
-    next.wire_protocol = 'socks5';
+    next.wire_protocol = null;
     next.application_protocol = null;
     next.body_mode = 'tunnel';
   }
@@ -401,7 +462,10 @@ function patternExample(path, mode) {
   if (!path) return null;
   try {
     if (mode === 'regex') {
-      const re = new RegExp(path);
+      // Browsers take flags such as `(?i)` separately, and do not know all of them.
+      const [, flags = '', pattern] = path.match(/^(?:\(\?([imsUx]+)\))?(.*)$/s);
+      if (/[Ux]/.test(flags)) return null;
+      const re = new RegExp(pattern, [...new Set(flags)].join(''));
       const samples = ['/api/123', '/api/users/456', '/api/v2/items'];
       const matches = samples.filter(s => re.test(s));
       return matches.length ? `e.g. matches: ${matches.join(', ')}` : 'no sample matches — check pattern';
@@ -413,7 +477,7 @@ function patternExample(path, mode) {
       const matches = [...new Set(samples)].filter(s => re.test(s));
       return matches.length ? `e.g. matches: ${matches.join(', ')}` : null;
     }
-  } catch { return null; }
+  } catch (error) { return error.message; }
 }
 
 function LocationEditor({ loc, onChange }) {
@@ -878,7 +942,8 @@ function SimpleRuleModal({ title, rule, extraFields, onClose, onSave }) {
 
 // ── Generic rule list ───────────────────────────────────────────────────
 
-function GenericRuleList({ rules, renderExtra, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) {
+function GenericRuleList({ rules, showDisabled, renderExtra, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) {
+  const visible = showDisabled ? rules : rules.filter(r => r.enabled);
   return (
     <div className="rule-list">
       {rules.length === 0 && (
@@ -888,7 +953,8 @@ function GenericRuleList({ rules, renderExtra, onToggle, onEdit, onDelete, empty
           <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text-faint)' }}>Press <span className="key">+</span> to add one.</div>
         </div>
       )}
-      {rules.map((r, i) => {
+      {rules.length > 0 && visible.length === 0 && <div className="empty">All rules are disabled. Tick “Show disabled” to see them.</div>}
+      {visible.map((r, i) => {
         const locStr = summarizeLocation(r.location);
         return (
           <div key={r.id || i} className={'rule-row rule-row-rich' + (r.enabled ? '' : ' off')}>
@@ -1011,7 +1077,7 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
 
 // ── Map Remote tab ──────────────────────────────────────────────────────
 
-function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
+function MapRemoteTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
   const [testResults, setTestResults] = React.useState({}); // id -> {loading, ok, status, error}
 
   const toggle = async (r, v) => {
@@ -1049,7 +1115,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
   return (
     <>
       <GenericRuleList
-        rules={rules}
+        rules={rules} showDisabled={showDisabled}
         renderExtra={r => {
           const tr = testResults[r.id];
           return (
@@ -1084,7 +1150,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
 
 // ── Map Local tab ───────────────────────────────────────────────────────
 
-function MapLocalTab({ rules, onReload, editTarget, setEditTarget }) {
+function MapLocalTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
   const [preview, setPreview] = React.useState(null); // {name, content}
 
   const toggle = async (r, v) => {
@@ -1121,7 +1187,7 @@ function MapLocalTab({ rules, onReload, editTarget, setEditTarget }) {
   return (
     <>
       <GenericRuleList
-        rules={rules}
+        rules={rules} showDisabled={showDisabled}
         renderExtra={r => (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <code className="rule-pattern" style={{ fontSize: 11, wordBreak: 'break-all' }}>{r.file_path}</code>
@@ -1253,7 +1319,7 @@ function FixturesTab({ onReload }) {
 
 // ── Access tab ──────────────────────────────────────────────────────────
 
-function AccessTab({ rules, onReload, editTarget, setEditTarget }) {
+function AccessTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
   const toggle = async (r, v) => {
     try { await sendJson(`/admin/access-rules/${r.id}`, 'PUT', { ...r, enabled: v }); await onReload(); }
     catch (e) { notifyError(e.message || e); }
@@ -1291,7 +1357,7 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget }) {
         <strong>Block</strong> rules 403 matching requests. <strong>Allow</strong> rules create an allowlist — if any exist, only matching requests pass. Block takes priority over Allow.
       </div>
       <GenericRuleList
-        rules={rules}
+        rules={rules} showDisabled={showDisabled}
         renderExtra={accessBadge}
         onToggle={toggle} onEdit={setEditTarget} onDelete={del}
         emptyTitle="No access rules"
@@ -1311,18 +1377,23 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget }) {
 
 // ── Main RulesSurface ───────────────────────────────────────────────────
 
-function RulesSurface({ createFrom, initialTab }) {
-  const [tab, setTab] = React.useState(initialTab || 'rules');
+/** Throttling that was chosen but not applied. It outlives a visit to another page. */
+let keptThrottle = null;
+
+function RulesSurface({ createFrom, target, onThrottled }) {
+  const [tab, setTab] = React.useState(target?.tab || 'rules');
 
   // Apply assistant-driven tab navigation (workspace rules.open_tab action)
   React.useEffect(() => {
-    if (initialTab) setTab(initialTab);
-  }, [initialTab]);
+    if (target) setTab(target.tab);
+  }, [target]);
   const [ruleSets, setRuleSets] = React.useState([]);
   const [mapRemote, setMapRemote] = React.useState([]);
   const [mapLocal, setMapLocal] = React.useState([]);
   const [access, setAccess] = React.useState([]);
   const [throttle, setThrottle] = React.useState({ enabled: false, preset: 'off', latency: 0, downKbps: 0 });
+  const [throttleDraft, setThrottleDraft] = React.useState(keptThrottle);
+  const draftThrottle = (cfg) => { keptThrottle = cfg; setThrottleDraft(cfg); };
   const [showDisabled, setShowDisabled] = React.useState(true);
   // editTarget: undefined = modal closed, null = new rule, object = editing that rule
   const [rsEdit, setRsEdit] = React.useState(undefined);
@@ -1377,7 +1448,9 @@ function RulesSurface({ createFrom, initialTab }) {
         latency_ms: Number(cfg.latency) || 0,
         bandwidth_limit_kbps: Number(cfg.downKbps) || 0,
       });
+      draftThrottle(null);
       await load();
+      onThrottled();
     } catch (e) { notifyError(`Failed to save throttling: ${e.message || e}`); }
   };
 
@@ -1448,18 +1521,19 @@ function RulesSurface({ createFrom, initialTab }) {
       tabs={tabs} activeTab={tab} onTab={setTab}
       actions={actions}>
       {tab === 'rules' && <RuleSetTab rules={ruleSets} onReload={load} editTarget={rsEdit} setEditTarget={setRsEdit} showDisabled={showDisabled} />}
-      {tab === 'mapremote' && <MapRemoteTab rules={mapRemote} onReload={load} editTarget={mrEdit} setEditTarget={setMrEdit} />}
-      {tab === 'maplocal' && <MapLocalTab rules={mapLocal} onReload={load} editTarget={mlEdit} setEditTarget={setMlEdit} />}
+      {tab === 'mapremote' && <MapRemoteTab rules={mapRemote} onReload={load} editTarget={mrEdit} setEditTarget={setMrEdit} showDisabled={showDisabled} />}
+      {tab === 'maplocal' && <MapLocalTab rules={mapLocal} onReload={load} editTarget={mlEdit} setEditTarget={setMlEdit} showDisabled={showDisabled} />}
       {tab === 'fixtures' && <FixturesTab onReload={load} />}
-      {tab === 'access' && <AccessTab rules={access} onReload={load} editTarget={acEdit} setEditTarget={setAcEdit} />}
-      {tab === 'throttle' && <ThrottleControls cfg={throttle} onChange={setThrottle} onSave={saveThrottle} />}
+      {tab === 'access' && <AccessTab rules={access} onReload={load} editTarget={acEdit} setEditTarget={setAcEdit} showDisabled={showDisabled} />}
+      {tab === 'throttle' && <ThrottleControls cfg={throttleDraft || throttle} saved={throttle} onChange={draftThrottle} onSave={saveThrottle} />}
     </SurfaceShell>
   );
 }
 
 // ─── Throttle ───────────────────────────────────────────────────────────
 
-function ThrottleControls({ cfg, onChange, onSave }) {
+function ThrottleControls({ cfg, saved, onChange, onSave }) {
+  const changed = ['enabled', 'latency', 'downKbps'].some(key => cfg[key] !== saved[key]);
   const PRESETS = [
     { id: 'wifi', name: 'Wifi', latency: 2, down: 30000 },
     { id: '3g-fast', name: '3G fast', latency: 80, down: 1600 },
@@ -1499,8 +1573,9 @@ function ThrottleControls({ cfg, onChange, onSave }) {
           <div className="val">{cfg.downKbps ? cfg.downKbps + ' kbps' : '∞'}</div>
         </div>
       </div>
-      <div style={{ padding: '0 16px 12px', display: 'flex', justifyContent: 'flex-end' }}>
-        <button className="btn primary" onClick={() => onSave(cfg)}>Apply throttling</button>
+      <div style={{ padding: '0 16px 12px', display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 10 }}>
+        {changed && <span className="mute" style={{ fontSize: 11 }}>Not applied yet</span>}
+        <button className="btn primary" disabled={!changed} onClick={() => onSave(cfg)}>Apply throttling</button>
       </div>
     </div>
   );
@@ -1835,14 +1910,14 @@ const PLUGIN_META = {
   AccessControlMiddleware: { icon: 'shield', label: 'Access Control', desc: 'Blocks or allows requests based on Location rules (host, path, method). Block rules 403 on match; Allow rules create an allowlist.', config: '/rules' },
   CaptureFilterMiddleware: { icon: 'filter', label: 'Capture Filter', desc: 'Controls which hosts are recorded into the session log. Configure in the Capture Filter surface.', config: '/capture-filter' },
   MapRemoteMiddleware: { icon: 'route', label: 'Map Remote', desc: 'Routes matching requests to a different upstream origin. Path and query string are preserved. Configure in Rules → Map Remote.', config: '/rules' },
-  ThrottlingMiddleware: { icon: 'activity', label: 'Throttle', desc: 'Injects latency and clamps bandwidth on proxied responses. Configure in Rules → Throttling.', config: '/rules' },
-  UnifiedRewriteMiddleware: { icon: 'edit', label: 'Rewrite Rules', desc: 'Applies Location-matched rule sets: set/remove headers, redirect, block, rewrite host/path/query, and more.', config: '/rules' },
+  ThrottlingMiddleware: { icon: 'clock', label: 'Throttle', desc: 'Injects latency and clamps bandwidth on proxied responses. Configure in Rules → Throttling.', config: '/rules' },
+  UnifiedRewriteMiddleware: { icon: 'rules', label: 'Rewrite Rules', desc: 'Applies Location-matched rule sets: set/remove headers, redirect, block, rewrite host/path/query, and more.', config: '/rules' },
   BreakpointMiddleware: { icon: 'pause', label: 'Breakpoints', desc: 'Pauses requests or responses matching a pattern, allowing manual inspection and editing before forwarding.', config: '/breakpoints' },
-  JwtInspectorMiddleware: { icon: 'key', label: 'JWT Inspector', desc: 'Decodes JWT tokens in Authorization and cookie headers. Decoded claims appear in the session detail panel.', config: null },
+  JwtInspectorMiddleware: { icon: 'cert', label: 'JWT Inspector', desc: 'Decodes JWT tokens in Authorization and cookie headers. Decoded claims appear in the session detail panel.', config: null },
   GraphQLInspectorMiddleware: { icon: 'filter', label: 'GraphQL Inspector', desc: 'Parses GraphQL operations from request bodies. Operation name and type shown in the session detail panel.', config: null },
-  GrpcInspectorMiddleware: { icon: 'layers', label: 'gRPC Inspector', desc: 'Decodes gRPC frames (application/grpc). Frame type and message shown in the session detail panel.', config: null },
+  GrpcInspectorMiddleware: { icon: 'list', label: 'gRPC Inspector', desc: 'Decodes gRPC frames (application/grpc). Frame type and message shown in the session detail panel.', config: null },
   InspectionMiddleware: { icon: 'inspector', label: 'Traffic Inspector', desc: 'Records request/response pairs to the session log and broadcasts change events via SSE.', config: null },
-  MapLocalMiddleware: { icon: 'folder', label: 'Map Local', desc: 'Serves local files as responses for matching requests, bypassing the upstream. Configure in Rules → Map Local.', config: '/rules' },
+  MapLocalMiddleware: { icon: 'save', label: 'Map Local', desc: 'Serves local files as responses for matching requests, bypassing the upstream. Configure in Rules → Map Local.', config: '/rules' },
   MockMiddleware: { icon: 'shield', label: 'Mock Server', desc: 'Returns synthetic responses for matching path patterns, short-circuiting the real upstream.', config: '/mock' },
   'InspectionMiddleware:response-pass': { icon: 'inspector', label: 'Traffic Inspector (generated replies)', desc: 'Records replies that did not come from the server, such as those from Map Local, Mock and Lua.', config: null },
   LuaEngineMiddleware: { icon: 'bolt', label: 'Lua Engine', desc: 'Runs sandboxed Lua 5.4 scripts per-request. Scripts managed in the Lua Scripts surface.', config: '/lua' },
@@ -1857,7 +1932,7 @@ function InspectorsSurface() {
   return (
     <SurfaceShell title="Inspectors" sub={`${plugins.length} middleware plugins active in proxy chain`}>
       {plugins.length === 0 && <div className="empty">No inspector plugins registered.</div>}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: 12, padding: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(340px, 100%), 1fr))', gap: 12, padding: 16 }}>
         {plugins.map(name => {
           const meta = PLUGIN_META[name] || { icon: 'inspector', label: name, desc: 'Active in the proxy middleware chain.', config: null };
           return (
