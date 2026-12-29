@@ -239,9 +239,9 @@ CONNECT handling requires access to the raw TCP socket via `hyper::upgrade::on`.
 | WebSocket proxying | **Implemented** — plain `ws://` proxied via TCP tunnel in `transport::websocket::handle_websocket()`; `wss://` works via CONNECT tunnel |
 | Brotli decompression | **Implemented** — `Content-Encoding: br` decoded using `brotli` crate alongside gzip/deflate |
 | Response streaming | **Implemented** — live, chunked and large (`stream_threshold_bytes`) responses pass as they arrive, unless a rule needs the whole body |
-| Exact pass-through | Partial — reqwest adds `accept: */*` when a request has none, and normalises URLs (`'` in a query, dot segments). `tests/test_transparency.rs` holds everything else |
+| Exact pass-through | Partial — reqwest adds `accept: */*` when a request has none, and normalises URLs (`'` in a query, dot segments). The client hears `100 Continue` from oproxy, not from the server. HTTP/1 messages may have 1,024 headers. Bodies with a transfer coding besides `chunked` are refused, as nothing would tell the receiver about it. `tests/test_transparency.rs` holds everything else |
 | Plain HTTP inside CONNECT | **Implemented** — read like any other request while MITM is on, and passed on unread while it is off. Node.js `fetch` sends `http://` URLs this way when it uses a proxy |
-| Binary body in middleware | Partial — original bytes forward intact when no middleware modifies the body; if a rewrite rule edits the body, it is lossy-decoded then re-encoded as UTF-8, corrupting non-text payloads. See "Binary body forwarding" above; no regression test covers the corrupting path yet |
+| Binary body in middleware | **Implemented** — rewrite rules and Lua scripts work on the bytes, so the rest of a binary body stays as it is |
 | Async file I/O | **Implemented** — `save_to_file` / `load_from_file` use `tokio::fs` |
 | Session pagination | **Implemented** — `GET /api/sessions?limit=N&offset=M&since=<timestamp>` |
 | HTTPS listener | **Implemented** — `https_port` config field (or `OPROXY_HTTPS_PORT` env var); when set, a second TLS listener accepts HTTPS proxy connections; client must trust the CA |

@@ -150,6 +150,9 @@ This runs `cargo clippy --all-targets --all-features -- -D warnings`.
 
 ### Testing
 
+A bug fix comes with a test that fails without the fix. Undo the fix once and watch the test
+fail: a test that never failed proves nothing.
+
 oproxy has these test suites:
 
 #### Rust Unit and Integration Tests

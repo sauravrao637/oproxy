@@ -787,6 +787,22 @@ mod tests {
         assert!(!ctx.headers.contains_key("content-length"));
     }
 
+    #[tokio::test]
+    async fn replace_body_leaves_the_other_bytes_alone() {
+        let mw = UnifiedRewriteMiddleware::new(vec![rule_set(
+            Location::default(),
+            AppliesTo::Request,
+            vec![RewriteAction::ReplaceBody {
+                pattern: "old".into(),
+                replacement: "new".into(),
+            }],
+        )]);
+        let mut ctx = req("POST", "h", "/", "");
+        ctx.body = Bytes::from_static(b"\x00\xff\xfeold\x80\r\n\x00");
+        mw.on_request(&mut ctx).await;
+        assert_eq!(&ctx.body[..], b"\x00\xff\xfenew\x80\r\n\x00");
+    }
+
     // ── Request rewrite tagging ───────────────────────────────────────────
 
     #[tokio::test]
