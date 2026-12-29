@@ -109,6 +109,7 @@ fn headers() -> impl Strategy<Value = Vec<(String, Vec<u8>)>> {
         "Vary",
         "Via",
         "X-Forwarded-For",
+        "X-Oproxy-Destination",
     ]);
     let name = prop_oneof![known.prop_map(str::to_string), "x-[a-zA-Z0-9_.!~-]{1,12}"];
     // Printable text, and the bytes above it that old servers send.

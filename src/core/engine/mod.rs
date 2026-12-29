@@ -27,7 +27,7 @@ pub(crate) use recording::{TerminalSessionGuard, end_of_response};
 pub(crate) use send::{Patience, UpstreamReply};
 pub(crate) use target::PreparedUpstream;
 pub(crate) use tunnel_sessions::TunnelSession;
-pub(crate) use websocket::{NotOpened, UpstreamWebSocket};
+pub(crate) use websocket::{NotOpened, UpstreamWebSocket, new_websocket};
 pub use wire::{is_binary_content_type, protocol_label};
 
 use crate::middleware::{
@@ -42,9 +42,12 @@ use clients::{ClientSettings, UpstreamClients};
 use own_address::OwnAddress;
 use reply::Delivery;
 use reqwest::Client;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 use tokio::sync::{Mutex, RwLock};
 use tracing::instrument;
@@ -179,9 +182,9 @@ impl ProxyEngine {
             dns_overrides,
         } = config;
         let settings = ClientSettings {
-            timeout: std::time::Duration::from_secs(timeout_secs),
+            timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs)),
             max_idle_per_host: pool_max_idle_per_host,
-            idle_timeout: std::time::Duration::from_secs(pool_idle_timeout_secs),
+            idle_timeout: Duration::from_secs(pool_idle_timeout_secs),
         };
         Self {
             clients: RwLock::new(UpstreamClients::new(settings, upstream_proxy)),
@@ -212,7 +215,7 @@ impl ProxyEngine {
     /// How long to wait for the reply to a request that oproxy makes now.
     pub(crate) async fn limited_patience(&self) -> Patience {
         let limit = self.clients.read().await.timeout();
-        let deadline = tokio::time::Instant::now().checked_add(limit);
+        let deadline = limit.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
         deadline.map_or(Patience::Unlimited, Patience::Until)
     }
 

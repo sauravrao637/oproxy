@@ -1,6 +1,9 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+/// Carries the admin token, so it never leaves oproxy, not even in a session.
+pub(crate) const ADMIN_TOKEN_HEADER: &str = "x-oproxy-admin-token";
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AdminEgressPolicy {
     pub block_private_targets: bool,

@@ -53,6 +53,34 @@ impl Drop for TrackedTaskGuard {
     }
 }
 
+/// Runs the handshake of a client until it ends. Returns nothing if the time limit, a
+/// shutdown, or a client that needs the place is first.
+pub(crate) async fn complete_handshake<F: Future>(
+    handshake: F,
+    limit: Option<Duration>,
+    slot: Option<&ConnectionSlot>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<F::Output> {
+    let bounded = async {
+        tokio::select! {
+            output = within(limit, handshake) => output,
+            _ = wait_for_shutdown(shutdown) => None,
+        }
+    };
+    match slot {
+        Some(slot) => slot.serve(bounded).await.flatten(),
+        None => bounded.await,
+    }
+}
+
+/// Returns nothing if there is a limit and `future` takes longer.
+pub(crate) async fn within<F: Future>(limit: Option<Duration>, future: F) -> Option<F::Output> {
+    match limit {
+        Some(limit) => timeout(limit, future).await.ok(),
+        None => Some(future.await),
+    }
+}
+
 impl ConnectionSupervisor {
     pub fn new(max_connections: usize) -> Self {
         Self {
@@ -157,6 +185,7 @@ pub async fn drain_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::pending;
     use tokio::sync::oneshot;
 
     #[tokio::test]
@@ -185,5 +214,42 @@ mod tests {
         timeout(Duration::from_secs(1), supervisor.wait_for_tracked_tasks())
             .await
             .expect("tracked task drain should finish");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshakes_take_as_long_as_the_client_needs() {
+        let (_running, mut shutdown) = watch::channel(false);
+        let day = Duration::from_secs(24 * 60 * 60);
+        let slow = || tokio::time::sleep(day);
+        assert!(
+            complete_handshake(slow(), None, None, &mut shutdown)
+                .await
+                .is_some()
+        );
+        let limit = Some(Duration::from_secs(1));
+        assert!(
+            complete_handshake(slow(), limit, None, &mut shutdown)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_handshake_makes_room_and_does_not_delay_a_shutdown() {
+        let slots = ConnectionSlots::new(1);
+        let slot = slots.take().await.unwrap();
+        let (stop, mut shutdown) = watch::channel(false);
+        let handshake = async {
+            let handshake = complete_handshake(pending::<()>(), None, Some(&slot), &mut shutdown);
+            let ended = handshake.await;
+            drop(slot);
+            ended
+        };
+        let (ended, next) = tokio::join!(handshake, slots.take());
+        assert!(ended.is_none() && next.is_some());
+
+        stop.send(true).unwrap();
+        let handshake = complete_handshake(pending::<()>(), None, None, &mut shutdown);
+        assert!(handshake.await.is_none());
     }
 }

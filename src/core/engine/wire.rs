@@ -5,6 +5,7 @@
 
 use crate::core::forward::{ApplicationProtocol, BodyMode};
 use crate::middleware::{header_value, is_grpc, remove_header, split_origin};
+use crate::security::ADMIN_TOKEN_HEADER;
 
 pub fn is_binary_content_type(ct: &str) -> bool {
     let ct = ct.split(';').next().unwrap_or("").trim();
@@ -75,13 +76,12 @@ pub(super) fn infer_body_mode(
     }
 }
 
-/// Drops client-supplied `x-oproxy-*` headers (side-channel spoofing) and
-/// hop-by-hop headers — illegal in HTTP/2 and never forwarded. Exception:
+/// Drops the admin token and hop-by-hop headers — illegal in HTTP/2 and never forwarded. Exception:
 /// `te: trailers` is required by gRPC and explicitly allowed in HTTP/2 requests
 /// (RFC 7540 §8.1.2.2), so `te` is stripped only for any other value.
 /// Shared by the buffered and streaming forward paths.
 pub(super) fn sanitize_forwarded_request_headers(headers: &mut crate::middleware::HeaderMap) {
-    headers.retain(|name, _| !name.trim().to_ascii_lowercase().starts_with("x-oproxy-"));
+    headers.remove(ADMIN_TOKEN_HEADER);
     remove_connection_headers(headers);
     headers.retain(|name, value| name != "te" || value.trim().eq_ignore_ascii_case("trailers"));
 }

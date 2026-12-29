@@ -70,11 +70,13 @@ log:
 # Limit in seconds for requests oproxy makes itself, such as Compose and replays.
 timeout_secs: 30
 
-# TCP connect timeout for CONNECT, SOCKS5, and WebSocket upstream dials.
-connect_timeout_secs: 10
+# Limit in seconds for connecting a tunnel to its server. 0 leaves it to the
+# operating system.
+connect_timeout_secs: 0
 
-# Timeout for client-side SOCKS5 and TLS handshake phases.
-handshake_timeout_secs: 10
+# Limit in seconds for the SOCKS5 and TLS handshakes of clients. 0 waits until
+# another client needs the place of the connection.
+handshake_timeout_secs: 0
 
 # Close a client connection after this many seconds without a byte in either
 # direction. 0 leaves that to the client and the server.

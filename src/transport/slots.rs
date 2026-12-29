@@ -68,21 +68,26 @@ pub struct ConnectionSlot {
 }
 
 impl ConnectionSlot {
-    /// Runs a connection until it ends, or until it has to make room.
+    /// Runs a connection, or a part of it, until that ends. Returns nothing if it has
+    /// to make room first.
     ///
     /// It counts as waiting from this call on, not from the first poll: in a burst
     /// of clients, the next one may arrive before the task of this one runs.
-    pub fn serve<F>(&self, connection: F) -> impl Future<Output = ()> + use<F>
+    pub fn serve<F>(&self, connection: F) -> impl Future<Output = Option<F::Output>> + use<F>
     where
-        F: Future<Output = ()>,
+        F: Future,
     {
         lock(&self.serving).push(self.connection.clone());
-        let own = self.connection.clone();
+        let listed = Listed {
+            connection: self.connection.clone(),
+            serving: self.serving.clone(),
+        };
         async move {
             tokio::select! {
-                _ = connection => {}
-                _ = own.make_room.notified() => {
+                output = connection => Some(output),
+                _ = listed.connection.make_room.notified() => {
                     tracing::debug!("Closed an idle connection to make room for a new client");
+                    None
                 }
             }
         }
@@ -108,7 +113,13 @@ impl ConnectionSlot {
     }
 }
 
-impl Drop for ConnectionSlot {
+/// A connection that can be asked to make room, as long as this exists.
+struct Listed {
+    connection: Arc<Connection>,
+    serving: Arc<Mutex<Vec<Arc<Connection>>>>,
+}
+
+impl Drop for Listed {
     fn drop(&mut self) {
         lock(&self.serving).retain(|other| !Arc::ptr_eq(other, &self.connection));
     }
@@ -174,7 +185,9 @@ mod tests {
     async fn open(slots: &ConnectionSlots) -> (Arc<ConnectionSlot>, JoinHandle<()>) {
         let slot = Arc::new(slots.take().await.expect("a free place"));
         let serving = slot.clone();
-        let task = tokio::spawn(async move { serving.serve(std::future::pending()).await });
+        let task = tokio::spawn(async move {
+            serving.serve(std::future::pending::<()>()).await;
+        });
         tokio::time::sleep(Duration::from_secs(1)).await;
         (slot, task)
     }

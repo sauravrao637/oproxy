@@ -6,15 +6,31 @@ use crate::middleware::HeaderMap;
 use axum::{body::Body, http::StatusCode};
 use bytes::Bytes;
 use reqwest::header::{CONNECTION, UPGRADE};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
         handshake::{client::generate_key, derive_accept_key},
-        protocol::Role,
+        protocol::{Role, WebSocketConfig},
     },
 };
 
 pub(crate) type UpstreamWebSocket = WebSocketStream<reqwest::Upgraded>;
+
+/// How large a message may be. The library would refuse more than 16 MB. Without any
+/// limit, a frame that only claims to be huge would use up the memory.
+const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Speaks WebSocket over a connection whose handshake is done.
+pub(crate) async fn new_websocket<S: AsyncRead + AsyncWrite + Unpin>(
+    connection: S,
+    role: Role,
+) -> WebSocketStream<S> {
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
+    WebSocketStream::from_raw_socket(connection, role, Some(limits)).await
+}
 
 pub(crate) enum NotOpened {
     /// The server gave an ordinary reply instead.
@@ -89,7 +105,7 @@ impl ProxyEngine {
         }
         wire::strip_hop_by_hop_response_headers(&mut reply_headers);
         let connection = reply.upgrade().await.map_err(failed)?;
-        let socket = WebSocketStream::from_raw_socket(connection, Role::Client, None).await;
+        let socket = new_websocket(connection, Role::Client).await;
         Ok((socket, reply_headers))
     }
 }

@@ -8,14 +8,6 @@ fn default_timeout_secs() -> u64 {
     30
 }
 
-fn default_connect_timeout_secs() -> u64 {
-    10
-}
-
-fn default_handshake_timeout_secs() -> u64 {
-    10
-}
-
 fn default_shutdown_grace_secs() -> u64 {
     10
 }
@@ -138,14 +130,16 @@ pub struct Config {
     /// Path to the storage directory.
     #[serde(default = "default_storage_path")]
     pub storage_path: PathBuf,
-    /// Upstream request timeout in seconds.
+    /// Limit in seconds for requests that oproxy makes itself. 0 waits forever.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
-    /// TCP connect timeout for CONNECT, SOCKS5, and WebSocket upstream dials.
-    #[serde(default = "default_connect_timeout_secs")]
+    /// Limit in seconds for connecting a tunnel to its server. 0, the default,
+    /// leaves it to the operating system.
+    #[serde(default)]
     pub connect_timeout_secs: u64,
-    /// Timeout for client-side SOCKS5 and TLS handshake phases.
-    #[serde(default = "default_handshake_timeout_secs")]
+    /// Limit in seconds for the SOCKS5 and TLS handshakes of clients. 0, the
+    /// default, waits until the place of the connection is needed.
+    #[serde(default)]
     pub handshake_timeout_secs: u64,
     /// Close a client connection after this long without a byte in either
     /// direction (seconds). 0, the default, never does.
@@ -272,8 +266,8 @@ impl Default for Config {
             mitm: default_mitm_config(),
             storage_path: default_storage_path(),
             timeout_secs: default_timeout_secs(),
-            connect_timeout_secs: default_connect_timeout_secs(),
-            handshake_timeout_secs: default_handshake_timeout_secs(),
+            connect_timeout_secs: 0,
+            handshake_timeout_secs: 0,
             idle_timeout_secs: 0,
             shutdown_grace_secs: default_shutdown_grace_secs(),
             max_body_bytes: default_max_body_bytes(),
@@ -536,17 +530,6 @@ impl Config {
         if self.timeout_secs == 0 {
             warnings.push("timeout_secs is 0 - upstream requests will never time out".to_string());
         }
-        if self.connect_timeout_secs == 0 {
-            warnings.push(
-                "connect_timeout_secs is 0 - TCP connect attempts time out immediately".to_string(),
-            );
-        }
-        if self.handshake_timeout_secs == 0 {
-            warnings.push(
-                "handshake_timeout_secs is 0 - protocol handshakes time out immediately"
-                    .to_string(),
-            );
-        }
         if self.shutdown_grace_secs == 0 {
             warnings
                 .push("shutdown_grace_secs is 0 - active connections are not drained".to_string());
@@ -798,8 +781,8 @@ mod tests {
         assert_eq!(cfg.mitm.root_ca_path, PathBuf::from("./certs"));
         assert_eq!(cfg.storage_path, PathBuf::from("./storage"));
         assert_eq!(cfg.timeout_secs, 30);
-        assert_eq!(cfg.connect_timeout_secs, 10);
-        assert_eq!(cfg.handshake_timeout_secs, 10);
+        assert_eq!(cfg.connect_timeout_secs, 0);
+        assert_eq!(cfg.handshake_timeout_secs, 0);
         assert_eq!(cfg.shutdown_grace_secs, 10);
         assert_eq!(cfg.max_body_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.max_retained_body_bytes, 64 * 1024 * 1024);
@@ -1167,8 +1150,8 @@ mod tests {
         assert_eq!(cfg.mitm.root_ca_path, PathBuf::from("./certs"));
         assert_eq!(cfg.storage_path, PathBuf::from("./storage"));
         assert_eq!(cfg.timeout_secs, 30);
-        assert_eq!(cfg.connect_timeout_secs, 10);
-        assert_eq!(cfg.handshake_timeout_secs, 10);
+        assert_eq!(cfg.connect_timeout_secs, 0);
+        assert_eq!(cfg.handshake_timeout_secs, 0);
         assert_eq!(cfg.shutdown_grace_secs, 10);
         assert_eq!(cfg.max_body_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.stream_threshold_bytes, 512 * 1024);

@@ -163,36 +163,6 @@ mod tests {
         );
     }
 
-    /// After the engine strips internal headers, x-oproxy-destination and
-    /// x-oproxy-session-id must not reach the upstream target.
-    /// We verify this by inspecting the built header map directly.
-    #[tokio::test]
-    async fn engine_strips_internal_headers_before_forward() {
-        let mut headers: HashMap<String, String> = HashMap::new();
-        headers.insert(
-            "x-oproxy-destination".to_string(),
-            "http://10.0.0.1".to_string(),
-        );
-        headers.insert("x-oproxy-session-id".to_string(), "some-uuid".to_string());
-        headers.insert("accept".to_string(), "text/html".to_string());
-
-        headers.remove("x-oproxy-destination");
-        headers.remove("x-oproxy-session-id");
-
-        assert!(
-            !headers.contains_key("x-oproxy-destination"),
-            "destination header must be stripped"
-        );
-        assert!(
-            !headers.contains_key("x-oproxy-session-id"),
-            "session ID header must be stripped"
-        );
-        assert!(
-            headers.contains_key("accept"),
-            "legitimate headers must be preserved"
-        );
-    }
-
     /// Hop-by-hop headers are illegal in HTTP/2 and must be stripped before forwarding.
     #[tokio::test]
     async fn engine_strips_hop_by_hop_headers() {

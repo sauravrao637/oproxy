@@ -10,11 +10,10 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::time::timeout;
 
 use crate::transport::http::{ProxyHttpService, serve_http_connection};
 use crate::transport::idle_timeout::IdleTimeout;
-use crate::transport::lifecycle::wait_for_shutdown;
+use crate::transport::lifecycle::{complete_handshake, wait_for_shutdown};
 use crate::transport::socks5::ProxySocks5Service;
 
 use super::supervisor::RuntimeSupervisor;
@@ -150,7 +149,7 @@ pub(super) fn spawn_https_listener(
     tls_listener_state: Option<(tokio::net::TcpListener, tokio_rustls::TlsAcceptor)>,
     http_service: ProxyHttpService,
     shutdown_rx: watch::Receiver<bool>,
-    handshake_timeout: Duration,
+    handshake_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     supervisor: &mut RuntimeSupervisor,
 ) {
@@ -180,13 +179,14 @@ pub(super) fn spawn_https_listener(
                 continue;
             };
             let service = http_service.clone();
-            let conn_shutdown = shutdown_rx.clone();
+            let mut conn_shutdown = shutdown_rx.clone();
             let tcp_stream = IdleTimeout::new(tcp_stream, idle_timeout);
-            let handshake = timeout(handshake_timeout, tls_acceptor.accept(tcp_stream));
+            let handshake = tls_acceptor.accept(tcp_stream);
             // Handshakes run on their own task, so a slow one delays nobody else.
             connections.spawn_connection("https", Some(peer), async move {
-                match handshake.await {
-                    Ok(Ok(tls_stream)) => {
+                let limit = handshake_timeout;
+                match complete_handshake(handshake, limit, Some(&slot), &mut conn_shutdown).await {
+                    Some(Ok(tls_stream)) => {
                         let io = hyper_util::rt::TokioIo::new(tls_stream);
                         serve_http_connection(
                             io,
@@ -198,8 +198,8 @@ pub(super) fn spawn_https_listener(
                         )
                         .await;
                     }
-                    Ok(Err(e)) => tracing::debug!(error=%e, "HTTPS TLS handshake failed"),
-                    Err(_) => tracing::debug!("HTTPS TLS handshake timed out"),
+                    Some(Err(e)) => tracing::debug!(error=%e, "HTTPS TLS handshake failed"),
+                    None => tracing::debug!("HTTPS TLS handshake not completed"),
                 }
             });
         }

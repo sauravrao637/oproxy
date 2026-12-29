@@ -355,6 +355,55 @@ async fn slow_sides_get_all_the_time_they_take() {
     tokio::join!(silent_server, paused_upload, rested_connection);
 }
 
+/// A busy server can leave an upload unread for a long time.
+#[tokio::test]
+async fn servers_may_take_uploads_late() {
+    const SIZE: usize = 30 * MEGABYTE;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let proxy = Proxy::start(json!({})).await;
+    let server = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        sleep(patience()).await;
+        let mut stream = BufReader::new(stream);
+        let upload = Message::read(&mut stream, |_| false).await.unwrap();
+        let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+        stream.write_all(reply).await.unwrap();
+        upload.body.len()
+    };
+    let client = async {
+        let mut client = proxy.connect().await;
+        let head = format!(
+            "POST http://{origin}/ HTTP/1.1\r\nhost: {origin}\r\ncontent-length: {SIZE}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&vec![b'x'; SIZE]).await.unwrap();
+        read(&mut client).await.unwrap().body
+    };
+    let (received, answer) = tokio::join!(server, client);
+    assert_eq!((received, &answer[..]), (SIZE, &b"ok"[..]));
+}
+
+#[tokio::test]
+async fn composed_requests_have_no_limit_if_it_is_zero() {
+    let proxy = Proxy::start(json!({"timeout_secs": 0})).await;
+    let url = format!("http://{}/", proxy.origin.address);
+    let request = json!({"method": "GET", "url": url, "headers": {}, "body": ""});
+    let sending = proxy
+        .app
+        .client
+        .post(format!("{}/admin/forward", proxy.app.base));
+    let reply: Value = sending
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], 200, "{reply:#}");
+}
+
 #[tokio::test]
 async fn an_idle_limit_ends_what_does_not_move() {
     let proxy = Proxy::start(json!({"idle_timeout_secs": 1})).await;

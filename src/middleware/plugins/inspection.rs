@@ -2,6 +2,7 @@ use crate::core::{decompression::SentBody, engine::end_of_response};
 use crate::middleware::{
     BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext, StreamEnd, is_grpc,
 };
+use crate::security::ADMIN_TOKEN_HEADER;
 use crate::session::{BodySizes, SharedSessionManager};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -90,7 +91,7 @@ impl Middleware for InspectionMiddleware {
         ctx.session_id = Some(id.clone());
 
         let mut recorded = ctx.clone();
-        strip_internal_headers(&mut recorded.headers);
+        recorded.headers.remove(ADMIN_TOKEN_HEADER);
         self.session_manager.record_request(id.clone(), recorded);
         let _ = ctx.take_flow();
 
@@ -199,29 +200,6 @@ impl BodyObserver for InspectionObserver {
     }
 }
 
-/// Internal engine headers that must never appear in session recordings.
-/// Only THESE specific names are stripped. User-defined rewrite rules that
-/// inject headers with `x-oproxy-*` names are preserved so users can verify
-/// the injected values in the session detail panel.
-const INTERNAL_HEADERS: &[&str] = &[
-    "x-oproxy-session-id",
-    "x-oproxy-destination",
-    "x-oproxy-mock-response",
-    "x-oproxy-tags",
-    "x-oproxy-grpc-direction",
-    "x-oproxy-grpc-compressed",
-    "x-oproxy-frame-direction",
-    "x-oproxy-frame-opcode",
-    "x-oproxy-admin-token",
-];
-
-pub(crate) fn strip_internal_headers(headers: &mut crate::middleware::HeaderMap) {
-    headers.retain(|name, _| {
-        let name = name.trim().to_ascii_lowercase();
-        !INTERNAL_HEADERS.contains(&name.as_str())
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,19 +239,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_request_does_not_store_internal_proxy_headers() {
+    async fn on_request_does_not_store_the_admin_token() {
         let sm = Arc::new(SessionManager::new(10_000));
         let mw = InspectionMiddleware::new(sm.clone());
         let mut ctx = req("/test");
-        ctx.headers.insert(
-            "x-oproxy-destination".to_string(),
-            "https://example.com".to_string(),
-        );
+        ctx.headers.insert(ADMIN_TOKEN_HEADER, "secret");
+        ctx.headers.insert("x-oproxy-destination", "of the client");
         mw.on_request(&mut ctx).await;
         sm.flush().await;
         let ex = sm.get_all_sessions().pop().unwrap();
-        assert!(!ex.request.headers.contains_key("x-oproxy-session-id"));
-        assert!(!ex.request.headers.contains_key("x-oproxy-destination"));
+        assert!(!ex.request.headers.contains_key(ADMIN_TOKEN_HEADER));
+        assert!(ex.request.headers.contains_key("x-oproxy-destination"));
     }
 
     #[tokio::test]

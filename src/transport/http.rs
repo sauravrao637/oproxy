@@ -11,7 +11,7 @@ use hyper_util::server::conn::auto;
 use tokio::sync::watch;
 use tower::ServiceExt as _;
 
-use crate::core::forward::MAX_HTTP1_HEADERS;
+use crate::core::forward::{MAX_HTTP1_HEADERS, MAX_HTTP2_HEADER_BYTES};
 use crate::transport::TransportContext;
 use crate::transport::connect::handle_connect;
 use crate::transport::lifecycle::drive_connection;
@@ -93,6 +93,7 @@ impl ProxyHttpService {
 pub(super) fn http_server() -> auto::Builder<TokioExecutor> {
     let mut server = auto::Builder::new(TokioExecutor::new());
     server.http1().max_headers(MAX_HTTP1_HEADERS);
+    server.http2().max_header_list_size(MAX_HTTP2_HEADER_BYTES);
     server
 }
 
@@ -125,7 +126,7 @@ where
         request_slot.track(service.handle(req, shutdown))
     });
 
-    slot.serve(async move {
+    let served = slot.serve(async move {
         let server = http_server();
         let connection = drive_connection(
             server.serve_connection_with_upgrades(io, svc),
@@ -135,7 +136,10 @@ where
         if let Err(e) = connection.await {
             tracing::debug!(error=%e, listener, "HTTP connection closed");
         }
-    })
+    });
+    async move {
+        served.await;
+    }
 }
 
 #[cfg(test)]

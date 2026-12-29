@@ -12,7 +12,7 @@ const CONNECTION_HEADERS = new Set([
 
 function isReplayableHeader(name) {
   const key = String(name || '').toLowerCase();
-  return !CONNECTION_HEADERS.has(key) && !key.startsWith('x-oproxy-');
+  return !CONNECTION_HEADERS.has(key) && key !== 'x-oproxy-admin-token';
 }
 
 const headerOptions = headers => headers.flatMap(([name, value]) => ['-H', shellQuote(`${name}: ${value}`)]);

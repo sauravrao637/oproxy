@@ -393,7 +393,7 @@ function headerItems(headers) {
   return headerEntries(headers)
     .filter(([k]) => {
       const key = k.toLowerCase();
-      return !['host', 'content-length', 'connection', 'proxy-connection'].includes(key) && !key.startsWith('x-oproxy-');
+      return !['host', 'content-length', 'connection', 'proxy-connection'].includes(key) && key !== 'x-oproxy-admin-token';
     })
     .map(([key, value], i) => ({ id: `h_${Date.now()}_${i}`, on: true, key, value }));
 }

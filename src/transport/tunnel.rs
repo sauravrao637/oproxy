@@ -34,7 +34,7 @@ use crate::middleware::plugins::breakpoints::{
 use crate::middleware::plugins::dns_override::overridden;
 use crate::middleware::plugins::mock::{MockBehavior, TunnelDecision, serve_first};
 use crate::transport::TransportContext;
-use crate::transport::lifecycle::wait_for_shutdown;
+use crate::transport::lifecycle::{wait_for_shutdown, within};
 use crate::transport::prefixed_io::PrefixedIo;
 use crate::transport::tls::{InterceptedClient, mitm_intercept, serve_intercepted_http};
 
@@ -376,17 +376,17 @@ impl Tunnel {
         let host = overridden(&self.context.dns_overrides, &self.target.host).await;
         let host = host.as_deref().unwrap_or(&self.target.host);
         let connecting = TcpStream::connect((host, self.target.port));
-        match timeout(self.context.connect_timeout, connecting).await {
-            Ok(Ok(upstream)) if self.hides_a_remote_client(&upstream) => {
+        match within(self.context.connect_timeout, connecting).await {
+            Some(Ok(upstream)) if self.hides_a_remote_client(&upstream) => {
                 let message = "Other machines cannot reach oproxy itself through a tunnel";
                 Err(Refusal::new(StatusCode::FORBIDDEN, message))
             }
-            Ok(Ok(upstream)) => Ok(upstream),
-            Ok(Err(error)) => {
+            Some(Ok(upstream)) => Ok(upstream),
+            Some(Err(error)) => {
                 let message = format!("The server could not be reached: {error}");
                 Err(Refusal::new(StatusCode::BAD_GATEWAY, message))
             }
-            Err(_) => {
+            None => {
                 let message = "The server did not accept the connection in time";
                 Err(Refusal::new(StatusCode::GATEWAY_TIMEOUT, message))
             }

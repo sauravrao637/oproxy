@@ -3,8 +3,8 @@
 use super::{Ended, InFlight, ProxyEngine, TerminalSessionGuard};
 use crate::middleware::{
     InterceptedResponse, MiddlewareAction, RequestContext, ResponseContext, chain::MiddlewareChain,
-    plugins::inspection::strip_internal_headers,
 };
+use crate::security::ADMIN_TOKEN_HEADER;
 use crate::session::{BodySizes, FlowStage, SessionEvent, SharedSessionManager};
 use axum::http::StatusCode;
 use tracing::info;
@@ -138,7 +138,7 @@ impl ProxyEngine {
     async fn record_changed_request(&self, request: &RequestContext) {
         if let (Some(sessions), Some(id)) = (self.sessions().await, &request.session_id) {
             let mut request = request.clone();
-            strip_internal_headers(&mut request.headers);
+            request.headers.remove(ADMIN_TOKEN_HEADER);
             sessions.record_changed_request(id, request);
         }
     }

@@ -694,7 +694,7 @@ fn should_skip_har_header(header: &str) -> bool {
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
-    ) || header.starts_with("x-oproxy-")
+    ) || header == crate::security::ADMIN_TOKEN_HEADER
 }
 
 fn parse_query_string(uri: &str) -> Vec<HarNameValue> {
@@ -1019,11 +1019,7 @@ mod tests {
         let mut ex = make_exchange("GET", "https://example.com/", 200, "ok", "");
         ex.request
             .headers
-            .insert("x-oproxy-session-id".to_string(), "sid".to_string());
-        ex.request.headers.insert(
-            "x-oproxy-destination".to_string(),
-            "https://example.com".to_string(),
-        );
+            .insert("x-oproxy-admin-token".to_string(), "secret".to_string());
         ex.request
             .headers
             .insert("proxy-connection".to_string(), "Keep-Alive".to_string());
@@ -1036,8 +1032,7 @@ mod tests {
         let har = exchanges_to_har(&map);
         let json = serde_json::to_string(&har).unwrap();
 
-        assert!(!json.contains("x-oproxy-session-id"));
-        assert!(!json.contains("x-oproxy-destination"));
+        assert!(!json.contains("x-oproxy-admin-token"));
         assert!(!json.contains("proxy-connection"));
         assert!(json.contains("x-custom"));
     }

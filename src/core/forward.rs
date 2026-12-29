@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 /// refuse more than 100, which servers and clients do not.
 pub(crate) const MAX_HTTP1_HEADERS: usize = 1024;
 
+/// How large the headers of an HTTP/2 message may be, on either side. The HTTP library
+/// would refuse more than 16 KB, which large cookies and tokens reach.
+pub(crate) const MAX_HTTP2_HEADER_BYTES: u32 = 1024 * 1024;
+
 /// Protocol family on one side of a proxied exchange. This is deliberately
 /// transport-shaped, not feature-shaped: rules and plugins should reason about
 /// "HTTP/2" or "SOCKS5 tunnel" through this enum instead of ad-hoc strings.

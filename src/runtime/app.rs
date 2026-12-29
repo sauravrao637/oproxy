@@ -11,8 +11,8 @@ use super::StartupError;
 use super::listeners::{Sockets, with_certificate};
 
 struct RuntimeTimeouts {
-    connect: Duration,
-    handshake: Duration,
+    connect: Option<Duration>,
+    handshake: Option<Duration>,
     idle: Option<Duration>,
     shutdown_grace: Duration,
 }
@@ -249,10 +249,11 @@ fn log_security_summary(config: &crate::config::Config, ui_host: &str) {
 }
 
 fn build_timeouts(config: &crate::config::Config) -> RuntimeTimeouts {
+    let limit = |seconds| (seconds > 0).then(|| Duration::from_secs(seconds));
     RuntimeTimeouts {
-        connect: Duration::from_secs(config.connect_timeout_secs),
-        handshake: Duration::from_secs(config.handshake_timeout_secs),
-        idle: (config.idle_timeout_secs > 0).then(|| Duration::from_secs(config.idle_timeout_secs)),
+        connect: limit(config.connect_timeout_secs),
+        handshake: limit(config.handshake_timeout_secs),
+        idle: limit(config.idle_timeout_secs),
         shutdown_grace: Duration::from_secs(config.shutdown_grace_secs),
     }
 }

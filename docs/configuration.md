@@ -19,8 +19,8 @@ Configuration precedence is:
 | `log.dir` | `OPROXY_LOG_DIR` | `.` | `.` |
 | `log.file` | none | `server.log` | `server.log` |
 | `timeout_secs` | none | `30` | `30` |
-| `connect_timeout_secs` | `OPROXY_CONNECT_TIMEOUT_SECS` | `10` | `10` |
-| `handshake_timeout_secs` | `OPROXY_HANDSHAKE_TIMEOUT_SECS` | `10` | `10` |
+| `connect_timeout_secs` | `OPROXY_CONNECT_TIMEOUT_SECS` | `0` (never) | `0` |
+| `handshake_timeout_secs` | `OPROXY_HANDSHAKE_TIMEOUT_SECS` | `0` (never) | `0` |
 | `idle_timeout_secs` | `OPROXY_IDLE_TIMEOUT_SECS` | `0` (never) | `0` |
 | `shutdown_grace_secs` | `OPROXY_SHUTDOWN_GRACE_SECS` | `10` | `10` |
 | `max_body_bytes` | `OPROXY_MAX_BODY_BYTES` | `10485760` | `10485760` |
@@ -104,15 +104,20 @@ available there).
 ### Timeouts and shutdown
 
 - `timeout_secs` limits requests that oproxy makes for you, such as Compose and replays,
-  from start to finish. Proxied traffic has no total limit, so long downloads and streams work.
-- `connect_timeout_secs` and `handshake_timeout_secs` limit setting up connections.
+  from start to finish. `0` waits forever. Proxied traffic has no such limit, so long downloads
+  and streams work.
+- `connect_timeout_secs` limits connecting a tunnel or WebSocket to its server, and
+  `handshake_timeout_secs` the TLS and SOCKS5 handshakes of clients. Both are off by default:
+  the operating system gives up on a server that does not answer, and a client may take its
+  time. A WebSocket has the sum of both limits to open, if both are set.
 - `idle_timeout_secs` closes a client connection once no data has moved in either direction
   for that long. It is off by default: how long to wait is up to the client and the server.
   When you set it, it also applies to tunnels, WebSockets, event streams and requests held at
   a breakpoint. HTTP/3 has its own idle limit.
 - When all `max_connections` are in use, the connection that has waited longest for a request
-  makes room for a new client. Requests in progress are never closed for this, so set
-  `idle_timeout_secs` if you share oproxy with clients that may get stuck in the middle of one.
+  or is still in its handshake makes room for a new client. Requests in progress are never
+  closed for this, so set `idle_timeout_secs` if you share oproxy with clients that may get
+  stuck in the middle of one.
 - On shutdown, requests in progress get `shutdown_grace_secs` to finish. Live streams and
   tunnels that oproxy does not decrypt close at once. A second Ctrl+C stops without waiting.
 
@@ -201,8 +206,8 @@ log:
   file: server.log
 
 timeout_secs: 30
-connect_timeout_secs: 10
-handshake_timeout_secs: 10
+connect_timeout_secs: 0
+handshake_timeout_secs: 0
 idle_timeout_secs: 0
 shutdown_grace_secs: 10
 max_body_bytes: 10485760

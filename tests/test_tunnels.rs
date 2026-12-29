@@ -24,7 +24,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::tungstenite::{self, protocol::WebSocketConfig};
 use tunnels::Via;
 
 /// What SOCKS5 calls "connection not allowed".
@@ -311,6 +311,29 @@ async fn websockets_in_a_tunnel_show_their_messages() {
     assert_eq!(reply["frames"][0]["payload"], "hello", "{reply:#}");
 }
 
+/// Larger than the WebSocket library takes by default.
+#[tokio::test]
+async fn websocket_messages_may_be_large() {
+    let unlimited = || Some(WebSocketConfig::default().max_frame_size(None));
+    let port = server(move |stream| async move {
+        let accepting = tokio_tungstenite::accept_async_with_config(stream, unlimited());
+        let mut socket = accepting.await.unwrap();
+        while let Some(Ok(message)) = socket.next().await {
+            let _ = socket.send(message).await;
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let stream = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let url = format!("ws://127.0.0.1:{port}/");
+    let opening = tokio_tungstenite::client_async_with_config(&url, stream, unlimited());
+    let (mut socket, _) = opening.await.unwrap();
+    let message = tungstenite::Message::binary(vec![7; 20 << 20]);
+    socket.send(message.clone()).await.unwrap();
+    // Not `assert_eq!`, which would print all of it.
+    assert!(socket.next().await.unwrap().unwrap() == message);
+}
+
 #[tokio::test]
 async fn websockets_that_do_not_open_are_recorded() {
     let refusing = server(|mut stream| async move {
@@ -398,6 +421,50 @@ async fn servers_hear_the_name_that_http2_clients_call_them() {
     })
     .await;
     let proxy = Proxy::start(true).await;
+    let server = format!("127.0.0.1:{port}");
+    for (name, version) in [(&server[..], "HTTP/2.0"), ("elsewhere.example", "HTTP/1.1")] {
+        let mut client = http2_client(&proxy, port).await;
+        let request = Request::get(format!("https://{name}/")).body(()).unwrap();
+        let (reply, _) = client.send_request(request, true).unwrap();
+        let mut body = reply.await.unwrap().into_body();
+        let told = body.data().await.unwrap().unwrap();
+        assert_eq!(told, format!("{version} {name}"));
+    }
+}
+
+/// Cookies and tokens get larger than the 16 KB that HTTP libraries take.
+#[tokio::test]
+async fn http2_headers_may_be_large() {
+    let acceptor = with_http2(tls::self_signed());
+    let port = server(move |stream| {
+        let acceptor = acceptor.clone();
+        async move {
+            let stream = TokioIo::new(acceptor.accept(stream).await.unwrap());
+            let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+                let cookie = request.headers()["cookie"].clone();
+                let reply = Response::builder().header("set-cookie", cookie);
+                reply.body(String::new())
+            });
+            let mut server = auto::Builder::new(TokioExecutor::new());
+            server.http2().max_header_list_size(1 << 20);
+            let _ = server.serve_connection(stream, service).await;
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let mut client = http2_client(&proxy, port).await;
+    let cookie = "c".repeat(100_000);
+    let request = Request::get(format!("https://127.0.0.1:{port}/")).header("cookie", &cookie);
+    let (reply, _) = client
+        .send_request(request.body(()).unwrap(), true)
+        .unwrap();
+    let reply = reply.await.unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(reply.headers()["set-cookie"], cookie);
+}
+
+/// A client that speaks HTTP/2 through an intercepted tunnel to this port.
+async fn http2_client(proxy: &Proxy, port: u16) -> h2::client::SendRequest<bytes::Bytes> {
     let mut roots = rustls::RootCertStore::empty();
     let root = CertificateDer::from_pem_file(proxy.directory.join("certs/root.crt")).unwrap();
     roots.add(root).unwrap();
@@ -410,19 +477,12 @@ async fn servers_hear_the_name_that_http2_clients_call_them() {
     config.alpn_protocols = vec![b"h2".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
 
-    let server = format!("127.0.0.1:{port}");
-    for (name, version) in [(&server[..], "HTTP/2.0"), ("elsewhere.example", "HTTP/1.1")] {
-        let tunnel = proxy.tunnel(Via::Connect, port).await.unwrap();
-        let server_name = ServerName::try_from("127.0.0.1").unwrap();
-        let stream = connector.connect(server_name, tunnel).await.unwrap();
-        let (mut client, connection) = h2::client::handshake(stream).await.unwrap();
-        tokio::spawn(connection);
-        let request = Request::get(format!("https://{name}/")).body(()).unwrap();
-        let (reply, _) = client.send_request(request, true).unwrap();
-        let mut body = reply.await.unwrap().into_body();
-        let told = body.data().await.unwrap().unwrap();
-        assert_eq!(told, format!("{version} {name}"));
-    }
+    let tunnel = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let server_name = ServerName::try_from("127.0.0.1").unwrap();
+    let stream = connector.connect(server_name, tunnel).await.unwrap();
+    let (client, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(connection);
+    client
 }
 
 fn with_http2(acceptor: TlsAcceptor) -> TlsAcceptor {
