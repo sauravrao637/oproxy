@@ -158,7 +158,10 @@ pub(crate) fn redact_exchange(mut ex: Exchange) -> Exchange {
         response.set_body_text(redact_known_values(&body, &sensitive_values));
     }
     for frame in &mut ex.ws_frames {
-        frame.payload_text = frame.payload_text.as_deref().map(redact_body_text);
+        frame.payload_text = frame
+            .payload_text
+            .as_deref()
+            .map(|text| redact_known_values(&redact_body_text(text), &sensitive_values));
         // Secrets cannot be found in binary messages.
         frame.payload_hex = None;
     }
@@ -381,5 +384,24 @@ mod tests {
         assert!(!redacted.contains("request-token"));
         assert!(!redacted.contains("body-token"));
         assert!(redacted.contains("dev"));
+    }
+
+    #[test]
+    fn frames_hide_the_secrets_of_the_headers() {
+        let mut exchange: Exchange = serde_json::from_value(serde_json::json!({
+            "id": "a", "timestamp": "2026-01-01T00:00:00Z",
+            "request": {
+                "method": "GET", "uri": "ws://a.test/", "host": "a.test", "body": "",
+                "headers": {"authorization": "Bearer abc123xyz"},
+            },
+            "ws_frames": [{
+                "direction": "ClientToServer", "opcode": 1, "payload_len": 21,
+                "payload_text": "login Bearer abc123xyz", "timestamp": "2026-01-01T00:00:00Z",
+            }],
+        }))
+        .unwrap();
+        exchange = redact_exchange(exchange);
+        let shown = exchange.ws_frames[0].payload_text.as_deref().unwrap();
+        assert!(!shown.contains("abc123xyz"), "{shown}");
     }
 }

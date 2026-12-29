@@ -46,8 +46,10 @@ pub fn export_as_curl_raw(ex: &Exchange) -> String {
 fn export_as_curl_with_redaction(ex: &Exchange, redact: bool) -> String {
     let req = request_to_export(ex, redact);
     let method = match req.method.as_str() {
-        // With `-X HEAD` curl waits for a body that never comes.
-        "HEAD" => "--head".to_string(),
+        "HEAD" if req.body.is_empty() => "--head".to_string(),
+        // `--head` allows no body, and `-X HEAD` waits for one in the reply unless
+        // told that there is none.
+        "HEAD" => "-X HEAD --ignore-content-length -H 'Connection: close'".to_string(),
         method => format!("-X {}", shell_quote(method)),
     };
     let mut parts: Vec<String> = vec![format!("curl {method} {}", shell_quote(&req.uri))];

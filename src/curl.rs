@@ -43,7 +43,10 @@ pub fn parse(command: &str) -> Result<CurlRequest, String> {
 struct Arguments {
     method: Option<String>,
     url: Option<String>,
+    /// Headers given with `-H`.
     headers: HeaderMap,
+    /// Headers that other options stand for, unless `-H` gives them too.
+    implied: HeaderMap,
     /// `None` until there is a data option, as an empty body is one too.
     data: Option<String>,
     data_in_query: bool,
@@ -101,13 +104,13 @@ impl Arguments {
             }
             "user" => {
                 let credentials = base64::engine::general_purpose::STANDARD.encode(value);
-                self.default_header("authorization", format!("Basic {credentials}"));
+                self.imply("authorization", format!("Basic {credentials}"));
             }
-            "oauth2-bearer" => self.default_header("authorization", format!("Bearer {value}")),
-            "user-agent" => self.default_header("user-agent", value),
-            "referer" => self.default_header("referer", value),
-            "range" => self.default_header("range", format!("bytes={value}")),
-            "cookie" if value.contains('=') => self.headers.append("cookie", value),
+            "oauth2-bearer" => self.imply("authorization", format!("Bearer {value}")),
+            "user-agent" => self.imply("user-agent", value),
+            "referer" => self.imply("referer", value),
+            "range" => self.imply("range", format!("bytes={value}")),
+            "cookie" if value.contains('=') => self.implied.append("cookie", value),
             "cookie" => return Err(needs_file(name, &value)),
             "data" | "data-ascii" | "data-binary" => match value.strip_prefix('@') {
                 Some(file) => return Err(needs_file(name, file)),
@@ -120,13 +123,13 @@ impl Arguments {
                     return Err(needs_file(name, file));
                 }
                 self.add_data(&value, "");
-                self.default_header("content-type", "application/json");
-                self.default_header("accept", "application/json");
+                self.imply("content-type", "application/json");
+                self.imply("accept", "application/json");
             }
             "form" | "form-string" => {
                 return Err("Form uploads (-F) cannot be imported".to_string());
             }
-            "upload-file" => return Err(needs_file(name, &value)),
+            "config" | "upload-file" => return Err(needs_file(name, &value)),
             _ => {}
         }
         Ok(())
@@ -136,10 +139,8 @@ impl Arguments {
         self.url.get_or_insert(url);
     }
 
-    fn default_header(&mut self, name: &str, value: impl Into<String>) {
-        if !self.headers.contains_key(name) {
-            self.headers.insert(name, value);
-        }
+    fn imply(&mut self, name: &str, value: impl Into<String>) {
+        self.implied.insert(name, value);
     }
 
     fn add_data(&mut self, data: &str, separator: &str) {
@@ -169,8 +170,13 @@ impl Arguments {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(format!("Unsupported URL scheme: {}", parsed.scheme()));
         }
-        if self.data.is_some() {
-            self.default_header("content-type", "application/x-www-form-urlencoded");
+        if self.data.is_some() && !self.implied.contains_key("content-type") {
+            self.imply("content-type", "application/x-www-form-urlencoded");
+        }
+        self.implied
+            .retain(|name, _| !self.headers.contains_key(name));
+        for (name, value) in &self.implied {
+            self.headers.append(name, value);
         }
         let usual = match (self.head, &self.data) {
             (true, _) => "HEAD",
@@ -243,13 +249,13 @@ fn takes_value(name: &str) -> bool {
             | "form"
             | "form-string"
             | "upload-file"
+            | "config"
             // The rest does not change the request, but its value is no URL.
             | "cacert"
             | "capath"
             | "cert"
             | "cert-type"
             | "ciphers"
-            | "config"
             | "connect-timeout"
             | "connect-to"
             | "continue-at"
@@ -304,10 +310,10 @@ fn urlencoded(value: &str) -> Result<String, String> {
 /// Splits a command the way a POSIX shell does, without expanding variables.
 /// Commands for the Windows prompt, where `^` escapes, are understood as well.
 fn shell_words(command: &str) -> Result<Vec<String>, String> {
-    let mut command = command.replace("\r\n", "\n");
-    if command.contains("^\"") {
-        command = without_carets(&command);
-    }
+    let command = match command.contains("^\"") {
+        true => without_carets(command),
+        false => command.to_string(),
+    };
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut chars = command.chars().peekable();
@@ -321,8 +327,8 @@ fn shell_words(command: &str) -> Result<Vec<String>, String> {
             '"' => {
                 let word = word.get_or_insert_default();
                 until('"', &mut chars, |c, chars| match c {
-                    '\\' => match chars.next_if(|next| "\"\\$`\n".contains(*next)) {
-                        Some('\n') => {}
+                    '\\' if skip_line_break(chars) => {}
+                    '\\' => match chars.next_if(|next| "\"\\$`".contains(*next)) {
                         Some(escaped) => word.push(escaped),
                         None => word.push('\\'),
                     },
@@ -336,10 +342,12 @@ fn shell_words(command: &str) -> Result<Vec<String>, String> {
                     c => word.push(c),
                 })?;
             }
-            '\\' => match chars.next() {
-                None | Some('\n') => {}
-                Some(escaped) => word.get_or_insert_default().push(escaped),
-            },
+            '\\' if skip_line_break(&mut chars) => {}
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    word.get_or_insert_default().push(escaped);
+                }
+            }
             c => word.get_or_insert_default().push(c),
         }
     }
@@ -348,6 +356,17 @@ fn shell_words(command: &str) -> Result<Vec<String>, String> {
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// Skips a line break of any system, if one comes next.
+fn skip_line_break(chars: &mut Chars) -> bool {
+    let mut ahead = chars.clone();
+    ahead.next_if_eq(&'\r');
+    let found = ahead.next_if_eq(&'\n').is_some();
+    if found {
+        *chars = ahead;
+    }
+    found
+}
 
 /// Hands on the characters before the closing `quote`.
 fn until(
@@ -400,14 +419,12 @@ fn hex(chars: &mut Chars, digits: usize) -> u32 {
 /// character as it is and one at the end of a line joins it to the next.
 fn without_carets(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
-    let mut chars = command.chars();
+    let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '^' => match chars.next() {
-                // An escaped line break inside a value is followed by a real one.
-                Some('\n') | None => {}
-                Some(escaped) => out.push(escaped),
-            },
+            // An escaped line break inside a value is followed by a real one.
+            '^' if skip_line_break(&mut chars) => {}
+            '^' => out.extend(chars.next()),
             c => out.push(c),
         }
     }
@@ -525,5 +542,32 @@ mod tests {
             let error = parse(command).unwrap_err();
             assert!(error.contains(reason), "{command}: {error}");
         }
+    }
+
+    #[test]
+    fn explicit_headers_replace_what_options_stand_for() {
+        for command in [
+            "curl a.test -u me:pw -H 'Authorization: Bearer x' -b a=1 -H 'Cookie: b=2'",
+            "curl a.test -H 'Authorization: Bearer x' -H 'Cookie: b=2' -b a=1 -u me:pw",
+        ] {
+            let request = parse(command).unwrap();
+            let all = |name| request.headers.get_all(name).collect::<Vec<_>>();
+            assert_eq!(all("authorization"), ["Bearer x"], "{command}");
+            assert_eq!(all("cookie"), ["b=2"], "{command}");
+        }
+    }
+
+    #[test]
+    fn config_files_are_not_left_out_silently() {
+        for command in ["curl a.test -K my.conf", "curl --config my.conf a.test"] {
+            assert!(parse(command).unwrap_err().contains("my.conf"));
+        }
+    }
+
+    #[test]
+    fn line_breaks_inside_quotes_stay() {
+        let request = parse("curl a.test \\\r\n --data-raw 'a\r\nb' -H \"X: 1\\\r\n2\"").unwrap();
+        assert_eq!(request.body, "a\r\nb");
+        assert_eq!(header(&request, "x"), Some("12"));
     }
 }

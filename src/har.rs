@@ -155,11 +155,20 @@ pub struct HarWebSocketMessage {
     pub opcode: u8,
     /// Text, or Base64 for binary messages.
     pub data: String,
+    /// The size of the whole message, if `data` is only its start.
+    #[serde(
+        rename = "_oproxy_length",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub oproxy_length: Option<usize>,
 }
 
 impl HarWebSocketMessage {
     fn from_frame(frame: &WsFrame) -> Self {
         let bytes = frame.payload_hex.as_deref().map(from_hex);
+        let text = frame.payload_text.as_deref().unwrap_or_default();
+        let kept = bytes.as_ref().map_or(text.len(), Vec::len);
         Self {
             kind: match frame.direction {
                 WsDirection::ClientToServer => "send",
@@ -170,8 +179,9 @@ impl HarWebSocketMessage {
             opcode: frame.opcode,
             data: match bytes {
                 Some(bytes) => BASE64_STANDARD.encode(bytes),
-                None => frame.payload_text.clone().unwrap_or_default(),
+                None => text.to_string(),
             },
+            oproxy_length: (frame.payload_len != kept).then_some(frame.payload_len),
         }
     }
 
@@ -179,14 +189,16 @@ impl HarWebSocketMessage {
         let is_text = self.opcode == 1;
         let bytes = BASE64_STANDARD.decode(&self.data).ok().filter(|_| !is_text);
         WsFrame {
-            timestamp: DateTime::from_timestamp_micros((self.time * 1e6) as i64)
+            timestamp: DateTime::from_timestamp_micros((self.time * 1e6).round() as i64)
                 .unwrap_or_default(),
             direction: match self.kind.as_str() {
                 "send" => WsDirection::ClientToServer,
                 _ => WsDirection::ServerToClient,
             },
             opcode: self.opcode,
-            payload_len: bytes.as_ref().map_or(self.data.len(), Vec::len),
+            payload_len: self
+                .oproxy_length
+                .unwrap_or_else(|| bytes.as_ref().map_or(self.data.len(), Vec::len)),
             payload_text: bytes.is_none().then(|| self.data.clone()),
             payload_hex: bytes.map(to_hex),
         }
@@ -1337,5 +1349,21 @@ mod tests {
         assert!(blocked.response.is_none());
         let note = blocked.note.unwrap();
         assert!(note.contains("ERR_BLOCKED_BY_CLIENT"), "{note}");
+    }
+
+    #[test]
+    fn frames_keep_their_length_and_time() {
+        let frame = WsFrame {
+            direction: WsDirection::ClientToServer,
+            opcode: 1,
+            payload_text: Some("start of it".into()),
+            payload_hex: None,
+            payload_len: 1000,
+            timestamp: chrono::DateTime::from_timestamp_micros(1_767_225_600_000_249).unwrap(),
+        };
+        let json = serde_json::to_string(&HarWebSocketMessage::from_frame(&frame)).unwrap();
+        let read: HarWebSocketMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.to_frame().payload_len, 1000);
+        assert_eq!(read.to_frame().timestamp, frame.timestamp);
     }
 }
