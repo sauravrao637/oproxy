@@ -1,0 +1,70 @@
+name: Mutation check
+
+# Breaks the code that a PR changes in small ways, and lists the changes that no
+# test notices. It informs reviewers and blocks nothing: some of them do no harm.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - master
+      - 'v*-dev'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: Unnoticed changes (${{ matrix.part }})
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked --version 27.1.0
+
+      - name: Break the changed code
+        env:
+          BASE: origin/${{ github.base_ref }}
+          PART: ${{ matrix.part }}
+        run: |
+          git diff "$BASE..." > "$RUNNER_TEMP/changes.diff"
+          count=$(cargo mutants --list --in-diff "$RUNNER_TEMP/changes.diff" | wc -l)
+          # Each job has time for about 25. Of more, the jobs try a sample.
+          parts=$(( count > 100 ? (count + 24) / 25 : 4 ))
+          status=0
+          cargo mutants --in-place --in-diff "$RUNNER_TEMP/changes.diff" -o "$RUNNER_TEMP" \
+            --sharding round-robin --shard "$PART/$parts" || status=$?
+          missed="$RUNNER_TEMP/mutants.out/missed.txt"
+          {
+            echo "This job tried 1/$parts of $count changes."
+            if [ -s "$missed" ]; then
+              printf '\nNo test noticed these:\n\n~~~\n%s\n~~~\n' "$(cat "$missed")"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 2: some were not noticed. 3: some made the tests hang.
+          case $status in 0 | 2 | 3) ;; *) exit "$status" ;; esac

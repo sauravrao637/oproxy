@@ -1,4 +1,4 @@
-.PHONY: help setup fmt build build-release ui check-dist audit test test-rust test-ui test-qa test-clients fuzz lint check clean soak-test
+.PHONY: help setup fmt build build-release ui check-dist audit test test-rust test-ui test-qa test-clients fuzz mutants lint check clean soak-test
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
@@ -61,6 +61,12 @@ fuzz: ## Fuzz the parsers for FUZZ_SECONDS each (Linux; needs nightly Rust and c
 	cp -r fuzz/seeds/. fuzz/corpus
 	cargo +nightly fuzz build
 	cargo +nightly fuzz list | xargs -P 4 -I{} cargo +nightly fuzz run {} -- -max_total_time=$(FUZZ_SECONDS) -timeout=10
+
+BASE ?= origin/master
+mutants: ## Break the code changed since BASE, and list what no test notices (needs cargo-mutants)
+	mkdir -p target
+	git diff $(BASE)... > target/changes.diff
+	cargo mutants --in-diff target/changes.diff -o target
 
 lint: ## Run Clippy (warnings as errors)
 	cargo clippy --all-targets --all-features -- -D warnings
