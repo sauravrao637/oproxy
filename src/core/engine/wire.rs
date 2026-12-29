@@ -96,6 +96,11 @@ pub(super) fn unknown_transfer_coding(headers: &crate::middleware::HeaderMap) ->
         .find(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("chunked"))
 }
 
+/// Whether a reply ends after its headers, whatever they say about a body.
+pub(super) fn has_no_body(request_method: &str, status: u16) -> bool {
+    request_method == "HEAD" || matches!(status, 204 | 304)
+}
+
 /// Strips hop-by-hop headers from an upstream response before it is replayed
 /// to the downstream client. Shared by the buffered and streaming paths.
 pub(super) fn strip_hop_by_hop_response_headers(headers: &mut crate::middleware::HeaderMap) {

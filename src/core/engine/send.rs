@@ -2,7 +2,7 @@
 
 use super::{
     Ended, InFlight, PreparedUpstream, ProxyEngine, RequestBody, SharedObservers,
-    clients::ClientSet, upstream_body::UpstreamBody, wire::protocol_label,
+    clients::ClientSet, upstream_body::UpstreamBody, wire::has_no_body, wire::protocol_label,
     wire::strip_hop_by_hop_response_headers, wire::unknown_transfer_coding,
 };
 use crate::core::forward::BodyMode;
@@ -107,7 +107,9 @@ impl ProxyEngine {
         let chunked = header_value(&headers, "transfer-encoding")
             .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
         let status = reply.status().as_u16();
-        if let Some(coding) = unknown_transfer_coding(&headers) {
+        if let Some(coding) = unknown_transfer_coding(&headers)
+            && !has_no_body(&exchange.request.method, status)
+        {
             let cause =
                 format!("the reply has the transfer coding {coding}, which is not supported");
             return Err(self.fail(exchange, cause, ttfb_ms).await);

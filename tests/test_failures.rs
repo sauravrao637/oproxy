@@ -97,6 +97,10 @@ async fn reply(stream: &mut BufReader<TcpStream>, path: &str, taken: &AtomicUsiz
             let coded = format!("HTTP/1.1 200 OK\r\ntransfer-encoding: {coding}\r\n\r\n0\r\n\r\n");
             stream.write_all(coded.as_bytes()).await.ok()?;
         }
+        "/unchanged" => {
+            let head = "HTTP/1.1 304 Not Modified\r\ntransfer-encoding: gzip, chunked\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.ok()?;
+        }
         "/many-headers" => {
             let reply = format!(
                 "HTTP/1.1 200 OK\r\n{}content-length: 0\r\n\r\n",
@@ -269,6 +273,24 @@ async fn unknown_transfer_codings_are_refused() {
         client.write_all(request.as_bytes()).await.unwrap();
         let reply = read(&mut client).await.unwrap();
         assert!(reply.start.contains("501"), "{coding}: {reply:?}");
+    }
+}
+
+/// Their headers describe the body that another request would get.
+#[tokio::test]
+async fn replies_without_a_body_may_name_any_transfer_coding() {
+    let proxy = Proxy::start(json!({})).await;
+    for (method, path, status) in [
+        ("HEAD", "/coded/gzip+chunked", 200),
+        ("GET", "/unchanged", 304),
+    ] {
+        let url = format!("http://{}{path}", proxy.origin.address);
+        let through = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy.app.base).unwrap())
+            .build()
+            .unwrap();
+        let reply = through.request(method.parse().unwrap(), url).send().await;
+        assert_eq!(reply.unwrap().status(), status, "{method}");
     }
 }
 
