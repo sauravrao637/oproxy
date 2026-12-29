@@ -430,7 +430,7 @@ async fn silent_clients_hear_when_the_server_is_gone() {
         for (port, status) in [(leaving, 200), (closed_port, 502)] {
             let mut stream = proxy.tunnel(via, port).await.unwrap();
             let mut byte = [0];
-            let ending = tokio::time::timeout(Duration::from_secs(8), stream.read(&mut byte));
+            let ending = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut byte));
             let end = ending.await.expect("the tunnel stayed open");
             assert!(!matches!(end, Ok(1..)), "{via:?}: {end:?}");
             drop(stream);
@@ -454,6 +454,52 @@ async fn slow_clients_use_one_connection() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(converse(stream, b"\x01raw").await, "\x01raw");
     assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// On Windows, it takes two seconds to learn that a port is closed.
+const UNTIL_REFUSED: Duration = Duration::from_millis(2600);
+
+#[tokio::test]
+async fn slow_clients_get_mocks_of_servers_that_are_gone() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let proxy = Proxy::start(true).await;
+    let mock = json!({
+        "name": "stand-in", "enabled": true, "location": {"host": "127.0.0.1", "path": "/a"},
+        "responses": [{"status": 200, "headers": {}, "body": "mocked", "delay_ms": 0}],
+    });
+    proxy.admin(Method::POST, "/admin/mock/rules", mock).await;
+    let stream = proxy.tunnel(Via::Socks5, port).await.unwrap();
+    tokio::time::sleep(UNTIL_REFUSED).await;
+    let request = format!("GET /a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let reply = converse(stream, request.as_bytes()).await;
+    assert!(reply.ends_with("mocked"), "{reply}");
+}
+
+#[tokio::test]
+async fn connections_that_are_not_needed_are_closed() {
+    let (unused, mut closed) = tokio::sync::mpsc::unbounded_channel();
+    let port = server(move |mut stream| {
+        let unused = unused.clone();
+        async move {
+            if let Ok(0) = stream.read(&mut [0; 4096]).await {
+                let _ = unused.send(());
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await;
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let mut stream = proxy.tunnel(Via::Socks5, port).await.unwrap();
+    // oproxy asks the server first, then the client turns out to speak HTTP.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), closed.recv()).await;
+    closed.expect("the connection stayed open");
 }
 
 #[tokio::test]

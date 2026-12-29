@@ -45,6 +45,10 @@ const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 /// the one to speak first, as mail and database servers are.
 const CLIENT_SPEAKS_FIRST: Duration = Duration::from_millis(300);
 
+/// How much longer it has if the server cannot be reached. A mock may answer in its
+/// place, once the request is here.
+const CLIENT_IS_SLOW: Duration = Duration::from_secs(3);
+
 /// A connection to a client, whatever watches over it.
 pub trait ClientStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 
@@ -245,6 +249,10 @@ impl Tunnel {
             Err(refusal) => return self.record_failure(&refusal).await,
         };
         let traffic = Traffic::of(&sent).unwrap_or(Traffic::Other);
+        if traffic != Traffic::Other {
+            // The requests in the tunnel get connections of their own.
+            self.upstream = None;
+        }
         let io = PrefixedIo::new(sent, io);
         let authority = self.target.authority();
         match traffic {
@@ -286,10 +294,17 @@ impl Tunnel {
             if !may_connect {
                 return std::future::pending().await;
             }
-            let upstream = self.connect().await?;
-            // It may also hang up, which the client is then to hear.
-            let _ = self.upstream.insert(upstream).peek(&mut [0]).await;
-            Ok(())
+            match self.connect().await {
+                Ok(upstream) => {
+                    // It may also hang up, which the client is then to hear.
+                    let _ = self.upstream.insert(upstream).peek(&mut [0]).await;
+                    Ok(())
+                }
+                Err(refusal) => {
+                    sleep(CLIENT_IS_SLOW).await;
+                    Err(refusal)
+                }
+            }
         };
         tokio::select! {
             _ = io.read_buf(&mut sent) => {}
@@ -419,7 +434,7 @@ fn starts_http1(sent: &[u8]) -> Option<bool> {
     const LONGEST_METHOD: usize = 32;
     let line = sent.split(|&byte| byte == b'\n').next().unwrap_or(sent);
     let complete = line.len() < sent.len();
-    let mut parts = line.trim_ascii_end().split(|&byte| byte == b' ');
+    let mut parts = line.split(|&byte| byte == b' ');
     let is_method = |method: &[u8]| {
         !method.is_empty()
             && method.len() <= LONGEST_METHOD
@@ -430,9 +445,10 @@ fn starts_http1(sent: &[u8]) -> Option<bool> {
     if !parts.next().is_some_and(is_method) {
         return Some(false);
     }
-    let Some(path) = parts.next() else {
-        return complete.then_some(false);
-    };
+    let path = parts.next().unwrap_or_default();
+    if path.is_empty() && !complete && parts.next().is_none() {
+        return None;
+    }
     let is_version = |version: &[u8]| version.starts_with(b"HTTP/1.");
     Some(path.starts_with(b"/") && (!complete || parts.next().is_some_and(is_version)))
 }
@@ -450,6 +466,8 @@ mod tests {
             (b"G", None),
             (b"GET", None),
             (b"GET ", None),
+            (b"GET  ", Some(Traffic::Other)),
+            (b"GET\r\n", Some(Traffic::Other)),
             (b"", Some(Traffic::Other)),
             (b"\0GET /", Some(Traffic::Other)),
             (b"QUIT\r\n", Some(Traffic::Other)),
