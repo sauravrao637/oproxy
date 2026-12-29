@@ -75,7 +75,7 @@ pub struct InspectionMetrics {
     pub encoded_size_bytes: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionSource {
     #[default]
@@ -1292,6 +1292,26 @@ impl Exchange {
             .unwrap_or_else(|| "HTTP/1.1".to_string())
     }
 
+    /// What was sent, by the names of the Content column. Nothing if there is no content.
+    pub fn content_label(&self) -> String {
+        let shown = match self.app_label() {
+            "WebSocket" => "FRAMES",
+            "Tunnel" => "BYTES",
+            "gRPC" => "PROTO",
+            _ => match &self.inspector_data {
+                Some(data) if data.graphql.is_some() => "GRAPHQL",
+                _ => {
+                    let headers = match &self.response {
+                        Some(response) => &response.headers,
+                        None => &self.request.headers,
+                    };
+                    return media_label(headers.get("content-type").map_or("", |value| value));
+                }
+            },
+        };
+        shown.into()
+    }
+
     /// What was spoken on top of it.
     pub fn app_label(&self) -> &'static str {
         use crate::core::forward::{ApplicationProtocol, BodyMode, WireProtocol};
@@ -1316,6 +1336,40 @@ impl Exchange {
             "Tunnel"
         } else {
             "HTTP"
+        }
+    }
+}
+
+/// What the Content column calls a media type.
+fn media_label(content_type: &str) -> String {
+    /// The first match counts, as in the UI.
+    const LABELS: [(&str, &str); 18] = [
+        ("json", "JSON"),
+        ("html", "HTML"),
+        ("javascript", "JS"),
+        ("ecmascript", "JS"),
+        ("css", "CSS"),
+        ("image/", "IMAGE"),
+        ("font", "FONT"),
+        ("video/", "VIDEO"),
+        ("audio/", "AUDIO"),
+        ("event-stream", "SSE"),
+        ("xml", "XML"),
+        ("protobuf", "PROTOBUF"),
+        ("form", "FORM"),
+        ("zip", "ARCHIVE"),
+        ("x-tar", "ARCHIVE"),
+        ("compressed", "ARCHIVE"),
+        ("octet-stream", "BINARY"),
+        ("text/", "TEXT"),
+    ];
+    let media = content_type.split(';').next().unwrap_or_default().trim();
+    let media = media.to_ascii_lowercase();
+    match LABELS.iter().find(|(part, _)| media.contains(part)) {
+        Some((_, label)) => label.to_string(),
+        None => {
+            let subtype = media.rsplit('/').next().unwrap_or_default();
+            subtype.trim_start_matches("x-").to_ascii_uppercase()
         }
     }
 }

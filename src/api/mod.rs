@@ -2,7 +2,7 @@ use crate::middleware::plugins::breakpoints::{
     BreakpointContext, BreakpointManager, BreakpointResolution, BreakpointRule, BreakpointType,
 };
 use crate::session::SharedSessionManager;
-use crate::session::{Exchange, Search};
+use crate::session::{Exchange, Search, SessionSource, WsDirection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -313,20 +313,21 @@ fn matches_session_filter(session: &Exchange, filter: &SessionListFilter) -> boo
     true
 }
 
+/// Sorts by what the columns of the list show, as the UI does. It may only get a part.
 fn sort_sessions(sessions: &mut [Exchange], sort: &SessionSort) {
     match sort.key.as_str() {
         "idx" | "ts" => sessions.sort_by_key(|session| session.timestamp),
-        "method" => sessions.sort_by_key(|session| session.request.method.to_ascii_uppercase()),
+        "method" => sessions.sort_by_key(|session| session.shown_method().to_ascii_uppercase()),
         "status" => sessions.sort_by_key(response_status),
         "host" => sessions.sort_by_key(|session| session.request.host.to_ascii_lowercase()),
         "path" => sessions.sort_by_key(session_path),
-        "type" => sessions.sort_by_key(session_kind),
+        "type" => sessions.sort_by_key(Exchange::content_label),
         "reqSize" => sessions.sort_by_key(request_size),
         "total" => sessions.sort_by_key(session_latency),
         "protocol" => sessions.sort_by_key(Exchange::wire_label),
         "app" => sessions.sort_by_key(Exchange::app_label),
         "size" => sessions.sort_by_key(shown_size),
-        "source" => sessions.sort_by_key(|session| session.source),
+        "source" => sessions.sort_by_key(source_label),
         "tls" => sessions.sort_by_key(|session| !is_encrypted(session)),
         _ => sessions.sort_by_key(|session| session.timestamp),
     }
@@ -403,25 +404,12 @@ fn session_path(session: &Exchange) -> String {
         .to_string()
 }
 
-fn session_kind(session: &Exchange) -> String {
-    if session
-        .inspector_data
-        .as_ref()
-        .and_then(|data| data.graphql.as_ref())
-        .is_some()
-    {
-        "graphql".to_string()
-    } else if session
-        .inspector_data
-        .as_ref()
-        .and_then(|data| data.grpc.as_ref())
-        .is_some()
-    {
-        "grpc".to_string()
-    } else if session.response.is_some() {
-        "http".to_string()
-    } else {
-        "pending".to_string()
+fn source_label(session: &Exchange) -> &'static str {
+    match session.source {
+        SessionSource::Proxy => "Proxy",
+        SessionSource::AdminForward => "Compose",
+        SessionSource::Playback => "Replay",
+        SessionSource::Imported => "Imported",
     }
 }
 
@@ -441,20 +429,33 @@ fn response_size(session: &Exchange) -> usize {
     }
 }
 
-/// The list shows the size of the reply, or of the request if there is none.
+/// The list shows the size of the reply, or of the request if there is none. For
+/// WebSockets, it counts the messages.
 fn shown_size(session: &Exchange) -> usize {
-    match response_size(session) {
-        0 => request_size(session),
-        size => size,
-    }
+    let messages = |from: WsDirection| -> usize {
+        let frames = session.ws_frames.iter();
+        let sent = frames.filter(|frame| frame.direction == from);
+        sent.map(|frame| frame.payload_len).sum()
+    };
+    let (sent, received) = if session.ws_frames.is_empty() {
+        (request_size(session), response_size(session))
+    } else {
+        let received = messages(WsDirection::ServerToClient);
+        (messages(WsDirection::ClientToServer), received)
+    };
+    if received == 0 { sent } else { received }
 }
 
 fn session_latency(session: &Exchange) -> u64 {
-    session
+    let latency = session
         .metrics
         .as_ref()
-        .map(|metrics| metrics.latency_ms)
-        .unwrap_or(0)
+        .map_or(0, |metrics| metrics.latency_ms);
+    // A socket is open for as long as its messages show.
+    let open = session.ws_frames.last().map_or(0, |frame| {
+        (frame.timestamp - session.timestamp).num_milliseconds()
+    });
+    latency.max(open.try_into().unwrap_or(0))
 }
 
 /// Pretty-print a body string based on its content-type.
@@ -792,6 +793,49 @@ mod tests {
 
         assert_eq!(r.sessions[0].id, "fast");
         assert_eq!(r.sessions[1].id, "slow");
+    }
+
+    #[test]
+    fn sessions_sort_by_what_the_list_shows() {
+        let session = |id: &str, source: &str, method: &str, content_type: &str| -> Exchange {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "timestamp": "2026-01-01T00:00:00Z", "source": source,
+                "request": {
+                    "method": method, "uri": "http://a.test/", "host": "a.test", "body": "",
+                    "headers": {"content-type": content_type},
+                },
+            }))
+            .unwrap()
+        };
+        let mut sessions = [
+            session("svg", "proxy", "GET", "image/svg+xml"),
+            session("frames", "imported", "WS", ""),
+            session("pdf", "playback", "DELETE", "application/pdf"),
+            session("none", "proxy", "POST", ""),
+            session(
+                "json",
+                "admin_forward",
+                "HEAD",
+                "application/problem+json; charset=utf-8",
+            ),
+        ];
+        for (key, order) in [
+            ("type", ["none", "frames", "svg", "json", "pdf"]),
+            ("method", ["pdf", "frames", "svg", "json", "none"]),
+            ("source", ["json", "frames", "none", "svg", "pdf"]),
+        ] {
+            sessions.sort_by_key(|session| session.id.clone());
+            let sort = SessionSort {
+                key: key.into(),
+                dir: SessionSortDirection::Asc,
+            };
+            sort_sessions(&mut sessions, &sort);
+            assert_eq!(
+                sessions.each_ref().map(|session| &*session.id),
+                order,
+                "{key}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -18,6 +18,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Access rules apply to SOCKS5 and `CONNECT` tunnels and to WebSockets. They could be bypassed.
 - Plain HTTP and WebSockets inside tunnels are read, and TLS is found on any port. Tunnels that
   stay unread are recorded as such, for `CONNECT` as well as SOCKS5.
+- A client in a tunnel that never finishes its first request no longer fills the memory.
+- An upstream proxy without a scheme, such as `proxy.test:3128`, is used as an HTTP proxy.
 - Tunnel mocks apply to `CONNECT`, and tunnel breakpoints hold connections.
 - WebSockets that do not open are recorded with the server's reply or the reason, and `wss://`
   servers are trusted like any other, which includes `OPROXY_INSECURE_UPSTREAM`.
@@ -113,8 +115,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Copied cURL commands work for `HEAD`, also with a body, compressed replies and brackets in the address, and
   copied websocat commands run.
 - Imported HAR files keep WebSocket messages, and requests a browser blocked are no longer
-  shown as pending. HAR exports include WebSocket messages with their full size, and hide secrets
-  in them.
+  shown as pending or found as such. HAR exports include WebSocket messages with their full size.
+- Redacted exports also hide a token or cookie that is repeated without `Bearer` or its name.
 - `Ctrl`+`1`–`9` opens the pages in the order of the menu.
 - With no rule in the way, traffic passes through unchanged:
   - Compressed replies reach the client as the server sent them. Sessions still show them decoded.

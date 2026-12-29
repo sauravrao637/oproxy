@@ -96,4 +96,37 @@ test.describe('Scripts (Lua)', () => {
       await request.delete(`/admin/scripts/${id}`);
     }
   });
+
+  test('a slow answer does not bring old code back', async ({ page, request }) => {
+    const { id } = await (await request.post('/admin/scripts', { data: { id: '', name: 'quick', enabled: false, code: '-- start' } })).json();
+    try {
+      await page.goto('/');
+      await page.getByRole('button', { name: 'Lua Scripts', exact: true }).click();
+      await page.locator('.script-item', { hasText: 'quick' }).getByRole('button', { name: 'quick' }).last().click();
+      const code = page.getByLabel('Lua script code');
+      const save = page.getByRole('button', { name: 'Save Lua script quick' });
+
+      let answer;
+      const held = new Promise(resolve => { answer = resolve; });
+      const asked = new Promise(resolve => page.route('**/admin/scripts', async route => {
+        const response = await route.fetch();
+        resolve();
+        await held;
+        await route.fulfill({ response });
+      }, { times: 1 }));
+      await code.fill('-- one');
+      await save.click();
+      await asked;
+      await code.fill('-- two');
+      await save.click();
+      await expect(save).toBeDisabled();
+      const late = page.waitForResponse('**/admin/scripts');
+      answer();
+      await late;
+      await page.waitForTimeout(200);
+      await expect(code).toHaveValue('-- two');
+    } finally {
+      await request.delete(`/admin/scripts/${id}`);
+    }
+  });
 });

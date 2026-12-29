@@ -395,12 +395,14 @@ function EmptyList({ state }) {
 function TreeNode({ level, open, onToggle, selected, className = '', children, ...row }) {
   const onKeyDown = (event) => {
     const rows = [...event.currentTarget.closest('[role=tree]').querySelectorAll('[role=treeitem]')];
-    const focus = step => rows[rows.indexOf(event.currentTarget) + step]?.focus();
+    const at = rows.indexOf(event.currentTarget);
+    const focus = step => rows[at + step]?.focus();
+    const focusParent = () => rows.slice(0, at).findLast(node => node.getAttribute('aria-level') < level)?.focus();
     const keys = {
       ArrowDown: () => focus(1),
       ArrowUp: () => focus(-1),
       ArrowRight: () => (open === false ? onToggle() : focus(1)),
-      ArrowLeft: () => (open ? onToggle() : focus(-1)),
+      ArrowLeft: () => (open ? onToggle() : focusParent()),
       Enter: event.currentTarget.click.bind(event.currentTarget),
       ' ': event.currentTarget.click.bind(event.currentTarget),
     };

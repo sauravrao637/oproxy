@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 use regex::{Regex, RegexBuilder};
 
-use super::Exchange;
+use super::{Exchange, SessionSource};
 use crate::middleware::HeaderMap;
 
 pub enum Search {
@@ -87,6 +87,8 @@ fn any_text(ex: &Exchange, matches: impl Fn(&str) -> bool) -> bool {
 fn shown_status(ex: &Exchange) -> Cow<'static, str> {
     match &ex.response {
         Some(response) => response.status.to_string().into(),
+        // It will not get a reply any more.
+        None if ex.source == SessionSource::Imported => "—".into(),
         None => "pending".into(),
     }
 }
@@ -190,5 +192,7 @@ mod tests {
         ex.response = None;
         assert!(finds(&ex, "status:pending", false));
         assert!(!finds(&ex, "status:4xx", false));
+        ex.source = SessionSource::Imported;
+        assert!(!finds(&ex, "status:pending", false));
     }
 }

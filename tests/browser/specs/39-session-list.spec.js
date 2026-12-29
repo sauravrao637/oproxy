@@ -144,7 +144,7 @@ test.describe('Session list', () => {
   });
 
   test('the structure view works with the keyboard', async ({ page, request }) => {
-    await load(request, [{ id: 'a', uri: 'http://a.test/' }, { id: 'b', uri: 'http://a.test/api/users' }]);
+    await load(request, [{ id: 'a', uri: 'http://a.test/' }, { id: 'b', uri: 'http://a.test/api/users' }, { id: 'c', uri: 'http://a.test/api/posts' }]);
     await page.goto('/');
     await page.getByRole('button', { name: 'Structure' }).click();
     const tree = page.getByRole('tree');
@@ -152,6 +152,9 @@ test.describe('Session list', () => {
     await expect(tree).not.toContainText('//');
     await tree.getByRole('treeitem', { name: /\/api/ }).focus();
     await page.keyboard.press('ArrowRight');
+    await tree.getByRole('treeitem', { name: /posts/ }).focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(tree.getByRole('treeitem', { name: /\/api \d/ })).toBeFocused();
     await tree.getByRole('treeitem', { name: /users/ }).focus();
     await page.keyboard.press('Enter');
     await expect(page.locator('.detail-tabs')).toBeVisible();

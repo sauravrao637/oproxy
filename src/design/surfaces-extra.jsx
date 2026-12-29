@@ -181,9 +181,12 @@ function LuaSurface() {
   React.useEffect(() => { scriptDrafts = drafts; }, [drafts]);
   const active = scripts.find(s => s.id === activeId) || scripts[0];
   const isChanged = script => script.id in drafts && drafts[script.id] !== script.code;
+  const newestLoad = React.useRef(0);
   const load = React.useCallback(async () => {
+    const turn = ++newestLoad.current;
     const next = await fetchJson('/admin/scripts', []);
-    setScripts(next);
+    // A slow answer may be older than what is shown.
+    if (turn === newestLoad.current) setScripts(next);
     return next;
   }, []);
   const send = async (path, method, body) => {

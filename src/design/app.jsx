@@ -131,7 +131,7 @@ function sourceLabel(value) {
 const SESSION_LIST_LIMIT = 10000;
 const SESSION_RENDER_PAGE_SIZE = 250;
 
-/** What the Content column calls a media type. The first match counts. */
+/** What the Content column calls a media type. The first match counts, as in `media_label` of the server. */
 const CONTENT_TYPES = [
   [/json/, 'json'],
   [/html/, 'html'],
@@ -679,8 +679,10 @@ function workspaceSnapshotFromState(workspace) {
   };
 }
 
-/** The request for the sessions that match what the list is filtered by. */
-/** The server sorts too, as it holds more sessions than the list may show. */
+/**
+ * The request for the sessions that match what the list is filtered by. The server
+ * sorts too, as it holds more sessions than the list may show.
+ */
 function sessionListUrl({ search, regexMode, methodFilter, statusFilter, hostFocus, hostFilter, sort }, since) {
   const params = new URLSearchParams({ limit: String(SESSION_LIST_LIMIT), sort_key: sort.key, sort_dir: sort.dir });
   if (search.trim()) params.set('q', search);

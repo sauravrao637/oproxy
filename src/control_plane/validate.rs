@@ -17,7 +17,7 @@ use std::net::IpAddr;
 use crate::middleware::matcher::{Location, MatchMode};
 use crate::middleware::plugins::access_control::AccessRule;
 use crate::middleware::plugins::breakpoints::BreakpointRule;
-use crate::middleware::plugins::capture_filter::CaptureFilterConfig;
+use crate::middleware::plugins::capture_filter::{CaptureFilterConfig, FilterMode};
 use crate::middleware::plugins::dns_override::DnsOverrides;
 use crate::middleware::plugins::lua_engine::{LuaScript, check_syntax};
 use crate::middleware::plugins::map_local::MapLocalRule;
@@ -61,6 +61,9 @@ pub(super) fn unprocessable(error: String) -> Response {
 
 impl Validate for CaptureFilterConfig {
     fn validate(&self) -> Result<(), String> {
+        if self.mode == FilterMode::Disabled {
+            return Ok(());
+        }
         let unusable = |host: &&String| host.is_empty() || host.contains(['/', ' ']);
         match self.hosts.iter().find(unusable) {
             Some(host) => Err(format!("{host:?} is not a host name, or a part of one")),
@@ -352,6 +355,8 @@ mod tests {
         check("cdn.").unwrap();
         check("https://a.test/").unwrap_err();
         check("").unwrap_err();
+        let off = json!({"mode": "disabled", "hosts": ["https://a.test/"]});
+        self::check::<CaptureFilterConfig>(off).unwrap();
     }
 
     #[test]
