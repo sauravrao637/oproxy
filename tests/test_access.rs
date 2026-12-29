@@ -214,6 +214,8 @@ async fn check(policy: Policy, mitm: bool) {
         "bind_host": "0.0.0.0", "https_port": tls_port, "socks5_port": socks5_port,
         "allow_remote_admin": policy == Policy::AllClientsWithToken,
         "mitm": {"enabled": mitm, "root_ca_path": "certs"},
+        // On macOS, connections to 127.0.0.2 get no answer.
+        "connect_timeout_secs": 3,
     });
     if policy != Policy::LocalClients {
         settings["admin_token"] = TOKEN.into();
