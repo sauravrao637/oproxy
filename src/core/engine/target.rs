@@ -3,7 +3,10 @@
 use super::{
     Ended, InFlight, ProxyEngine,
     clients::ClientSet,
-    wire::{sanitize_forwarded_request_headers, target_url, upstream_headers, upstream_path},
+    wire::{
+        sanitize_forwarded_request_headers, target_url, unknown_transfer_coding, upstream_headers,
+        upstream_path,
+    },
 };
 use crate::middleware::{HeaderMap, RequestContext, plugins::dns_override::overridden};
 use crate::redaction::loggable_url;
@@ -76,6 +79,10 @@ impl ProxyEngine {
         &self,
         request: &mut RequestContext,
     ) -> Result<PreparedUpstream, (StatusCode, String)> {
+        if let Some(coding) = unknown_transfer_coding(&request.headers) {
+            let message = format!("Bodies with the transfer coding {coding} are not supported");
+            return Err((StatusCode::NOT_IMPLEMENTED, message));
+        }
         let destination = request.destination.take();
         sanitize_forwarded_request_headers(&mut request.headers);
         let path = upstream_path(&request.uri);

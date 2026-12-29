@@ -6,7 +6,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::transport::TransportContext;
-use crate::transport::http::DownstreamPeer;
+use crate::transport::http::{DownstreamPeer, http_server};
 use crate::transport::lifecycle::drive_connection;
 use crate::transport::slots::ConnectionSlot;
 use crate::transport::websocket::{handle_websocket, is_websocket_upgrade};
@@ -160,9 +160,9 @@ pub async fn serve_intercepted_http<IO>(
     // know from ALPN that h2 was negotiated, use the h2-specific builder directly
     // so those clients get a proper h2 connection. Fall back to auto (with upgrade
     // support for WebSocket) for http/1.1 and unknown.
-    let executor = hyper_util::rt::TokioExecutor::new();
     let connection = async {
         let result = if http2 {
+            let executor = hyper_util::rt::TokioExecutor::new();
             drive_connection(
                 hyper::server::conn::http2::Builder::new(executor).serve_connection(io, svc),
                 |connection| connection.graceful_shutdown(),
@@ -172,8 +172,7 @@ pub async fn serve_intercepted_http<IO>(
             .map_err(Into::into)
         } else {
             drive_connection(
-                hyper_util::server::conn::auto::Builder::new(executor)
-                    .serve_connection_with_upgrades(io, svc),
+                http_server().serve_connection_with_upgrades(io, svc),
                 |connection| connection.graceful_shutdown(),
                 connection_shutdown,
             )

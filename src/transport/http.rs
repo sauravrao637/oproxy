@@ -11,6 +11,7 @@ use hyper_util::server::conn::auto;
 use tokio::sync::watch;
 use tower::ServiceExt as _;
 
+use crate::core::forward::MAX_HTTP1_HEADERS;
 use crate::transport::TransportContext;
 use crate::transport::connect::handle_connect;
 use crate::transport::lifecycle::drive_connection;
@@ -88,6 +89,13 @@ impl ProxyHttpService {
     }
 }
 
+/// Serves HTTP/1 and HTTP/2.
+pub(super) fn http_server() -> auto::Builder<TokioExecutor> {
+    let mut server = auto::Builder::new(TokioExecutor::new());
+    server.http1().max_headers(MAX_HTTP1_HEADERS);
+    server
+}
+
 /// Call this as soon as the client is accepted, so that its connection can make room.
 pub fn serve_http_connection<IO>(
     io: IO,
@@ -118,9 +126,9 @@ where
     });
 
     slot.serve(async move {
-        let builder = auto::Builder::new(TokioExecutor::new());
+        let server = http_server();
         let connection = drive_connection(
-            builder.serve_connection_with_upgrades(io, svc),
+            server.serve_connection_with_upgrades(io, svc),
             |connection| connection.graceful_shutdown(),
             shutdown,
         );

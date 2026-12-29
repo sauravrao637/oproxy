@@ -7,6 +7,10 @@ use crate::middleware::header_value;
 use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
 use serde::{Deserialize, Serialize};
 
+/// How many headers an HTTP/1 message may have, on either side. The HTTP library would
+/// refuse more than 100, which servers and clients do not.
+pub(crate) const MAX_HTTP1_HEADERS: usize = 1024;
+
 /// Protocol family on one side of a proxied exchange. This is deliberately
 /// transport-shaped, not feature-shaped: rules and plugins should reason about
 /// "HTTP/2" or "SOCKS5 tunnel" through this enum instead of ad-hoc strings.

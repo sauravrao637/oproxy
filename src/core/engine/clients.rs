@@ -1,6 +1,7 @@
 //! The HTTP clients that connect to upstream servers.
 
 use super::{certified_for, insecure_upstream_enabled};
+use crate::core::forward::MAX_HTTP1_HEADERS;
 use reqwest::{Client, ClientBuilder, redirect::Policy};
 use std::{borrow::Cow, collections::HashMap, net::IpAddr, time::Duration};
 
@@ -88,6 +89,7 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
             .pool_max_idle_per_host(settings.max_idle_per_host)
             .pool_idle_timeout(settings.idle_timeout)
             .redirect(Policy::none())
+            .http1_max_headers(MAX_HTTP1_HEADERS)
             .danger_accept_invalid_certs(insecure)
             .no_gzip()
             .no_deflate()

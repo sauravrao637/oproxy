@@ -3,7 +3,7 @@
 use super::{
     Ended, InFlight, PreparedUpstream, ProxyEngine, RequestBody, SharedObservers,
     clients::ClientSet, upstream_body::UpstreamBody, wire::protocol_label,
-    wire::strip_hop_by_hop_response_headers,
+    wire::strip_hop_by_hop_response_headers, wire::unknown_transfer_coding,
 };
 use crate::core::forward::BodyMode;
 use crate::middleware::{HeaderMap, ResponseContext, header_value};
@@ -102,11 +102,16 @@ impl ProxyEngine {
         let ttfb_ms = sent_at.elapsed().as_millis() as u64;
         let reply = match reply {
             Ok(reply) => reply,
-            Err(error) => return Err(self.fail(exchange, &error, ttfb_ms).await),
+            Err(error) => return Err(self.fail(exchange, explain(&error), ttfb_ms).await),
         };
         let mut headers = HeaderMap::from(reply.headers());
         let chunked = header_value(&headers, "transfer-encoding")
             .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        if let Some(coding) = unknown_transfer_coding(&headers) {
+            let cause =
+                format!("the reply has the transfer coding {coding}, which is not supported");
+            return Err(self.fail(exchange, cause, ttfb_ms).await);
+        }
         strip_hop_by_hop_response_headers(&mut headers);
         Ok(UpstreamReply {
             status: reply.status().as_u16(),
@@ -120,13 +125,7 @@ impl ProxyEngine {
     }
 
     /// Reports that the server could not be reached or broke off its reply.
-    pub(super) async fn fail(
-        &self,
-        exchange: &mut InFlight,
-        error: &reqwest::Error,
-        ttfb_ms: u64,
-    ) -> Ended {
-        let cause = explain(error);
+    pub(super) async fn fail(&self, exchange: &mut InFlight, cause: String, ttfb_ms: u64) -> Ended {
         let message = format!("Proxy error: {cause}");
         let mut response = ResponseContext {
             body: Bytes::from(message.clone()),

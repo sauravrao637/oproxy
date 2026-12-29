@@ -92,6 +92,17 @@ async fn reply(stream: &mut BufReader<TcpStream>, path: &str, taken: &AtomicUsiz
             stream.write_all(half.as_bytes()).await.ok()?;
             return None;
         }
+        "/gzip-coded" => {
+            let coded = "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+            stream.write_all(coded.as_bytes()).await.ok()?;
+        }
+        "/many-headers" => {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{}content-length: 0\r\n\r\n",
+                many_headers()
+            );
+            stream.write_all(reply.as_bytes()).await.ok()?;
+        }
         "/endless" => {
             stream.write_all(chunked.as_bytes()).await.ok()?;
             loop {
@@ -115,6 +126,11 @@ async fn reply(stream: &mut BufReader<TcpStream>, path: &str, taken: &AtomicUsiz
         _ => stream.write_all((head(2) + "ok").as_bytes()).await.ok()?,
     }
     Some(())
+}
+
+/// More than HTTP libraries take by default.
+fn many_headers() -> String {
+    (0..500).map(|n| format!("x-{n}: {n}\r\n")).collect()
 }
 
 struct Proxy {
@@ -219,6 +235,33 @@ async fn broken_replies_do_not_look_complete() {
         assert_eq!(proxy.ending().await["type"], "failed", "{path}");
         assert!(proxy.is_healthy().await);
     }
+}
+
+#[tokio::test]
+async fn messages_may_have_many_headers() {
+    let proxy = Proxy::start(json!({})).await;
+    let mut client = proxy.connect().await;
+    let head = proxy.head("GET", "/many-headers", &many_headers());
+    client.write_all(head.as_bytes()).await.unwrap();
+    let reply = read(&mut client).await.unwrap();
+    assert!(reply.start.contains("200"), "{reply:?}");
+    assert_eq!(reply.header("x-499"), Some(&b"499"[..]));
+}
+
+/// Passing such a body on without its label would corrupt it.
+#[tokio::test]
+async fn unknown_transfer_codings_are_refused() {
+    let proxy = Proxy::start(json!({})).await;
+    let mut client = proxy.request("/gzip-coded").await;
+    let reply = read(&mut client).await.unwrap();
+    assert!(reply.start.contains("502"), "{reply:?}");
+
+    let coded = "transfer-encoding: gzip, chunked\r\n";
+    let request = proxy.head("POST", "/", coded) + "0\r\n\r\n";
+    let mut client = proxy.connect().await;
+    client.write_all(request.as_bytes()).await.unwrap();
+    let reply = read(&mut client).await.unwrap();
+    assert!(reply.start.contains("501"), "{reply:?}");
 }
 
 #[tokio::test]

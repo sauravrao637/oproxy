@@ -2,7 +2,7 @@
 
 use super::{
     Ended, InFlight, ProxyEngine, SharedObservers, TerminalSessionGuard, UpstreamReply,
-    upstream_body::body_with_trailers, wire::is_live_stream,
+    send::explain, upstream_body::body_with_trailers, wire::is_live_stream,
 };
 use crate::core::decompression::SentBody;
 use crate::middleware::{HeaderMap, ResponseContext, StreamEnd, header_value};
@@ -84,7 +84,7 @@ impl ProxyEngine {
             Ok(complete) => complete,
             Err(error) => {
                 exchange.request.flow = response.flow;
-                return Err(self.fail(exchange, &error, reply.ttfb_ms).await);
+                return Err(self.fail(exchange, explain(&error), reply.ttfb_ms).await);
             }
         };
         response.body_ms = started_at.elapsed().as_millis() as u64;

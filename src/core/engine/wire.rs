@@ -86,6 +86,16 @@ pub(super) fn sanitize_forwarded_request_headers(headers: &mut crate::middleware
     headers.retain(|name, value| name != "te" || value.trim().eq_ignore_ascii_case("trailers"));
 }
 
+/// A transfer coding besides `chunked`, such as `gzip`. The body still has it, but
+/// the header that says so is about one connection and does not go further.
+pub(super) fn unknown_transfer_coding(headers: &crate::middleware::HeaderMap) -> Option<&str> {
+    headers
+        .get_all("transfer-encoding")
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("chunked"))
+}
+
 /// Strips hop-by-hop headers from an upstream response before it is replayed
 /// to the downstream client. Shared by the buffered and streaming paths.
 pub(super) fn strip_hop_by_hop_response_headers(headers: &mut crate::middleware::HeaderMap) {
