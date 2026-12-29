@@ -5,6 +5,8 @@
 mod application;
 #[path = "common/tls.rs"]
 mod tls;
+#[path = "common/tunnels.rs"]
+mod tunnels;
 
 use application::Application;
 use futures_util::{SinkExt, StreamExt};
@@ -16,15 +18,10 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use tokio_tungstenite::tungstenite;
+use tunnels::Via;
 
 /// What SOCKS5 calls "connection not allowed".
 const NOT_ALLOWED: u16 = 0x02;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Via {
-    Connect,
-    Socks5,
-}
 
 struct Proxy {
     app: Application,
@@ -66,38 +63,12 @@ impl Proxy {
 
     /// Opens a tunnel, or says how it was refused.
     async fn tunnel(&self, via: Via, port: u16) -> Result<TcpStream, u16> {
-        match via {
-            Via::Connect => {
-                let proxy = self.app.base.trim_start_matches("http://");
-                let mut stream = TcpStream::connect(proxy).await.unwrap();
-                let request = format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n");
-                stream.write_all(request.as_bytes()).await.unwrap();
-                let mut answer = Vec::new();
-                while !answer.ends_with(b"\r\n\r\n") {
-                    answer.push(stream.read_u8().await.unwrap());
-                }
-                let answer = String::from_utf8(answer).unwrap();
-                match answer.split(' ').nth(1).unwrap().parse().unwrap() {
-                    200 => Ok(stream),
-                    status => Err(status),
-                }
-            }
-            Via::Socks5 => {
-                let mut stream = TcpStream::connect(("127.0.0.1", self.socks5_port)).await;
-                let stream_ref = stream.as_mut().unwrap();
-                stream_ref.write_all(&[5, 1, 0]).await.unwrap();
-                stream_ref.read_exact(&mut [0; 2]).await.unwrap();
-                let [high, low] = port.to_be_bytes();
-                let request = [5, 1, 0, 1, 127, 0, 0, 1, high, low];
-                stream_ref.write_all(&request).await.unwrap();
-                let mut answer = [0; 10];
-                stream_ref.read_exact(&mut answer).await.unwrap();
-                match answer[1] {
-                    0 => Ok(stream.unwrap()),
-                    code => Err(code.into()),
-                }
-            }
-        }
+        let main_port = self.app.base.rsplit(':').next().unwrap();
+        let entry = match via {
+            Via::Connect => main_port.parse().unwrap(),
+            Via::Socks5 => self.socks5_port,
+        };
+        tunnels::open(via, ("127.0.0.1", entry), ("127.0.0.1", port)).await
     }
 
     /// Waits until the only session has a reply.
