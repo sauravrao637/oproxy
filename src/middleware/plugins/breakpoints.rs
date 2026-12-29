@@ -1064,13 +1064,16 @@ mod tests {
     async fn pending_queue_contains_context_until_resolved() {
         let manager = Arc::new(BreakpointManager::new());
         manager.add_rule(req_rule(r"/hold", true)).await;
-        let mw = BreakpointMiddleware::new(manager.clone(), session_manager_for_tests());
+        let sessions = session_manager_for_tests();
+        let mw = BreakpointMiddleware::new(manager.clone(), sessions.clone());
         let mut ctx = req("/hold", "payload");
 
         let task = tokio::spawn(async move { mw.on_request(&mut ctx).await });
 
         let (pending_id, held) = manager.next_held().await;
         assert!(matches!(held, BreakpointContext::Request(request) if request.uri == "/hold"));
+        sessions.flush().await;
+        assert!(sessions.get_all_sessions()[0].paused_at.is_some());
 
         manager
             .resolve_breakpoint(&pending_id, BreakpointResolution::Continue)

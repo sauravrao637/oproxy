@@ -1443,17 +1443,11 @@ def test_websocket_close(proxy_url, target_url, timeout, verbose):
     try:
         with _open_websocket_via_http_proxy(proxy_url, target_url, timeout) as sock:
             _send_ws_frame(sock, struct.pack('!H', 1000), 0x8)
-            try:
-                opcode, payload = _recv_ws_frame(sock, timeout)
-            except RuntimeError as e:
-                if "truncated WebSocket frame header" in str(e):
-                    print("[PASS] WebSocket Close")
-                    return True
-                raise
-            if opcode == 0x8:
+            opcode, payload = _recv_ws_frame(sock, timeout)
+            if opcode == 0x8 and payload[:2] == struct.pack('!H', 1000):
                 print("[PASS] WebSocket Close")
                 return True
-            print(f"[FAIL] WebSocket Close: expected close frame, got opcode={opcode} payload={payload!r}")
+            print(f"[FAIL] WebSocket Close: expected a close frame with code 1000, got opcode={opcode} payload={payload!r}")
             return False
     except Exception as e:
         print(f"[FAIL] WebSocket Close: {e}")

@@ -960,6 +960,13 @@ mod tests {
     }
 
     #[test]
+    fn ports_can_be_turned_off() {
+        for (value, expected) in [("", None), (" 0 ", None), ("1080", Some(1080))] {
+            assert_eq!(parse_optional_port("PORT", value), expected, "{value}");
+        }
+    }
+
+    #[test]
     fn oproxy_bind_host_env_var() {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);

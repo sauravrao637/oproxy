@@ -1735,6 +1735,34 @@ mod tests {
         assert_eq!(new.request.body_text(), "body");
     }
 
+    /// They count twice: once as a frame and once as an event.
+    #[tokio::test]
+    async fn web_socket_messages_count_towards_the_body_budget() {
+        let sm = SessionManager::with_body_budget(10, 30);
+        for id in ["old", "new"] {
+            sm.record_request(id.to_string(), RequestContext::default());
+        }
+        let text = |id| {
+            let frames = sm.get_session(id).unwrap().ws_frames;
+            frames.into_iter().map(|frame| frame.payload_text).collect()
+        };
+        let frame = WsFrame {
+            timestamp: Utc::now(),
+            direction: WsDirection::ClientToServer,
+            opcode: 1,
+            payload_len: 10,
+            payload_text: Some("ten bytes!".into()),
+            payload_hex: None,
+        };
+        sm.append_ws_frame("old", frame.clone());
+        sm.append_ws_frame("old", frame.clone());
+        sm.append_ws_frame("new", frame);
+        sm.flush().await;
+        let (old, new): (Vec<_>, Vec<_>) = (text("old"), text("new"));
+        assert_eq!(old, [None, None]);
+        assert_eq!(new, [Some("ten bytes!".into())]);
+    }
+
     #[tokio::test]
     async fn subscribe_fires_on_record_request() {
         let sm = SessionManager::new(10_000);
