@@ -361,13 +361,26 @@ mod tests {
         let dir = std::env::temp_dir().join("map_local_test_dir_miss");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mw = MapLocalMiddleware::new(vec![rule("dir.mock", None, dir.to_str().unwrap())]);
-        for path in ["/nonexistent.txt", "/", "/../map_local_test_dir_miss"] {
+        let outside = std::env::temp_dir().join("map_local_test_outside.txt");
+        tokio::fs::write(&outside, b"private").await.unwrap();
+        for path in ["/nonexistent.txt", "/", "/../map_local_test_outside.txt"] {
             let mut ctx = req("dir.mock", path);
             let action = mw.on_request(&mut ctx).await;
             assert_eq!(action, MiddlewareAction::StopAndReturn, "{path}");
             assert_eq!(ctx.mock_response.unwrap().status, 502, "{path}");
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
+        let _ = tokio::fs::remove_file(&outside).await;
+    }
+
+    /// Reading some of them would never end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn devices_are_not_files_to_serve() {
+        let mw = MapLocalMiddleware::new(vec![rule("h", None, "/dev/null")]);
+        let mut ctx = req("h", "/");
+        mw.on_request(&mut ctx).await;
+        assert_eq!(ctx.mock_response.unwrap().status, 502);
     }
 
     #[tokio::test]
