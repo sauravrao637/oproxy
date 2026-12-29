@@ -8,10 +8,11 @@
 //! in Vec order. If a `Block` or `Redirect` action fires it short-circuits the
 //! rest of the chain for that request.
 
+use crate::core::forward::BodyHint;
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
     HeaderMap, InterceptedResponse, Middleware, MiddlewareAction, RequestContext, ResponseContext,
-    append_header, full_body_if, header_value, path_of, remove_header, remove_query_param,
+    append_header, header_value, hint_for_rules, path_of, remove_header, remove_query_param,
     set_header, set_query_param, split_origin,
 };
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
@@ -241,14 +242,19 @@ impl Middleware for UnifiedRewriteMiddleware {
         "UnifiedRewriteMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
-        full_body_if(head, |target| match self.rules.try_read() {
-            Ok(rules) => rules
-                .iter()
-                .any(|rule| rule.enabled && rule.location.matches(target) && rule.changes_body()),
-            // They are being edited right now, so assume that one applies.
-            Err(_) => true,
-        })
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
+        // They are being edited right now, so assume that one applies.
+        let Ok(rules) = self.rules.try_read() else {
+            return BodyHint::FullBody;
+        };
+        let enabled = rules.iter().filter(|rule| rule.enabled);
+        hint_for_rules(
+            head,
+            enabled.map(|rule| {
+                let changes_request = rule.applies_to != AppliesTo::Response;
+                (&rule.location, changes_request && rule.changes_body())
+            }),
+        )
     }
 
     async fn wants_response_body(&self, head: &ResponseContext) -> bool {

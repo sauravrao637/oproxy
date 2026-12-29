@@ -1,14 +1,19 @@
 //! What oproxy knows of an exchange that is under way.
 
-use super::{TerminalSessionGuard, UpstreamReply};
-use crate::middleware::{RequestContext, ResponseContext};
+use super::{
+    TerminalSessionGuard, UpstreamReply,
+    passing_body::{PassingBody, RequestStream},
+};
+use crate::middleware::{HeaderMap, RequestContext, ResponseContext};
 use crate::session::FlowStage;
 use axum::{
-    body::Body,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use std::time::Instant;
+
+/// Tags a session whose request was too large for the rules that wanted its body.
+const REQUEST_RULES_SKIPPED: &str = "request-rules-skipped";
 
 /// One request on its way through oproxy, until its reply is complete.
 ///
@@ -31,11 +36,12 @@ pub(crate) struct InFlight {
     pub(super) started_at: Instant,
     /// Whether rules, scripts, breakpoints and mocks see this exchange.
     pub(crate) applies_rules: bool,
-    /// Whether the client may wait for a reply before it sends the rest, as in
-    /// gRPC. Neither body can be held then.
-    pub(super) takes_turns: bool,
-    /// Whether the request body is too large to hold.
-    pub(super) unread: bool,
+    /// Whether the client sent a body without saying how long it is.
+    pub(super) open_ended: bool,
+    /// What followed a held request body.
+    pub(super) trailers: HeaderMap,
+    /// Whether a rule wanted the request body, but it was too large to hold.
+    pub(super) rules_skipped: bool,
     pub(super) guard: Option<TerminalSessionGuard>,
 }
 
@@ -56,8 +62,9 @@ impl InFlight {
             request,
             started_at,
             applies_rules: true,
-            takes_turns: false,
-            unread: false,
+            open_ended: false,
+            trailers: HeaderMap::new(),
+            rules_skipped: false,
             guard: None,
         }
     }
@@ -83,6 +90,10 @@ impl InFlight {
             request_method: self.received.method.clone(),
             session_id: self.request.session_id.clone(),
             protocol_context: self.request.protocol_context.clone(),
+            tags: (self.rules_skipped)
+                .then(|| REQUEST_RULES_SKIPPED.to_string())
+                .into_iter()
+                .collect(),
             ..Default::default()
         }
     }
@@ -103,10 +114,8 @@ impl InFlight {
 pub(crate) enum RequestBody {
     /// In [`InFlight::request`], where rules can change it.
     Held,
-    /// Too large to hold, so nothing looks at it.
-    Unread(Body),
-    /// Observers watch it pass, for calls in which both sides take turns.
-    Observed(Body),
+    /// Passed on as it arrives, while observers watch.
+    Passing(PassingBody<RequestStream>),
 }
 
 /// Why an exchange ended without the server's reply.

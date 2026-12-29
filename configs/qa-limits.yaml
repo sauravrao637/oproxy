@@ -4,8 +4,8 @@
 # Standalone file — see configs/qa-admin.yaml for why fields are restated
 # here rather than assumed "inherited" from configs/default.yaml.
 #
-# Exercises: response streaming vs. buffering (stream_threshold_bytes),
-# request/response body rejection (max_body_bytes), and session-log
+# Exercises: bodies too large to keep (max_body_bytes), requests that count as
+# streams (stream_threshold_bytes), and session-log
 # eviction (max_sessions) — all reachable with small, everyday test
 # payloads instead of load-testing tools. Distinct port/storage/log so it
 # can run alongside the default instance and the other qa-*.yaml profiles:
@@ -26,6 +26,6 @@ mitm:
   root_ca_path: ./certs
 
 max_body_bytes: 65536       # 64 KB - easy to exceed with a small test payload
-stream_threshold_bytes: 8192 # 8 KB - most fixture responses will stream, not buffer
+stream_threshold_bytes: 8192 # 8 KB
 max_sessions: 20             # evicts quickly so oldest-session eviction is observable
 max_connections: 16

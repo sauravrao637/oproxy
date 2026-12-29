@@ -73,6 +73,7 @@ tracing-appender = "0.2.5"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 thiserror = "2.0.20"
 futures-util = "0.3.34"
+sync_wrapper = { version = "1", features = ["futures"] }
 base64 = "0.23.1"
 encoding_rs = "0.8.35"
 percent-encoding = "2.3"

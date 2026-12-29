@@ -13,8 +13,7 @@
    either is installed; otherwise falls back to a built-in concurrent-curl
    runner with coarser percentiles.
 3. **Soak**: sustained mixed traffic (small requests, with roughly 1 in 10
-   hitting a large response body to exercise the streaming path - see
-   `stream_threshold_bytes` in [configuration.md](configuration.md)) for a
+   hitting a large response body - see `max_body_bytes` in [configuration.md](configuration.md)) for a
    configurable duration (default 5 minutes), sampling the oproxy process's
    RSS every few seconds. Fails if RSS grows past a configurable ratio of its
    first post-warmup sample, or if any soak request fails.

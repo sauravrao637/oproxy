@@ -11,7 +11,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use crate::core::forward::encode_grpc_frame;
+use crate::core::forward::{BodyHint, encode_grpc_frame};
 use crate::middleware::plugins::breakpoints::{
     BreakpointContext, BreakpointManager, BreakpointResolution, BreakpointTier,
 };
@@ -222,13 +222,13 @@ impl Middleware for GrpcInspectorMiddleware {
         "GrpcInspectorMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
         if Self::is_grpc(head) {
-            crate::core::forward::BodyHint::StreamingInspect {
+            BodyHint::StreamingInspect {
                 granularity: crate::core::forward::Granularity::Messages,
             }
         } else {
-            crate::core::forward::BodyHint::FullBody
+            BodyHint::PASSING
         }
     }
 
@@ -1038,7 +1038,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn body_hint_is_streaming_for_grpc_non_grpc_stays_full() {
+    async fn only_grpc_is_watched_by_message() {
         use crate::core::forward::{BodyHint, Granularity};
         let sm = make_sm();
         let mw = make_mw(sm.clone());
@@ -1050,6 +1050,6 @@ mod tests {
             }
         );
         let non_grpc = make_ctx("application/json", "/api");
-        assert_eq!(mw.body_hint(&non_grpc), BodyHint::FullBody);
+        assert_eq!(mw.body_hint(&non_grpc), BodyHint::PASSING);
     }
 }

@@ -1,3 +1,4 @@
+use crate::core::forward::BodyHint;
 use crate::middleware::matcher::glob_match;
 use crate::middleware::{Middleware, MiddlewareAction, RequestContext};
 use async_trait::async_trait;
@@ -58,13 +59,8 @@ impl Middleware for CaptureFilterMiddleware {
         "CaptureFilterMiddleware"
     }
 
-    fn body_hint(
-        &self,
-        _head: &crate::middleware::RequestContext,
-    ) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
+        BodyHint::PASSING
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

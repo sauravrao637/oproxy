@@ -2,16 +2,19 @@
 
 use super::{
     Ended, InFlight, PreparedUpstream, ProxyEngine, RequestBody, SharedObservers,
-    clients::ClientSet, upstream_body::UpstreamBody, wire::has_no_body, wire::protocol_label,
+    clients::ClientSet, passing_body::PassingBody, passing_body::RequestStream,
+    passing_body::body_without_length, wire::has_no_body, wire::protocol_label,
     wire::strip_hop_by_hop_response_headers, wire::unknown_transfer_coding,
 };
 use crate::core::forward::BodyMode;
 use crate::middleware::{HeaderMap, ResponseContext, header_value};
 use crate::redaction::{loggable_error, loggable_url};
 use crate::session::{BodySizes, FlowStage, RequestFlowEvent};
-use axum::body::Body;
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use futures_util::Stream;
+use http_body::Frame;
+use http_body_util::StreamBody;
+use sync_wrapper::SyncStream;
 use tokio::time::Instant;
 use tracing::debug;
 
@@ -33,7 +36,7 @@ pub(crate) struct UpstreamReply {
     /// The length that the server announced.
     pub(super) length: Option<u64>,
     pub(super) chunked: bool,
-    pub(super) body: UpstreamBody,
+    pub(super) body: PassingBody<reqwest::Body>,
 }
 
 impl UpstreamReply {
@@ -72,28 +75,28 @@ impl ProxyEngine {
         }
 
         let held = &exchange.request.body;
-        // Bodies keep their length: without one, hyper sends them in chunks, which
-        // some servers refuse, or not at all if the method is GET or HEAD.
+        // The server gets the length if the client gave one, and else chunks. Hyper
+        // would send no body at all if the method is GET or HEAD.
         let declared = header_value(&exchange.request.headers, "content-length");
-        match (&body, declared) {
-            (RequestBody::Held, Some(_)) => {
-                request = request.header("content-length", held.len());
-            }
-            (RequestBody::Unread(_), Some(length)) => {
-                request = request.header("content-length", length);
-            }
-            _ => {}
+        if exchange.open_ended {
+            request = request.header("transfer-encoding", "chunked");
+        } else if let Some(length) = &declared {
+            request = match body {
+                RequestBody::Held => request.header("content-length", held.len()),
+                RequestBody::Passing(_) => request.header("content-length", length),
+            };
         }
         request = match body {
+            RequestBody::Held if exchange.open_ended => {
+                request.body(body_without_length(held.clone(), &exchange.trailers))
+            }
             // Any body, even an empty one, would add a length.
             RequestBody::Held if held.is_empty() => request,
             RequestBody::Held => request.body(held.clone()),
-            RequestBody::Unread(body) => {
-                request.body(reqwest::Body::wrap_stream(body.into_data_stream()))
-            }
-            RequestBody::Observed(body) => {
-                let watched = watched(body, observers.clone());
-                request.body(reqwest::Body::wrap_stream(watched))
+            RequestBody::Passing(body) => {
+                let length = declared.and_then(|length| length.trim().parse().ok());
+                let watched = SyncStream::new(watched(body, length, observers.clone()));
+                request.body(reqwest::Body::wrap(StreamBody::new(watched)))
             }
         };
 
@@ -123,7 +126,7 @@ impl ProxyEngine {
             ttfb_ms,
             length: reply.content_length(),
             chunked,
-            body: UpstreamBody::new(reply),
+            body: PassingBody::new(reply.into()),
         })
     }
 
@@ -165,9 +168,14 @@ impl ProxyEngine {
 pub(super) fn explain(error: &reqwest::Error) -> String {
     let mut chain = error.to_string();
     let mut source = std::error::Error::source(error);
+    let mut by_client = false;
     while let Some(next) = source {
         chain.push_str(&format!(": {next}"));
+        by_client |= next.is::<axum::Error>();
         source = next.source();
+    }
+    if by_client {
+        return "the client did not send all of the request body".to_string();
     }
     tracing::error!(error = %loggable_error(&chain), "Proxy error");
     classify_forward_error(error, &chain)
@@ -175,27 +183,36 @@ pub(super) fn explain(error: &reqwest::Error) -> String {
 
 /// Shows each piece of a request body to the observers before it is sent.
 fn watched(
-    body: Body,
+    mut body: PassingBody<RequestStream>,
+    length: Option<u64>,
     observers: SharedObservers,
-) -> impl Stream<Item = Result<Bytes, axum::Error>> {
-    async_stream::stream! {
-        let mut body = body.into_data_stream();
-        while let Some(chunk) = body.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    yield Err(error);
-                    continue;
-                }
-            };
+) -> impl Stream<Item = Result<Frame<Bytes>, axum::Error>> {
+    async_stream::try_stream! {
+        let mut unread = length;
+        while let Some(chunk) = body.chunk().await? {
+            unread = unread.map(|unread| unread.saturating_sub(chunk.len() as u64));
             let mut next = Some(chunk);
             for observer in observers.lock().await.iter_mut() {
                 let Some(chunk) = next.take() else { break };
                 next = observer.on_request_chunk(chunk).await;
+                // Once the server has the length it was promised, nobody asks for
+                // the end of the body.
+                if unread == Some(0) {
+                    observer.on_request_end().await;
+                }
             }
             if let Some(chunk) = next.filter(|chunk| !chunk.is_empty()) {
-                yield Ok(chunk);
+                yield Frame::data(chunk);
             }
+        }
+        if unread != Some(0) {
+            for observer in observers.lock().await.iter_mut() {
+                observer.on_request_end().await;
+            }
+        }
+        let trailers = body.into_trailers();
+        if !trailers.is_empty() {
+            yield Frame::trailers(trailers.to_http());
         }
     }
 }

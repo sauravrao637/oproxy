@@ -40,10 +40,8 @@ use tokio_rustls::TlsConnector;
 /// Requests and replies list this in `Connection`, so a proxy must drop it.
 const NAMED_BY_CONNECTION: &str = "x-this-hop";
 
-/// oproxy passes larger replies on as they arrive, without holding them.
-const STREAMED_ABOVE: usize = 1_000;
-/// oproxy does not hold larger bodies at all.
-const HELD_AT_MOST: usize = 20_000;
+/// oproxy keeps this much of a body to show it.
+const KEPT_AT_MOST: usize = 20_000;
 
 #[derive(Clone, Debug)]
 struct Exchange {
@@ -58,7 +56,7 @@ struct Exchange {
 /// The message as a proxy may pass it on. Everything else must stay the same.
 fn as_forwarded(mut message: Message) -> Message {
     // Some headers are about one connection, not about the message.
-    const PER_CONNECTION: [&str; 3] = ["connection", "proxy-connection", "transfer-encoding"];
+    const PER_CONNECTION: [&str; 2] = ["connection", "proxy-connection"];
     for (name, _) in &mut message.headers {
         name.make_ascii_lowercase();
     }
@@ -76,18 +74,11 @@ fn as_forwarded(mut message: Message) -> Message {
 
 /// Removes what oproxy may add to a message that did not have it.
 fn without_additions(mut proxied: Message, direct: &Message) -> Message {
-    let additions: [(&str, Option<&[u8]>); 2] = [
-        // oproxy knows how long a body is once it holds all of it.
-        ("content-length", None),
-        // A fault: reqwest cannot send a request without this header.
-        ("accept", Some(b"*/*")),
-    ];
-    for (name, expected) in additions {
-        if direct.header(name).is_none() {
-            proxied.headers.retain(|(known, value)| {
-                known != name || expected.is_some_and(|expected| value != expected)
-            });
-        }
+    // A fault: reqwest cannot send a request without this header.
+    if direct.header("accept").is_none() {
+        proxied
+            .headers
+            .retain(|(name, value)| name != "accept" || value != b"*/*");
     }
     proxied
 }
@@ -138,9 +129,9 @@ fn headers() -> impl Strategy<Value = Vec<(String, Vec<u8>)>> {
 fn body() -> impl Strategy<Value = (Framing, Vec<u8>)> {
     let size = prop_oneof![
         Just(0),
-        1..STREAMED_ABOVE,
-        STREAMED_ABOVE..HELD_AT_MOST,
-        HELD_AT_MOST..3 * HELD_AT_MOST,
+        1..1_000_usize,
+        1_000..KEPT_AT_MOST,
+        KEPT_AT_MOST..3 * KEPT_AT_MOST,
     ];
     let content = (size, any::<u8>()).prop_map(|(size, seed)| {
         let bytes = (0..size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed));
@@ -163,20 +154,24 @@ fn request() -> impl Strategy<Value = (Message, Framing)> {
     // A fault: reqwest changes some targets, so these have no `'` in the query
     // and no part of the path that consists of dots.
     let target = r"(/([a-zA-Z0-9_~!$&'()*+,;=:@|-]([a-zA-Z0-9._~!$&'()*+,;=:@|-]|%[0-9A-F]{2}){0,8})?){1,4}(\?([a-zA-Z0-9._~!$&()*+,;=:@/?|-]|%[0-9A-F]{2}){0,20})?";
-    (method, target, headers(), body())
-        .prop_filter(
-            "oproxy answers 413 to a body without a length that it cannot hold",
-            |(.., (framing, body))| *framing == Framing::Length || body.len() <= HELD_AT_MOST,
-        )
-        .prop_map(|(method, target, headers, (framing, body))| {
+    let trailer = option::weighted(0.2, "[a-z0-9]{1,20}");
+    (method, target, headers(), body(), trailer).prop_map(
+        |(method, target, mut headers, (framing, body), trailer)| {
+            let mut trailers = Vec::new();
+            if let (Framing::Chunked(_), Some(value)) = (framing, trailer) {
+                headers.push(("Trailer".into(), b"X-Checksum".into()));
+                trailers.push(("x-checksum".into(), value.into()));
+            }
             let start = format!("{method} {target} HTTP/1.1");
             let message = Message {
                 start,
                 headers,
                 body,
+                trailers,
             };
             (message, framing)
-        })
+        },
+    )
 }
 
 fn reply() -> impl Strategy<Value = (Message, Framing)> {
@@ -243,6 +238,7 @@ fn reply() -> impl Strategy<Value = (Message, Framing)> {
                     start,
                     headers,
                     body,
+                    trailers: Vec::new(),
                 };
                 (message, framing)
             },
@@ -415,7 +411,7 @@ fn assert_transparent(tls: bool) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (app, directory, plain, origin) = runtime.block_on(async {
         let settings = json!({
-            "max_body_bytes": HELD_AT_MOST, "stream_threshold_bytes": STREAMED_ABOVE,
+            "max_body_bytes": KEPT_AT_MOST,
         });
         let (app, directory) = Application::with_settings(settings).await;
         let origin = Origin::start(tls).await;
@@ -447,11 +443,20 @@ fn assert_transparent(tls: bool) {
                     .retain(|(name, _)| !["keep-alive", NAMED_BY_CONNECTION].contains(&&name[..]));
                 message
             });
-            for (side, [direct, proxied]) in ["request", "reply"]
+            for (side, [mut direct, proxied]) in ["request", "reply"]
                 .into_iter()
                 .zip(std::iter::zip(direct, proxied).map(|(a, b)| [a, b]))
             {
-                let proxied = without_additions(proxied, &direct);
+                let mut proxied = without_additions(proxied, &direct);
+                let name = "transfer-encoding";
+                // Instead of hanging up, oproxy ends such a body with a last chunk.
+                let ends_by_chunk = exchange.reply_framing == Framing::UntilClose;
+                // Without a body, the header is optional.
+                let is_head = exchange.request.start.starts_with("HEAD ");
+                if side == "reply" && (ends_by_chunk || is_head) {
+                    direct.headers.retain(|(known, _)| known != name);
+                    proxied.headers.retain(|(known, _)| known != name);
+                }
                 prop_assert!(
                     direct == proxied,
                     "oproxy changed the {side}\n\ndirect: {direct:?}\n\nproxied: {proxied:?}"

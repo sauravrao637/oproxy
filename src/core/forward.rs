@@ -97,12 +97,9 @@ impl ApplicationProtocol {
 
     /// What a request is once its body is known. Most GraphQL calls name JSON as their type.
     pub fn of_request(headers: &crate::middleware::HeaderMap, body: &[u8]) -> Self {
-        let announced = Self::of(headers);
-        let is_graphql = || GraphQLInspectorMiddleware::parse(&String::from_utf8_lossy(body));
-        if announced == Self::Json && is_graphql().is_some() {
-            Self::Graphql
-        } else {
-            announced
+        match GraphQLInspectorMiddleware::inspect(headers, body) {
+            Some(_) => Self::Graphql,
+            None => Self::of(headers),
         }
     }
 
@@ -242,6 +239,13 @@ pub enum BodyHint {
     FullBody,
     /// Observe the streamed body without mutating it (inspectors).
     StreamingInspect { granularity: Granularity },
+}
+
+impl BodyHint {
+    /// For plugins that look at bodies only while they pass, or not at all.
+    pub const PASSING: Self = Self::StreamingInspect {
+        granularity: Granularity::Bytes,
+    };
 }
 
 impl Default for BodyHint {

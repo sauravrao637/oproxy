@@ -1,8 +1,12 @@
-use crate::middleware::{Middleware, MiddlewareAction, RequestContext, ResponseContext};
+use crate::core::forward::BodyHint;
+use crate::middleware::{
+    BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext,
+};
 use async_trait::async_trait;
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::RwLock, time::Instant};
 
 pub struct ThrottlingMiddleware {
     pub config: Arc<RwLock<ThrottlingConfig>>,
@@ -15,19 +19,56 @@ pub struct ThrottlingConfig {
     pub enabled: bool,
 }
 
+impl ThrottlingConfig {
+    /// How long a body of this size takes, if the bandwidth is limited.
+    fn transfer_time(&self, bytes: usize) -> Option<Duration> {
+        let bytes_per_second = self.bandwidth_limit_kbps as f64 * 1024.0 / 8.0;
+        (self.enabled && bytes_per_second > 0.0)
+            .then(|| Duration::from_secs_f64(bytes as f64 / bytes_per_second))
+    }
+}
+
+/// Slows a reply that passes as it arrives.
+struct ThrottledReply {
+    config: Arc<RwLock<ThrottlingConfig>>,
+    size: usize,
+    first_chunk_at: Option<Instant>,
+}
+
+#[async_trait]
+impl BodyObserver for ThrottledReply {
+    async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
+        // Counting from the start evens out sleeps that take too long.
+        let started_at = *self.first_chunk_at.get_or_insert_with(Instant::now);
+        self.size += chunk.len();
+        let transfer_time = self.config.read().await.transfer_time(self.size);
+        if let Some(time) = transfer_time {
+            tokio::time::sleep_until(started_at + time).await;
+        }
+        Some(chunk)
+    }
+}
+
 #[async_trait]
 impl Middleware for ThrottlingMiddleware {
     fn name(&self) -> &str {
         "ThrottlingMiddleware"
     }
 
-    fn body_hint(
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
+        BodyHint::PASSING
+    }
+
+    fn stream_observer(
         &self,
-        _head: &crate::middleware::RequestContext,
-    ) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
+        _req: &RequestContext,
+        _body_limit: usize,
+    ) -> Option<Box<dyn BodyObserver>> {
+        Some(Box::new(ThrottledReply {
+            config: self.config.clone(),
+            size: 0,
+            first_chunk_at: None,
+        }))
     }
 
     async fn on_request(&self, _ctx: &mut RequestContext) -> MiddlewareAction {
@@ -39,18 +80,9 @@ impl Middleware for ThrottlingMiddleware {
     }
 
     async fn on_response(&self, ctx: &mut ResponseContext) -> MiddlewareAction {
-        let config = self.config.read().await;
-        if config.enabled && config.bandwidth_limit_kbps > 0 && !ctx.body.is_empty() {
-            // Simulate bandwidth limiting: compute how long this body would take to transfer
-            // at the configured rate, then sleep for that duration.
-            // bytes / (kbps * 1024 / 8) = bytes * 8 / (kbps * 1024) seconds
-            let body_bytes = ctx.body.len() as u64;
-            let bytes_per_sec = config.bandwidth_limit_kbps * 1024 / 8;
-            if let Some(transfer_ms) = (body_bytes * 1000).checked_div(bytes_per_sec)
-                && transfer_ms > 0
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(transfer_ms)).await;
-            }
+        let transfer_time = self.config.read().await.transfer_time(ctx.body.len());
+        if let Some(time) = transfer_time {
+            tokio::time::sleep(time).await;
         }
         MiddlewareAction::Continue
     }
@@ -167,5 +199,23 @@ mod tests {
             "bandwidth limit should delay ~1s for 1KB at 8kbps, got {}ms",
             elapsed
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passing_replies_are_as_slow_as_held_ones() {
+        let mw = ThrottlingMiddleware {
+            config: Arc::new(RwLock::new(ThrottlingConfig {
+                latency_ms: 0,
+                bandwidth_limit_kbps: 8,
+                enabled: true,
+            })),
+        };
+        let mut observer = mw.stream_observer(&req(), 0).unwrap();
+        let start = Instant::now();
+        for _ in 0..4 {
+            let chunk = Bytes::from(vec![b'a'; 512]);
+            assert_eq!(observer.on_chunk(chunk.clone()).await, Some(chunk));
+        }
+        assert_eq!(start.elapsed().as_millis(), 2_000);
     }
 }

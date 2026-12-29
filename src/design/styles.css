@@ -709,7 +709,7 @@ body.col-resizing .t tbody tr { background: inherit !important; }
 .tag-badge.ws       { color: var(--c-2xx); }
 .tag-badge.sse      { color: var(--c-3xx); }
 /* Streamed capture is informational, so use the neutral pending tone. */
-.tag-badge.streamed { color: var(--c-pending); }
+.tag-badge.cut { color: var(--c-pending); }
 
 /* Compact protocol badge used by the Sessions APP and WIRE columns. */
 .proto-badge {

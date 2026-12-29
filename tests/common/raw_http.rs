@@ -19,9 +19,13 @@ pub enum Framing {
 pub struct Message {
     /// The request line or the status line.
     pub start: String,
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: Headers,
     pub body: Vec<u8>,
+    /// Headers that follow the last chunk.
+    pub trailers: Headers,
 }
+
+pub type Headers = Vec<(String, Vec<u8>)>;
 
 impl Message {
     pub fn encode(&self, framing: Framing) -> Vec<u8> {
@@ -43,7 +47,11 @@ impl Message {
                     out.extend(format!("{:x}{extension}\r\n", chunk.len()).bytes());
                     out.extend([chunk, b"\r\n"].concat());
                 }
-                out.extend(b"0\r\n\r\n");
+                out.extend(b"0\r\n");
+                for (name, value) in &self.trailers {
+                    out.extend([name.as_bytes(), b": ", value, b"\r\n"].concat());
+                }
+                out.extend(b"\r\n");
             }
         }
         out
@@ -56,20 +64,11 @@ impl Message {
         bodiless: impl FnOnce(&str) -> bool,
     ) -> Option<Self> {
         let start = String::from_utf8(read_line(stream).await?).unwrap();
-        let mut headers = Vec::new();
-        loop {
-            let line = read_line(stream).await?;
-            if line.is_empty() {
-                break;
-            }
-            let colon = line.iter().position(|byte| *byte == b':').unwrap();
-            let name = String::from_utf8(line[..colon].to_vec()).unwrap();
-            headers.push((name, line[colon + 1..].trim_ascii().to_vec()));
-        }
         let mut message = Self {
             start,
-            headers,
+            headers: read_headers(stream).await?,
             body: Vec::new(),
+            trailers: Vec::new(),
         };
         if bodiless(&message.start) {
             return Some(message);
@@ -79,13 +78,14 @@ impl Message {
                 let size = String::from_utf8(read_line(stream).await?).unwrap();
                 let size = size.split(';').next().unwrap();
                 let size = usize::from_str_radix(size, 16).unwrap();
+                if size == 0 {
+                    message.trailers = read_headers(stream).await?;
+                    return Some(message);
+                }
                 let mut chunk = vec![0; size];
                 stream.read_exact(&mut chunk).await.ok()?;
                 message.body.extend(chunk);
                 assert_eq!(read_line(stream).await?, b"");
-                if size == 0 {
-                    return Some(message);
-                }
             }
         }
         if let Some(length) = message.header("content-length") {
@@ -105,6 +105,19 @@ impl Message {
     }
 }
 
+async fn read_headers(stream: &mut BufReader<impl AsyncRead + Unpin>) -> Option<Headers> {
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line(stream).await?;
+        if line.is_empty() {
+            return Some(headers);
+        }
+        let colon = line.iter().position(|byte| *byte == b':').unwrap();
+        let name = String::from_utf8(line[..colon].to_vec()).unwrap();
+        headers.push((name, line[colon + 1..].trim_ascii().to_vec()));
+    }
+}
+
 async fn read_line(stream: &mut BufReader<impl AsyncRead + Unpin>) -> Option<Vec<u8>> {
     let mut line = Vec::new();
     stream.read_until(b'\n', &mut line).await.ok()?;
@@ -114,7 +127,7 @@ async fn read_line(stream: &mut BufReader<impl AsyncRead + Unpin>) -> Option<Vec
 impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{}", self.start)?;
-        for (name, value) in &self.headers {
+        for (name, value) in self.headers.iter().chain(&self.trailers) {
             writeln!(f, "  {name}: {}", value.escape_ascii())?;
         }
         let shown = &self.body[..self.body.len().min(80)];

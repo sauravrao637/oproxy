@@ -2,6 +2,7 @@
 
 use super::{
     Ended, InFlight, ProxyEngine, RequestBody,
+    passing_body::{Hold, RequestStream},
     wire::{display_request_uri, infer_body_mode, protocol_label, request_scheme},
 };
 use crate::core::forward::{ApplicationProtocol, ForwardClass, ProtocolContext};
@@ -17,8 +18,8 @@ use std::time::Instant;
 use tracing::debug;
 
 impl ProxyEngine {
-    /// Reads the request, and its body if rules may need it and it is not too
-    /// large to hold.
+    /// Reads the request, and its body if a rule needs it and it is not too large
+    /// to hold.
     pub(super) async fn receive_request(
         &self,
         request: Request<Body>,
@@ -27,32 +28,25 @@ impl ProxyEngine {
         let started_at = Instant::now();
         let head = self.read_head(&request, mitm_destination);
         let mut exchange = InFlight::new(head, started_at);
-        let body = request.into_body();
-
-        exchange.takes_turns = self.takes_turns(&exchange.request).await;
-        if exchange.takes_turns {
-            return Ok((exchange, RequestBody::Observed(body)));
-        }
-        let limit = self.max_body_bytes();
+        let mut body = RequestStream::new(request.into_body());
         let declared = header_value(&exchange.request.headers, "content-length")
             .and_then(|length| length.trim().parse::<u64>().ok());
-        if declared.is_some_and(|length| length > limit as u64) {
-            exchange.unread = true;
-            return Ok((exchange, RequestBody::Unread(body)));
+        exchange.open_ended = declared.is_none() && !body.is_finished();
+
+        if !body.is_finished() && !self.wants_request_body(&exchange.request).await {
+            return Ok((exchange, RequestBody::Passing(body)));
         }
-        exchange.request.body = axum::body::to_bytes(body, limit).await.map_err(|error| {
-            if is_length_limit(&error) {
-                let message = format!(
-                    "Request body exceeds the {limit} byte limit. \
-                     Raise max_body_bytes in settings to increase it."
-                );
-                Ended::with(StatusCode::PAYLOAD_TOO_LARGE, message)
-            } else {
-                let message = format!("The request body did not arrive: {error}");
-                Ended::with(StatusCode::BAD_REQUEST, message)
-            }
-        })?;
+        let limit = self.max_body_bytes();
+        let fits = declared.is_none_or(|length| length <= limit as u64);
+        if !fits || body.hold(limit).await == Hold::TooLarge {
+            exchange.rules_skipped = true;
+            return Ok((exchange, RequestBody::Passing(body)));
+        }
         let held = &mut exchange.request;
+        (held.body, exchange.trailers) = body.collect().await.map_err(|error| {
+            let message = format!("The request body did not arrive: {error}");
+            Ended::with(StatusCode::BAD_REQUEST, message)
+        })?;
         if let Some(protocol) = &mut held.protocol_context {
             protocol.application = ApplicationProtocol::of_request(&held.headers, &held.body);
         }
@@ -119,13 +113,14 @@ impl ProxyEngine {
         head
     }
 
-    /// See [`InFlight::takes_turns`].
-    async fn takes_turns(&self, head: &RequestContext) -> bool {
+    /// Whether a rule reads or changes the body of the request with this head, or
+    /// needs it to tell whether it applies.
+    async fn wants_request_body(&self, head: &RequestContext) -> bool {
         let protocol = head.protocol_context.clone().unwrap_or_default();
         let chain = self.middleware_chain.read().await;
         let plan = chain.capability_plan(head, &protocol);
         debug!(?plan, "Forwarding capability plan decided");
-        plan.forward_class == ForwardClass::Streaming
+        plan.forward_class == ForwardClass::Buffered
     }
 }
 
@@ -139,9 +134,4 @@ fn secure_origin(uri: &axum::http::Uri) -> Option<String> {
 
 fn without_credentials(authority: &str) -> &str {
     authority.rsplit('@').next().unwrap_or(authority)
-}
-
-fn is_length_limit(error: &axum::Error) -> bool {
-    std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source())
-        .any(|e| e.is::<http_body_util::LengthLimitError>())
 }

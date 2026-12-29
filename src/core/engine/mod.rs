@@ -10,6 +10,7 @@ mod clients;
 mod dependency_tests;
 mod in_flight;
 mod own_address;
+mod passing_body;
 mod receive;
 mod recording;
 mod reply;
@@ -17,7 +18,6 @@ mod rules;
 mod send;
 mod target;
 mod tunnel_sessions;
-mod upstream_body;
 mod websocket;
 mod wire;
 
@@ -52,12 +52,7 @@ use std::{
 use tokio::sync::{Mutex, RwLock};
 use tracing::instrument;
 
-/// Default for `Config.stream_threshold_bytes` / `ProxyEngineConfig.stream_threshold_bytes`:
-/// responses larger than this (or chunked, regardless of size) are streamed
-/// rather than fully buffered. Kept as the fallback for tests and the config
-/// default function rather than a hardcoded engine-level constant. Configure it
-/// with `OPROXY_STREAM_THRESHOLD_BYTES`; see
-/// `docs/configuration.md`.
+/// The default of `Config.stream_threshold_bytes`.
 pub const DEFAULT_STREAM_THRESHOLD_BYTES: u64 = 512 * 1024; // 512 KB
 
 /// Whether `OPROXY_INSECURE_UPSTREAM` is set, disabling upstream TLS
@@ -83,9 +78,7 @@ pub struct ProxyEngine {
     pub mitm_enabled: bool,
     short_circuit_session_manager: Arc<RwLock<Option<crate::session::SharedSessionManager>>>,
     max_body_bytes: Arc<AtomicUsize>,
-    /// Responses at or below this size (and not chunked/SSE) are buffered;
-    /// larger ones are streamed straight through instead. Not currently
-    /// hot-reloadable (config/env-only), unlike `max_body_bytes`.
+    /// See `Config.stream_threshold_bytes`.
     stream_threshold_bytes: u64,
     pub(crate) own_address: OwnAddress,
     /// If set, injected as `alt-svc` on every forwarded response to advertise
@@ -134,8 +127,7 @@ pub struct ProxyEngineConfig {
     pub bind_host: String,
     pub timeout_secs: u64,
     pub max_body_bytes: usize,
-    /// Configured streaming threshold; responses above this size are relayed
-    /// without full buffering.
+    /// See `Config.stream_threshold_bytes`.
     pub stream_threshold_bytes: u64,
     pub pool_max_idle_per_host: usize,
     pub pool_idle_timeout_secs: u64,
@@ -241,8 +233,6 @@ impl ProxyEngine {
         self.max_body_bytes.store(v, Ordering::Relaxed);
     }
 
-    /// Returns the response-size threshold above which (or when chunked/SSE,
-    /// regardless of size) a response is streamed rather than buffered.
     /// See `Config.stream_threshold_bytes`.
     pub fn stream_threshold_bytes(&self) -> u64 {
         self.stream_threshold_bytes
@@ -291,8 +281,13 @@ impl ProxyEngine {
         request: Request<Body>,
         destination: Option<String>,
     ) -> Result<Response, Ended> {
-        let (mut exchange, body) = self.receive_request(request, destination).await?;
+        let (mut exchange, mut body) = self.receive_request(request, destination).await?;
         self.apply_request_rules(&mut exchange).await?;
+        if !exchange.request.body.is_empty() {
+            // A rule wrote a body of its own, for which it did not need the other.
+            body = RequestBody::Held;
+            exchange.rules_skipped = false;
+        }
         let upstream = self
             .prepare_upstream(&mut exchange, Patience::Unlimited)
             .await?;

@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
+use crate::core::forward::BodyHint;
 use crate::middleware::{
     HeaderMap, Middleware, MiddlewareAction, RequestContext, ResponseContext, apply_message_edits,
-    full_body_if,
 };
 use crate::session::{FlowRuleKind, RequestFlowEvent};
 
@@ -510,12 +510,12 @@ impl Middleware for LuaEngineMiddleware {
         "LuaEngineMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
         // Scripts have no location, so any enabled one may want the body.
-        full_body_if(head, |_| match self.scripts.try_read() {
-            Ok(scripts) => scripts.iter().any(|script| script.enabled),
-            Err(_) => true,
-        })
+        match self.scripts.try_read() {
+            Ok(scripts) if !scripts.iter().any(|script| script.enabled) => BodyHint::PASSING,
+            _ => BodyHint::FullBody,
+        }
     }
 
     async fn wants_response_body(&self, _head: &ResponseContext) -> bool {

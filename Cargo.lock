@@ -1537,6 +1537,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "similar",
+ "sync_wrapper",
  "thiserror 2.0.20",
  "time",
  "tokio",

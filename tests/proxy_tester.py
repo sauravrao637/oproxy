@@ -2081,8 +2081,8 @@ def test_limits_config(proxy_url, timeout, verbose):
 
 
 def test_limits_large_response_streamed(proxy_url, base_url, timeout, verbose):
-    """A response above stream_threshold_bytes must reach the client in full,
-    while the session record shows streamed/capped capture metadata."""
+    """A response above max_body_bytes must reach the client in full, while the
+    session keeps its beginning and says so."""
     url = make_test_url(base_url, '/large')
     expected_len = 1024 * 1024
     large_timeout = max(timeout * 6, 60)
@@ -2110,8 +2110,8 @@ def test_limits_large_response_streamed(proxy_url, base_url, timeout, verbose):
         retained = _recorded_body_bytes(response)
         tags = exchange.get('tags') or []
 
-        if 'streamed' not in tags:
-            print(f"[FAIL] Limits streamed response: missing streamed tag {tags}")
+        if 'response-cut' not in tags:
+            print(f"[FAIL] Limits streamed response: missing response-cut tag {tags}")
             return False
         if metrics.get('response_size_bytes') != expected_len:
             print(f"[FAIL] Limits streamed response: response_size_bytes={metrics.get('response_size_bytes')}")
@@ -2130,8 +2130,8 @@ def test_limits_large_response_streamed(proxy_url, base_url, timeout, verbose):
 
 
 def test_limits_large_upload_streamed(proxy_url, base_url, timeout, verbose):
-    """A request above max_body_bytes must stream through to upstream instead
-    of being rejected, with the session marked as streamed."""
+    """A request above max_body_bytes must reach the server in full, while the
+    session keeps its beginning and says so."""
     url = make_test_url(base_url, '/echo')
     payload = b'B' * (1024 * 1024)
     large_timeout = max(timeout * 6, 60)
@@ -2160,11 +2160,12 @@ def test_limits_large_upload_streamed(proxy_url, base_url, timeout, verbose):
         retained = _recorded_body_bytes(response)
         tags = exchange.get('tags') or []
 
-        if request.get('body') not in ('', None):
-            print("[FAIL] Limits streamed upload: request body was buffered despite exceeding max_body_bytes")
+        kept = _recorded_body_bytes(request)
+        if kept != payload[:max_body_bytes]:
+            print(f"[FAIL] Limits streamed upload: kept {len(kept)} bytes of the request, cap={max_body_bytes}")
             return False
-        if 'streamed' not in tags:
-            print(f"[FAIL] Limits streamed upload: missing streamed tag {tags}")
+        if 'request-cut' not in tags:
+            print(f"[FAIL] Limits streamed upload: missing request-cut tag {tags}")
             return False
         if metrics.get('response_size_bytes') != len(payload):
             print(f"[FAIL] Limits streamed upload: response_size_bytes={metrics.get('response_size_bytes')}")

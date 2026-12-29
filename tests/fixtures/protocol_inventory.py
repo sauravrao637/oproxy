@@ -38,7 +38,7 @@ PROTOCOL_CASES = {
         'HTTP/1.1 Methods',
         'HTTP/1.1 Large Upload',
         'HTTP/1.1 SSE Streaming',
-        'Internal Header Stripping',
+        'Admin Token Stays Here',
         'Concurrent Requests',
         'HTTP/1.1 Mock Rule',
         'HTTP/2 Mock Rule',

@@ -148,15 +148,12 @@ pub struct Config {
     /// Time to wait for listener tasks and accepted connections after shutdown signal.
     #[serde(default = "default_shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
-    /// Maximum request/response body buffered in memory (bytes). Default 10 MB.
+    /// How much of a body sessions keep, and how much is held for a rule that needs
+    /// it. Larger bodies still pass. Default 10 MB.
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
-    /// Responses at or below this size are buffered (so inspection/rewrite
-    /// middleware can see the full body); larger ones - and any chunked/SSE
-    /// response regardless of size - are streamed straight through instead.
-    /// Default 512 KB. Raising this lets more responses be captured/rewritten
-    /// at the cost of buffering more per exchange; see "max_body_bytes and
-    /// large request/response bodies" in docs/configuration.md.
+    /// Requests with a larger body count as streams for rules: they match the body
+    /// mode `stream_bytes`, and breakpoints hold only their head. Default 512 KB.
     #[serde(default = "default_stream_threshold_bytes")]
     pub stream_threshold_bytes: u64,
     /// Max idle connections kept per upstream host.
@@ -535,15 +532,11 @@ impl Config {
                 .push("shutdown_grace_secs is 0 - active connections are not drained".to_string());
         }
         if self.max_body_bytes == 0 {
-            warnings.push(
-                "max_body_bytes is 0 - request/response bodies will not be buffered".to_string(),
-            );
+            warnings.push("max_body_bytes is 0 - bodies are neither shown nor changed".to_string());
         }
         if self.stream_threshold_bytes == 0 {
             warnings.push(
-                "stream_threshold_bytes is 0 - every non-empty response will be streamed, so \
-                 response-mutating middleware (rewrite/mock/lua replace_body) will have no \
-                 effect on any response"
+                "stream_threshold_bytes is 0 - breakpoints cannot hold a request with its body"
                     .to_string(),
             );
         }

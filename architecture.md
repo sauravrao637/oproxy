@@ -108,7 +108,7 @@ proxy_dispatch_layer (axum middleware)                               yes      no
   ▼
 ProxyEngine::handle_request()
   │
-  ├─ 1. receive_request        read the head; hold the body up to max_body_bytes
+  ├─ 1. receive_request        read the head, and the body if a rule needs it
   ├─ 2. apply_request_rules    request middleware in insertion order; may answer itself
   ├─ 3. prepare_upstream       pick the server, apply DNS overrides, strip headers
   ├─ 4. send                   forward with reqwest
@@ -120,12 +120,11 @@ ProxyEngine::handle_request()
 A step that ends the exchange early returns `Ended`: a rule answered, or the server could not
 be reached. Compose and replay take the same steps, from `control_plane/forward.rs`.
 
-Bodies travel in one of three ways:
+Bodies travel in one of two ways, the same in both directions (`passing_body.rs`):
 
-- **Held**, up to `max_body_bytes`. Rules can change them.
-- **As they arrive**, for live streams and for large or chunked replies that no rule wants.
-  Observers keep a copy for the session.
-- **Unread**, for uploads over the limit.
+- **As they arrive**, while observers keep a copy of up to `max_body_bytes` for the session.
+- **Held** until complete, if a rule needs the body and it fits `max_body_bytes`.
+  `Middleware::body_hint` and `wants_response_body` ask for this.
 
 Compressed bodies are decoded for rules and for sessions. Unless something changed the reply,
 the client gets the bytes that the server sent.
@@ -238,8 +237,8 @@ CONNECT handling requires access to the raw TCP socket via `hyper::upgrade::on`.
 |---|---|
 | WebSocket proxying | **Implemented** — plain `ws://` proxied via TCP tunnel in `transport::websocket::handle_websocket()`; `wss://` works via CONNECT tunnel |
 | Brotli decompression | **Implemented** — `Content-Encoding: br` decoded using `brotli` crate alongside gzip/deflate |
-| Response streaming | **Implemented** — live, chunked and large (`stream_threshold_bytes`) responses pass as they arrive, unless a rule needs the whole body |
-| Exact pass-through | Partial — reqwest adds `accept: */*` when a request has none, and normalises URLs (`'` in a query, dot segments). The client hears `100 Continue` from oproxy, not from the server. HTTP/1 messages may have 1,024 headers. Bodies with a transfer coding besides `chunked` are refused, as nothing would tell the receiver about it. `tests/test_transparency.rs` holds everything else |
+| Body streaming | **Implemented** — bodies pass as they arrive in both directions, unless a rule needs the whole body |
+| Exact pass-through | Partial — [docs/transparency.md](docs/transparency.md) lists what still differs. `tests/test_transparency.rs` holds everything else |
 | Plain HTTP inside CONNECT | **Implemented** — read like any other request while MITM is on, and passed on unread while it is off. Node.js `fetch` sends `http://` URLs this way when it uses a proxy |
 | Binary body in middleware | **Implemented** — rewrite rules and Lua scripts work on the bytes, so the rest of a binary body stays as it is |
 | Async file I/O | **Implemented** — `save_to_file` / `load_from_file` use `tokio::fs` |

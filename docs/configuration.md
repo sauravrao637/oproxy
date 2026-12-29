@@ -121,44 +121,29 @@ available there).
 - On shutdown, requests in progress get `shutdown_grace_secs` to finish. Live streams and
   tunnels that oproxy does not decrypt close at once. A second Ctrl+C stops without waiting.
 
-### `max_body_bytes` and large request/response bodies
+### `max_body_bytes` and large bodies
 
-`max_body_bytes` caps how much of a single request or response body is
-*buffered in memory* for inspection/rewrite - it does not cap what's actually
-forwarded:
+Bodies pass on as they arrive, in both directions, and the session keeps a copy.
+`max_body_bytes` limits that copy, never the traffic: a body of 18 MB reaches the other side in
+full, and the session shows its first 10 MB. Such a session has a **CUT** badge and the tag
+`request-cut` or `response-cut`.
 
-- A **request** whose `Content-Length` is already known and exceeds
-  `max_body_bytes` is streamed straight through to the upstream server
-  unbuffered, instead of being rejected. A chunked request (no
-  `Content-Length`) that only turns out to be large mid-upload is still
-  buffered up to the cap and rejected with `413` if it's exceeded - only the
-  known-length case is streamed today.
-- A **response** that is `text/event-stream`, chunked, or larger than
-  `stream_threshold_bytes` (default 512 KB, `OPROXY_STREAM_THRESHOLD_BYTES`)
-  is always streamed straight through to the client unbuffered, regardless of
-  `max_body_bytes` (the streamed body is separately teed into a capped copy
-  for the recorded session, bounded by `max_body_bytes`). Chunked/SSE
-  responses stream unconditionally regardless of this threshold; it only
-  controls the size cutoff for responses that declare a `Content-Length`.
+oproxy waits for a complete body only if something you set up needs it:
 
-Changing the body of a response needs all of it. oproxy therefore holds back a chunked or
-large response when a matching rewrite rule replaces its body, a matching response
-breakpoint edits it, or an enabled Lua script mentions `response`. The client then gets it
-once it is complete. Other responses still stream.
+- a matching rewrite rule replaces text in it;
+- a matching breakpoint lets you edit it;
+- a Lua script is enabled. Replies are held only if a script mentions `response`;
+- a matching mock or Map Local rule answers instead of the server;
+- a rule is for GraphQL and a JSON request may be a GraphQL call.
 
-Two kinds of response are never held, so body rules do not apply to them:
+It then passes the body on once it is complete. That is impossible for bodies larger than
+`max_body_bytes`, live streams such as `text/event-stream` and newline-delimited JSON, and
+replies that break off. They pass unchanged, and their session has the tag
+`request-rules-skipped` or `body-rules-skipped`. Changes to headers and the status still apply.
+Raise `max_body_bytes` to change larger bodies. A compressed reply counts by its unpacked size.
 
-- those larger than `max_body_bytes`. Raise it to change them;
-- live streams such as `text/event-stream` and newline-delimited JSON, which may never end.
-
-A compressed response counts by its unpacked size, and is passed on still compressed when
-that is over the limit.
-
-They reach the client unchanged, and their session is tagged `body-rules-skipped`. Header
-and status changes apply to every response.
-
-A request whose `Content-Length` exceeds `max_body_bytes` is not held either, so rules
-cannot change its body. Its session is tagged `streamed`.
+Breakpoints hold only the head of requests that are chunked or larger than
+`stream_threshold_bytes`. Rules can match these by the body mode `stream_bytes`.
 
 ### `advertised_host` and the setup wizard in containers
 

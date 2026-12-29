@@ -722,11 +722,11 @@ pub enum MiddlewareAction {
 
 /// Per-stream observer created by a plugin to inspect a streamed exchange
 /// without buffering. Created by [`Middleware::stream_observer`] and driven by
-/// `forward_stream` in the engine in four stages:
+/// the engine in stages:
 ///
 /// 1. [`on_request_chunk`] — zero or more calls as request body bytes are
 ///    forwarded upstream (before the upstream response arrives). Observers may
-///    pass through, replace, or drop a chunk.
+///    pass through, replace, or drop a chunk. [`on_request_end`] follows the last.
 /// 2. [`on_response_head`] — once, after the upstream response head arrives
 ///    and the response middleware chain has run.
 /// 3. [`on_chunk`] — zero or more calls as response body bytes arrive.
@@ -742,6 +742,9 @@ pub trait BodyObserver: Send + 'static {
     async fn on_request_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
         Some(chunk)
     }
+    /// Called once the whole request body has arrived. A server may reply, or a
+    /// client leave, before that.
+    async fn on_request_end(&mut self) {}
     /// Called once after the upstream response head is received and the
     /// response middleware chain has run. Lets observers capture response
     /// metadata (status, headers, protocol, timing) before body chunks arrive.
@@ -753,7 +756,7 @@ pub trait BodyObserver: Send + 'static {
     /// Called once after the last chunk. The observer is responsible for any
     /// deferred recording or side-effects (e.g. persisting metrics). A client
     /// that hangs up drops the observer without this call.
-    async fn finish(self: Box<Self>, end: &StreamEnd<'_>);
+    async fn finish(self: Box<Self>, _end: &StreamEnd<'_>) {}
 }
 
 /// How a streamed response ended.
@@ -763,22 +766,25 @@ pub struct StreamEnd<'a> {
     pub error: Option<String>,
 }
 
-/// The body hint of a plugin that can change bodies.
+/// The body hint of a plugin that has `rules` for certain locations, given with
+/// whether they read or change the body.
 ///
-/// A gRPC call may be a conversation in which the server answers one message
-/// before the client sends the next, so waiting for its whole body can hang it.
-/// Do that only if a rule `needs` the body of this request.
-pub(crate) fn full_body_if(
+/// Waiting for a body hides from the server and the client what the other does
+/// meanwhile, and hangs those that take turns. So this asks for it only if one of
+/// the rules needs it.
+pub(crate) fn hint_for_rules<'a>(
     head: &RequestContext,
-    needs: impl FnOnce(&matcher::MatchTarget) -> bool,
+    rules: impl IntoIterator<Item = (&'a matcher::Location, bool)>,
 ) -> crate::core::forward::BodyHint {
-    use crate::core::forward::{BodyHint, Granularity};
-    if is_grpc(&head.headers) && !needs(&matcher::MatchTarget::from_request(head)) {
-        BodyHint::StreamingInspect {
-            granularity: Granularity::Messages,
-        }
-    } else {
+    use crate::core::forward::BodyHint;
+    let target = matcher::MatchTarget::from_request(head);
+    let mut rules = rules.into_iter();
+    if rules.any(|(location, reads_body)| {
+        (reads_body && location.matches(&target)) || location.awaits_body(&target)
+    }) {
         BodyHint::FullBody
+    } else {
+        BodyHint::PASSING
     }
 }
 

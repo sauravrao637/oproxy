@@ -12,9 +12,10 @@
 //! When a base path is configured, relative paths are resolved from it;
 //! absolute paths work as before for backward compatibility.
 
+use crate::core::forward::BodyHint;
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
-    InterceptedResponse, Middleware, MiddlewareAction, RequestContext, full_body_if,
+    InterceptedResponse, Middleware, MiddlewareAction, RequestContext, hint_for_rules,
 };
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 use async_trait::async_trait;
@@ -208,14 +209,14 @@ impl Middleware for MapLocalMiddleware {
         "MapLocalMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
-        full_body_if(head, |target| match self.rules.try_read() {
-            Ok(rules) => rules
-                .iter()
-                .any(|rule| rule.enabled && rule.location.matches(target)),
-            // They are being edited right now, so assume that one applies.
-            Err(_) => true,
-        })
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
+        // They are being edited right now, so assume that one applies.
+        let Ok(rules) = self.rules.try_read() else {
+            return BodyHint::FullBody;
+        };
+        let enabled = rules.iter().filter(|rule| rule.enabled);
+        // The body goes nowhere else, so the session is all that shows it.
+        hint_for_rules(head, enabled.map(|rule| (&rule.location, true)))
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

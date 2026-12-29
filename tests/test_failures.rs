@@ -234,9 +234,7 @@ async fn broken_replies_do_not_look_complete() {
     for path in ["/cut", "/cut-chunked", "/cut-large"] {
         let proxy = Proxy::start(json!({})).await;
         let mut client = proxy.request(path).await;
-        if let Some(reply) = read(&mut client).await {
-            assert!(reply.start.contains("502"), "{path}: {reply:?}");
-        }
+        assert_eq!(read(&mut client).await, None, "{path}");
         assert_eq!(proxy.ending().await["type"], "failed", "{path}");
         assert!(proxy.is_healthy().await);
     }

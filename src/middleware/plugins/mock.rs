@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use crate::core::forward::encode_grpc_frame;
+use crate::core::forward::{BodyHint, encode_grpc_frame};
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
-    HeaderMap, InterceptedResponse, Middleware, MiddlewareAction, RequestContext, full_body_if,
+    HeaderMap, InterceptedResponse, Middleware, MiddlewareAction, RequestContext, hint_for_rules,
 };
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 use bytes::Bytes;
@@ -176,14 +176,14 @@ impl Middleware for MockMiddleware {
         "MockMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
-        full_body_if(head, |target| match self.rules.try_read() {
-            Ok(rules) => rules
-                .iter()
-                .any(|rule| rule.enabled && rule.location.matches(target)),
-            // They are being edited right now, so assume that one applies.
-            Err(_) => true,
-        })
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
+        // They are being edited right now, so assume that one applies.
+        let Ok(rules) = self.rules.try_read() else {
+            return BodyHint::FullBody;
+        };
+        let enabled = rules.iter().filter(|rule| rule.enabled);
+        // The body goes nowhere else, so the session is all that shows it.
+        hint_for_rules(head, enabled.map(|rule| (&rule.location, true)))
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

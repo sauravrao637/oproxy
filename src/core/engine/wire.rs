@@ -111,13 +111,11 @@ pub(super) fn strip_hop_by_hop_response_headers(headers: &mut crate::middleware:
 /// Removes what concerns a single connection: the standard headers, and those
 /// that `Connection` names.
 fn remove_connection_headers(headers: &mut crate::middleware::HeaderMap) {
-    const STANDARD: [&str; 7] = [
+    const STANDARD: [&str; 5] = [
         "connection",
         "keep-alive",
         "proxy-connection",
         "transfer-encoding",
-        "trailer",
-        "trailers",
         "upgrade",
     ];
     let named: Vec<String> = headers

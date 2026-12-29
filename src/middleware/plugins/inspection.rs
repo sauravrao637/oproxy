@@ -1,9 +1,9 @@
-use crate::core::{decompression::SentBody, engine::end_of_response};
+use crate::core::{decompression::SentBody, engine::end_of_response, forward::BodyHint};
 use crate::middleware::{
-    BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext, StreamEnd, is_grpc,
+    BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext, StreamEnd,
 };
 use crate::security::ADMIN_TOKEN_HEADER;
-use crate::session::{BodySizes, SharedSessionManager};
+use crate::session::{BodySizes, RESPONSE_CUT, SharedSessionManager};
 use async_trait::async_trait;
 use bytes::Bytes;
 use uuid::Uuid;
@@ -40,10 +40,8 @@ impl Middleware for InspectionMiddleware {
         self.label
     }
 
-    fn body_hint(&self, _head: &RequestContext) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
+        BodyHint::PASSING
     }
 
     fn stream_observer(
@@ -58,13 +56,10 @@ impl Middleware for InspectionMiddleware {
         Some(Box::new(InspectionObserver {
             session_manager: self.session_manager.clone(),
             session_id,
-            res_ctx: None,
-            start: None,
-            byte_count: 0,
-            retained: Vec::new(),
-            request: Vec::new(),
-            request_byte_count: 0,
-            body_limit,
+            request: Some(Copy::new(body_limit)),
+            request_size: None,
+            head: None,
+            response: Copy::new(body_limit),
         }))
     }
 
@@ -116,87 +111,108 @@ impl Middleware for InspectionMiddleware {
     }
 }
 
-/// Per-stream observer that records an exchange after the response body has
-/// been fully streamed. Created by [`InspectionMiddleware::stream_observer`].
+/// The part of a passing body that the session keeps.
+struct Copy {
+    kept: Vec<u8>,
+    limit: usize,
+    /// How much has passed, kept or not.
+    size: usize,
+}
+
+impl Copy {
+    fn new(limit: usize) -> Self {
+        Self {
+            kept: Vec::new(),
+            limit,
+            size: 0,
+        }
+    }
+
+    fn add(&mut self, chunk: &[u8]) {
+        let room = self.limit.saturating_sub(self.kept.len());
+        self.kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        self.size += chunk.len();
+    }
+
+    fn is_cut(&self) -> bool {
+        self.size > self.kept.len()
+    }
+}
+
+/// Records an exchange whose bodies pass as they arrive.
 struct InspectionObserver {
     session_manager: SharedSessionManager,
     session_id: String,
-    /// Set in `on_response_head` once the upstream response head is available.
-    res_ctx: Option<ResponseContext>,
-    start: Option<std::time::Instant>,
-    byte_count: u64,
-    /// Body bytes retained so far for the session record. Bounded by
-    /// `body_limit`; the client still receives every byte
-    /// regardless (this only caps what's kept in memory for the log).
-    retained: Vec<u8>,
-    /// The same for the request, saved when the exchange ends for any reason.
-    request: Vec<u8>,
-    request_byte_count: u64,
-    body_limit: usize,
+    /// Until it is recorded.
+    request: Option<Copy>,
+    request_size: Option<usize>,
+    /// The head of the reply, and when the exchange started.
+    head: Option<(ResponseContext, std::time::Instant)>,
+    response: Copy,
 }
 
-fn retain(kept: &mut Vec<u8>, chunk: &[u8], limit: usize) {
-    let room = limit.saturating_sub(kept.len());
-    kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
+impl InspectionObserver {
+    fn record_request(&mut self) {
+        // Nothing passes if the engine held the body, and it has recorded that.
+        if let Some(copy) = self.request.take().filter(|copy| copy.size > 0) {
+            self.request_size = Some(copy.size);
+            self.session_manager
+                .record_request_body(&self.session_id, copy.kept.into(), copy.size);
+        }
+    }
 }
 
 impl Drop for InspectionObserver {
     fn drop(&mut self) {
-        let body = std::mem::take(&mut self.request);
-        if !body.is_empty() {
-            self.session_manager
-                .record_request_body(&self.session_id, body.into());
-        }
+        self.record_request();
     }
 }
 
 #[async_trait]
 impl BodyObserver for InspectionObserver {
     async fn on_request_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
-        self.request_byte_count += chunk.len() as u64;
-        retain(&mut self.request, &chunk, self.body_limit);
+        if let Some(copy) = &mut self.request {
+            copy.add(&chunk);
+        }
         Some(chunk)
     }
 
+    async fn on_request_end(&mut self) {
+        self.record_request();
+    }
+
     async fn on_response_head(&mut self, res: &ResponseContext, start: std::time::Instant) {
-        self.res_ctx = Some(res.clone());
-        self.start = Some(start);
+        self.head = Some((res.clone(), start));
     }
 
     async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
-        self.byte_count += chunk.len() as u64;
-        retain(&mut self.retained, &chunk, self.body_limit);
+        self.response.add(&chunk);
         Some(chunk)
     }
 
     async fn finish(mut self: Box<Self>, end: &StreamEnd<'_>) {
-        let Some(mut res_ctx) = self.res_ctx.take() else {
+        let Some((mut response, start)) = self.head.take() else {
             return;
         };
-        let start = self.start.unwrap_or_else(std::time::Instant::now);
+        self.record_request();
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        res_ctx.body_ms = elapsed_ms.saturating_sub(res_ctx.ttfb_ms);
-        res_ctx.body = Bytes::from(std::mem::take(&mut self.retained));
-        res_ctx.push_flow(end_of_response(&end.error, res_ctx.status, start));
-        let request_seen = self.request_byte_count as usize;
-        let response_seen = self.byte_count as usize;
-        let mut response_size = response_seen;
-        if response_seen == res_ctx.body.len() {
-            // The tag warns that the capture is partial and that rules could not act
-            // on it. Neither holds for a complete gRPC call.
-            if is_grpc(&res_ctx.headers) && request_seen == self.request.len() {
-                res_ctx.tags.retain(|tag| tag != "streamed");
-            }
+        response.body_ms = elapsed_ms.saturating_sub(response.ttfb_ms);
+        response.push_flow(end_of_response(&end.error, response.status, start));
+        let mut size = self.response.size;
+        let is_cut = self.response.is_cut();
+        response.body = std::mem::take(&mut self.response.kept).into();
+        if is_cut {
+            response.tags.push(RESPONSE_CUT.to_string());
+        } else {
             // People want to read the body; the client got it as the server sent it.
-            SentBody::decode(&mut res_ctx, self.body_limit);
-            response_size = res_ctx.body.len();
+            SentBody::decode(&mut response, self.response.limit);
+            size = response.body.len();
         }
         let sizes = BodySizes {
-            // Otherwise the engine held the body, and has recorded it.
-            request: (request_seen > 0).then_some(request_seen),
-            response: Some(response_size),
+            request: self.request_size,
+            response: Some(size),
         };
-        self.session_manager.finish_exchange(res_ctx, sizes).await;
+        self.session_manager.finish_exchange(response, sizes).await;
     }
 }
 

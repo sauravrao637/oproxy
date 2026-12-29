@@ -404,13 +404,18 @@ mod tests {
         }
         let nonce = format!("quic-response-{}", uuid::Uuid::new_v4());
         let payload = nonce.clone();
-        let upstream = Router::new().route(
-            "/nonce",
-            axum::routing::get(move || {
-                let payload = payload.clone();
-                async move { (StatusCode::CREATED, payload) }
-            }),
-        );
+        let upstream = Router::new()
+            .route(
+                "/nonce",
+                axum::routing::get(move || {
+                    let payload = payload.clone();
+                    async move { (StatusCode::CREATED, payload) }
+                }),
+            )
+            .route(
+                "/echo",
+                axum::routing::post(|request: Request<Body>| async { request.into_body() }),
+            );
         let origin_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin_addr = origin_socket.local_addr().unwrap();
         let origin =
@@ -496,6 +501,20 @@ mod tests {
                 serde_json::to_value(restored.get_all_sessions()).unwrap(),
                 serde_json::to_value(captured).unwrap()
             );
+            // The server answers what has arrived while the client still sends.
+            let request = Request::post(format!("http://{origin_addr}/echo"));
+            let mut stream = sender
+                .send_request(request.body(()).unwrap())
+                .await
+                .unwrap();
+            stream.recv_response().await.unwrap();
+            for turn in ["one", "two"] {
+                stream.send_data(Bytes::from(turn)).await.unwrap();
+                let mut echo = stream.recv_data().await.unwrap().unwrap();
+                assert_eq!(echo.copy_to_bytes(echo.remaining()), turn);
+            }
+            stream.finish().await.unwrap();
+            assert!(stream.recv_data().await.unwrap().is_none());
             drop(stream);
             drop(sender);
             connection.close(0u32.into(), b"test complete");
@@ -630,10 +649,8 @@ mod tests {
         ));
     }
 
-    /// Chunked upstream responses must be relayed unchanged, recorded with the
-    /// transferred size, and tagged as streamed.
     #[tokio::test]
-    async fn streamed_chunked_response_is_recorded_with_body_and_tag() {
+    async fn chunked_replies_are_recorded_with_body_and_size() {
         use axum::routing::get;
         use bytes::Bytes;
 
@@ -710,11 +727,7 @@ mod tests {
             metrics.response_size_bytes, 11,
             "response size must reflect the real transfer size"
         );
-        assert!(
-            exchange.tags.iter().any(|t| t == "streamed"),
-            "streamed responses must be tagged so the body-mutating-middleware \
-no-op is visible instead of silent"
-        );
+        assert!(exchange.tags.is_empty(), "{:?}", exchange.tags);
     }
 
     #[tokio::test]

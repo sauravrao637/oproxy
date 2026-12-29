@@ -50,7 +50,7 @@ hyper accept loop (main.rs)
   └─ all other requests → proxy_dispatch_layer (axum middleware)
        ├─ Host == localhost → axum router (management UI / API)
        └─ else → ProxyEngine::handle_request()
-            1. receive_request        read the head; hold the body up to max_body_bytes
+            1. receive_request        read the head, and the body if a rule needs it
             2. apply_request_rules    request middleware in insertion order; may answer itself
             3. prepare_upstream       pick the server, apply DNS overrides, strip headers
             4. send                   forward with reqwest
@@ -105,8 +105,8 @@ in-memory fields** on `RequestContext` / `ResponseContext` (all `#[serde(skip)]`
 they never serialise into recordings/exports and can never leak to the upstream
 server). This replaces the former `x-oproxy-*` pseudo-header protocol — there is no
 JSON-in-header encoding, no base64 round-trip for binary mock bodies, and a client
-can no longer spoof these by sending matching headers (the engine defensively strips
-any client-supplied `x-oproxy-*` request header before forwarding).
+can no longer spoof these by sending matching headers. Of the client's headers, only the
+admin token is kept from the server.
 
 | Field | Set by | Read by | Purpose |
 |---|---|---|---|

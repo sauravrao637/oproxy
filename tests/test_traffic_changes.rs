@@ -601,33 +601,17 @@ async fn replies_too_large_to_change_are_passed_on_and_marked() {
         let reply = proxy.send(Sender::Client, &url).await;
         assert!(reply.body == "old reply".repeat(LARGE), "{path}");
         let session = proxy.session().await;
-        assert_eq!(session["tags"], json!(["streamed", "body-rules-skipped"]));
+        assert_eq!(
+            session["tags"],
+            json!(["body-rules-skipped", "response-cut"])
+        );
         proxy.clear(list).await;
 
         // Without a rule there is nothing to mention.
         proxy.send(Sender::Client, &url).await;
-        assert_eq!(proxy.session().await["tags"], json!(["streamed"]));
+        assert_eq!(proxy.session().await["tags"], json!(["response-cut"]));
         proxy.clear(list).await;
     }
-}
-
-/// Nothing looks at an upload that is too large to hold, but its session must
-/// still tell how large it was.
-#[tokio::test]
-async fn uploads_too_large_to_hold_are_marked_with_their_size() {
-    const SIZE: usize = 200_000;
-    let proxy = Proxy::start().await;
-    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/upload", origin.local_addr().unwrap());
-    let count = |body: axum::body::Bytes| async move { body.len().to_string() };
-    let app = Router::new().route("/upload", axum::routing::post(count));
-    tokio::spawn(async move { axum::serve(origin, app).await });
-
-    let reply = proxy.client.post(&url).body("x".repeat(SIZE)).send().await;
-    assert_eq!(reply.unwrap().text().await.unwrap(), SIZE.to_string());
-    let session = proxy.session().await;
-    assert_eq!(session["tags"], json!(["streamed"]));
-    assert_eq!(session["metrics"]["request_size_bytes"], json!(SIZE));
 }
 
 /// A replay repeats what was sent, so rules must not change it a second time.
