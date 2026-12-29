@@ -1072,6 +1072,7 @@ body.col-resizing .t tbody tr { background: inherit !important; }
   max-height: 480px;
   overflow: auto;
 }
+.code-body.wraps { padding-left: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .code-body .ln {
   flex-shrink: 0;
   text-align: right;

@@ -26,7 +26,10 @@ and compares what arrives. This page lists all known differences.
 - The text after a status code is the standard one. `103 Early Hints` is dropped, and a `304`
   loses its `Content-Length`.
 - oproxy answers `Expect: 100-continue` itself.
-- Trailers of an HTTP/1 request pass only if the `Trailer` header announces them.
+- Trailers of an HTTP/1 request pass only if the `Trailer` header announces them, and those of a
+  reply only if the client sent `TE: trailers`, as the standard asks.
+- Replies with a folded header or a space before its colon, both forbidden today, become a `502`.
+- Upgrades to other protocols than WebSocket do not work.
 - WebSocket messages pass without compression, and fragments are joined.
 
 ## Limits

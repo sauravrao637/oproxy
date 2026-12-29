@@ -67,6 +67,19 @@ test.describe('Everyday use', () => {
     await expect(page.locator('.detail-panel')).not.toContainText('only the beginning is shown');
   });
 
+  test('a very long line is painted', async ({ page, request }) => {
+    const session = sampleSession({ id: 'long', uri: 'http://h.example.com/long', responseBody: 'A'.repeat(3_000_000) });
+    await request.post('/admin/sessions/import', { data: { sessions: [session], merge: false } });
+    await page.reload();
+    await page.locator('tbody tr', { hasText: '/long' }).click();
+    await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
+    // Browsers paint nothing of it unless it wraps.
+    const code = page.locator('.code-body');
+    await expect(code).toBeVisible();
+    expect(await code.evaluate(e => e.scrollWidth - e.clientWidth)).toBeLessThan(10);
+    expect(await code.evaluate(e => e.scrollHeight)).toBeGreaterThan(10_000);
+  });
+
   test('a selection does not outlive its sessions', async ({ page, request }) => {
     await page.locator('tbody tr').first().getByRole('checkbox').check();
     await expect(page.locator('.bulk-bar')).toContainText('1 selected');

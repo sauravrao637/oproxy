@@ -73,10 +73,14 @@ function syntaxJson(value, indent = 0) {
   return <span>{String(value)}</span>;
 }
 
+// Browsers paint nothing of a line that is a few million characters long.
+const LONGEST_LINE = 1_000_000;
+
 function CodeBlock({ title, lang, content }) {
   const isObj = content && typeof content === 'object';
   const text = isObj ? JSON.stringify(content, null, 2) : (content || '');
   const lines = text.split('\n');
+  const wraps = !isObj && lines.some(line => line.length > LONGEST_LINE);
   const copy = () => copyText(text);
   const download = () => downloadText(text, `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'body'}.txt`, lang || 'text/plain');
   return (
@@ -92,10 +96,12 @@ function CodeBlock({ title, lang, content }) {
           <button className="copy-btn" onClick={download} aria-label={`Download ${title}`}><Icon name="download" size={11} stroke={1.8} /></button>
         </div>
       </div>
-      <div className="code-body">
-        <div className="ln">
-          {lines.map((_, i) => <div key={i}>{i + 1}</div>)}
-        </div>
+      <div className={wraps ? 'code-body wraps' : 'code-body'}>
+        {!wraps && (
+          <div className="ln">
+            {lines.map((_, i) => <div key={i}>{i + 1}</div>)}
+          </div>
+        )}
         <div className="src">
           {isObj ? syntaxJson(content) : text}
         </div>
