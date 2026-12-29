@@ -2,7 +2,7 @@
 
 use super::{certified_for, insecure_upstream_enabled};
 use reqwest::{Client, ClientBuilder, redirect::Policy};
-use std::{collections::HashMap, net::IpAddr, time::Duration};
+use std::{borrow::Cow, collections::HashMap, net::IpAddr, time::Duration};
 
 #[derive(Clone)]
 pub(crate) struct ClientSet {
@@ -98,8 +98,10 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
                 let Some(proxy) = upstream_proxy else {
                     return builder;
                 };
-                let checked = check_upstream_proxy(proxy);
-                match checked.and_then(|()| reqwest::Proxy::all(proxy).map_err(|e| e.to_string())) {
+                let proxy = with_scheme(proxy);
+                let checked = check_upstream_proxy(&proxy);
+                match checked.and_then(|()| reqwest::Proxy::all(&*proxy).map_err(|e| e.to_string()))
+                {
                     Ok(proxy) => builder.proxy(proxy),
                     Err(error) => {
                         tracing::error!("Sending requests without an upstream proxy: {error}");
@@ -142,6 +144,15 @@ fn finish(builder: ClientBuilder) -> Client {
         );
         Client::new()
     })
+}
+
+/// Configurations may name a proxy as `proxy.test:3128`, which older versions also saved.
+fn with_scheme(proxy: &str) -> Cow<'_, str> {
+    if proxy.contains("://") {
+        proxy.into()
+    } else {
+        format!("http://{proxy}").into()
+    }
 }
 
 /// Accepts what the HTTP client can use as an upstream proxy.
