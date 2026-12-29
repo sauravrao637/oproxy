@@ -9,6 +9,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::Incoming;
 use hyper::{Request, Response};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio_tungstenite::{
     WebSocketStream,
@@ -435,8 +436,15 @@ async fn relay_ws(
             }
         }
     }
-    let _ = client.close(None).await;
-    let _ = upstream.close(None).await;
+    end(client).await;
+    end(upstream).await;
+}
+
+/// Closes a WebSocket, or answers its peer, which may have closed it first.
+async fn end<S: AsyncRead + AsyncWrite + Unpin>(mut socket: WebSocketStream<S>) {
+    if socket.close(None).await.is_err() {
+        let _ = socket.flush().await;
+    }
 }
 
 async fn maybe_pause_frame(

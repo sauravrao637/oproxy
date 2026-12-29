@@ -311,6 +311,41 @@ async fn websockets_in_a_tunnel_show_their_messages() {
     assert_eq!(reply["frames"][0]["payload"], "hello", "{reply:#}");
 }
 
+/// Whoever closes first waits for an answer. Browsers call the end unclean without it.
+#[tokio::test]
+async fn both_sides_of_a_websocket_see_it_close() {
+    let close = |code: u16| {
+        let (code, reason) = (code.into(), "done".into());
+        tungstenite::Message::Close(Some(tungstenite::protocol::CloseFrame { code, reason }))
+    };
+    let (answered, mut answer) = tokio::sync::mpsc::unbounded_channel();
+    let port = server(move |stream| {
+        let answered = answered.clone();
+        async move {
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(tungstenite::Message::Text(_))) = socket.next().await {
+                socket.send(close(4002)).await.unwrap();
+            }
+            answered.send(socket.next().await).unwrap();
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let url = format!("ws://127.0.0.1:{port}/");
+
+    let stream = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
+    socket.send(close(4001)).await.unwrap();
+    assert_eq!(socket.next().await.unwrap().unwrap(), close(4001));
+    assert!(!matches!(answer.recv().await.unwrap(), Some(Err(_))));
+
+    let stream = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
+    socket.send("close, please".into()).await.unwrap();
+    assert_eq!(socket.next().await.unwrap().unwrap(), close(4002));
+    assert_eq!(answer.recv().await.unwrap().unwrap().unwrap(), close(4002));
+}
+
 /// Larger than the WebSocket library takes by default.
 #[tokio::test]
 async fn websocket_messages_may_be_large() {
