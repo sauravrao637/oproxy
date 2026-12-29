@@ -401,3 +401,49 @@ mod shutdown {
         assert!(proxy.ended().await < Duration::from_secs(5));
     }
 }
+
+/// Rules may change what a client hears of a failure, and the session must agree.
+#[tokio::test]
+async fn failures_are_recorded_as_the_client_got_them() {
+    let (app, directory) = Application::with_settings(json!({})).await;
+    let rule = json!({
+        "name": "teapot", "applies_to": "response", "location": {"mode": "glob"},
+        "actions": [{"type": "set_status", "code": 418}],
+    });
+    let rules = format!("{}/admin/rule-sets", app.base);
+    let added = app.client.post(rules).json(&rule).send().await.unwrap();
+    assert!(
+        added.status().is_success(),
+        "{}",
+        added.text().await.unwrap()
+    );
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+
+    let through = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&app.base).unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(through.get(&url).send().await.unwrap().status(), 418);
+    let compose = json!({"method": "GET", "url": url, "headers": {}, "body": ""});
+    let sent = app.client.post(format!("{}/admin/forward", app.base));
+    let reply: Value = sent
+        .json(&compose)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], 418);
+    let list = app.client.get(format!("{}/admin/sessions", app.base));
+    let list: Value = list.send().await.unwrap().json().await.unwrap();
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    for session in sessions {
+        assert_eq!(session["response"]["status"], 418);
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(directory);
+}

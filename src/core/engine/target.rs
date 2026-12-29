@@ -5,7 +5,7 @@ use super::{
     clients::ClientSet,
     wire::{sanitize_forwarded_request_headers, target_url, upstream_headers, upstream_path},
 };
-use crate::middleware::{RequestContext, plugins::dns_override::overridden};
+use crate::middleware::{HeaderMap, RequestContext, plugins::dns_override::overridden};
 use crate::redaction::loggable_url;
 use crate::session::{FlowStage, FlowTargetSource, RequestFlowEvent};
 use axum::http::StatusCode;
@@ -15,8 +15,14 @@ pub(crate) struct PreparedUpstream {
     pub(crate) url: String,
     pub(crate) headers: reqwest::header::HeaderMap,
     pub(crate) method: reqwest::Method,
-    /// Where to connect for the URL's host, if a DNS override says so.
-    pub(crate) address: Option<IpAddr>,
+    pub(crate) instead: Option<Override>,
+}
+
+/// Where to connect for a host, as a DNS override says.
+pub(crate) struct Override {
+    /// The host that the client asked for. The server's certificate must name it.
+    host: String,
+    pub(crate) address: IpAddr,
 }
 
 impl PreparedUpstream {
@@ -31,11 +37,12 @@ impl PreparedUpstream {
         let mut headers = request.headers.clone();
         sanitize_forwarded_request_headers(&mut headers);
         headers.remove("content-length");
+        headers.remove("proxy-authorization");
         Ok(Self {
             url: request.uri.clone(),
             headers: headers.to_http(),
             method,
-            address: None,
+            instead: None,
         })
     }
 }
@@ -78,12 +85,15 @@ impl ProxyEngine {
             &path,
             &mut request.headers,
         );
+        self.keep_proxy_credentials_private(&url, &mut request.headers)
+            .await;
         let mut headers = upstream_headers(&request.headers);
         let bad_gateway = |message| (StatusCode::BAD_GATEWAY, message);
-        let address = self
+        let instead = self
             .apply_dns_override(&mut url, &mut headers)
             .await
             .map_err(bad_gateway)?;
+        let address = instead.as_ref().map(|instead| instead.address);
         let selected = match address {
             Some(address) => Some((FlowTargetSource::DnsOverride, address.to_string())),
             None if destination.is_none() => Some((FlowTargetSource::OriginalHost, url.clone())),
@@ -114,16 +124,26 @@ impl ProxyEngine {
             url,
             headers,
             method,
-            address,
+            instead,
         })
     }
 
-    /// The address that a DNS override gives for the host of a URL, if there is one.
+    /// Credentials for a proxy are not for the server. They stay if the next proxy
+    /// may want them, which sees nothing of HTTPS.
+    pub(super) async fn keep_proxy_credentials_private(&self, url: &str, headers: &mut HeaderMap) {
+        let is_for_next_proxy =
+            url.starts_with("http://") && self.clients.read().await.uses_upstream_proxy();
+        if !is_for_next_proxy {
+            headers.remove("proxy-authorization");
+        }
+    }
+
+    /// What a DNS override says about the host of a URL, if there is one.
     pub(super) async fn apply_dns_override(
         &self,
         url: &mut String,
         headers: &mut reqwest::header::HeaderMap,
-    ) -> Result<Option<IpAddr>, String> {
+    ) -> Result<Option<Override>, String> {
         let Some(host) = host_of(url) else {
             return Ok(None);
         };
@@ -141,19 +161,18 @@ impl ProxyEngine {
                 *url = parsed.into();
             }
         }
-        Ok(Some(address))
+        Ok(Some(Override { host, address }))
     }
 
     /// The clients to send a prepared request with.
     pub(super) async fn clients_for(&self, upstream: &PreparedUpstream) -> ClientSet {
-        let host = host_of(&upstream.url);
-        let (Some(address), Some(host)) = (upstream.address, host) else {
+        let Some(Override { host, address }) = &upstream.instead else {
             return self.clients.read().await.default.clone();
         };
-        let known = self.clients.read().await.known(&host, address);
+        let known = self.clients.read().await.known(host, *address);
         match known {
             Some(set) => set,
-            None => self.clients.write().await.connecting_to(&host, address),
+            None => self.clients.write().await.connecting_to(host, *address),
         }
     }
 

@@ -139,14 +139,23 @@ impl ProxyEngine {
             stage: FlowStage::Forwarding,
             message: cause,
         });
+        response
+            .headers
+            .insert("content-type", "text/plain; charset=utf-8");
+        let failure = (response.status, response.headers.clone(), message);
         if exchange.applies_rules {
             self.chain().await.execute_response(&mut response).await;
         }
-        self.record(response, BodySizes::default()).await;
+        self.record(response.clone(), BodySizes::default()).await;
         if let Some(guard) = &mut exchange.guard {
             guard.disarm();
         }
-        Ended::Failed(message)
+        let (status, headers, message) = failure;
+        if response.status == status && response.headers == headers && response.body == message {
+            Ended::Failed(message)
+        } else {
+            Ended::Answered(Box::new(self.respond(response)))
+        }
     }
 }
 

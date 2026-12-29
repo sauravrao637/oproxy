@@ -24,6 +24,12 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 /// Repetitions that make a reply larger than oproxy holds in these tests.
 const LARGE: usize = 20_000;
 
+/// "old reply", compressed.
+const GZIPPED: &[u8] = &[
+    31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 203, 207, 73, 81, 40, 74, 45, 200, 169, 4, 0, 18, 179, 72,
+    161, 9, 0, 0, 0,
+];
+
 /// The parts of a request that a user can change.
 #[derive(Clone, Debug, PartialEq)]
 struct Message {
@@ -32,6 +38,8 @@ struct Message {
     target: String,
     mark: Option<String>,
     body: String,
+    /// Whether it carried `Proxy-Authorization`.
+    proxy_credentials: bool,
 }
 
 /// The parts of a reply that a user can change.
@@ -69,6 +77,7 @@ impl Origin {
                     target: head.uri.to_string(),
                     mark: header("x-mark"),
                     body: String::new(),
+                    proxy_credentials: header("proxy-authorization").is_some(),
                 };
                 let body = axum::body::to_bytes(body, 1024).await;
                 message.body = String::from_utf8(body.unwrap().to_vec()).unwrap();
@@ -85,6 +94,10 @@ impl Origin {
                         let body = first.chain(futures_util::stream::pending());
                         let mime = [("content-type", "text/event-stream")];
                         (mark, mime, Body::from_stream(body)).into_response()
+                    }
+                    "/api/gzip" => {
+                        let encoding = [("content-encoding", "gzip")];
+                        (mark, encoding, GZIPPED).into_response()
                     }
                     "/api/large" => (mark, "old reply".repeat(LARGE)).into_response(),
                     "/api/large-gzip" => {
@@ -476,6 +489,7 @@ fn recorded(session: &Value) -> Message {
         target: format!("{}?{}", url.path(), url.query().unwrap()),
         mark: request["headers"]["x-mark"].as_str().map(str::to_string),
         body: text("body"),
+        proxy_credentials: false,
     }
 }
 
@@ -501,6 +515,7 @@ async fn changed_requests_are_sent_and_recorded_as_changed() {
                     target: "/api/old?a=1&b=".into(),
                     mark: Some("old".into()),
                     body: "old body".into(),
+                    proxy_credentials: false,
                 };
                 (change.expect)(&mut expected, &other.address);
 
@@ -765,4 +780,58 @@ async fn held_and_composed_requests_are_inspected() {
     proxy.admin(Method::POST, "/admin/forward", request).await;
     let session = proxy.session().await;
     assert_eq!(session["inspector_data"]["jwt"]["claims"]["sub"], "dev");
+}
+
+/// The length is a fact, so a rule that gets it wrong must not break the reply.
+#[tokio::test]
+async fn a_wrong_length_does_not_break_replies() {
+    let proxy = Proxy::start().await;
+    let origin = Origin::start(false).await;
+    let action = json!({"type": "set_header", "name": "Content-Length", "value": "5"});
+    proxy.add(Side::Response, &By::Rule(action), "").await;
+    let url = format!("http://{}/api", origin.address);
+    assert_eq!(
+        proxy.send(Sender::Client, &format!("{url}/old")).await.body,
+        "old reply"
+    );
+    let gzip = proxy
+        .client
+        .get(format!("{url}/gzip"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gzip.headers()["content-encoding"], "gzip");
+    assert_eq!(gzip.bytes().await.unwrap().as_ref(), GZIPPED);
+    let large = proxy
+        .client
+        .get(format!("{url}/large"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(large.text().await.unwrap().len(), "old reply".len() * LARGE);
+}
+
+/// Credentials for oproxy, or for the proxy of a recording, are not the server's.
+#[tokio::test]
+async fn proxy_credentials_never_reach_the_server() {
+    let proxy = Proxy::start().await;
+    let mut origin = Origin::start(false).await;
+    let url = format!("http://{}/api/old", origin.address);
+    let request = proxy
+        .client
+        .get(&url)
+        .header("proxy-authorization", "Basic c2VjcmV0");
+    request.send().await.unwrap();
+    assert!(!origin.received.recv().await.unwrap().proxy_credentials);
+
+    let mut session = proxy.session().await;
+    session["request"]["headers"]["proxy-authorization"] = "Basic c2VjcmV0".into();
+    let import = json!({"sessions": [session], "merge": false});
+    proxy
+        .admin(Method::POST, "/admin/sessions/import", import)
+        .await;
+    proxy
+        .admin(Method::POST, "/admin/playback", Value::Null)
+        .await;
+    assert!(!origin.received.recv().await.unwrap().proxy_credentials);
 }

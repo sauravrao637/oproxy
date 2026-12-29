@@ -40,8 +40,10 @@ impl ProxyEngine {
         headers.retain(|name, _| {
             !name.starts_with("sec-websocket-") || name == "sec-websocket-protocol"
         });
+        self.keep_proxy_credentials_private(&url, &mut headers)
+            .await;
         let mut headers = wire::upstream_headers(&headers);
-        let address = self
+        let instead = self
             .apply_dns_override(&mut url, &mut headers)
             .await
             .map_err(NotOpened::Failed)?;
@@ -49,7 +51,7 @@ impl ProxyEngine {
             url,
             headers,
             method: reqwest::Method::GET,
-            address,
+            instead,
         };
         let key = generate_key();
         let reply = self
@@ -75,12 +77,13 @@ impl ProxyEngine {
             let body = body.map_err(|error| NotOpened::Failed(error.to_string()))?;
             return Err(NotOpened::Declined(status, headers, body));
         }
-        let reply_headers = HeaderMap::from(reply.headers());
+        let mut reply_headers = HeaderMap::from(reply.headers());
         let accept = reply_headers.get("sec-websocket-accept");
         if accept.map(|value| value.trim()) != Some(derive_accept_key(key.as_bytes()).as_str()) {
             let message = "The server's WebSocket handshake is not valid";
             return Err(NotOpened::Failed(message.to_string()));
         }
+        wire::strip_hop_by_hop_response_headers(&mut reply_headers);
         let connection = reply.upgrade().await.map_err(failed)?;
         let socket = WebSocketStream::from_raw_socket(connection, Role::Client, None).await;
         Ok((socket, reply_headers))

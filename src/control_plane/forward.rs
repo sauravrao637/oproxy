@@ -425,8 +425,9 @@ async fn whole_reply(
         // Rules and DNS overrides may have led somewhere that is not allowed.
         if let Ok(mut url) = reqwest::Url::parse(&upstream.url)
             && upstream
-                .address
-                .is_none_or(|address| url.set_ip_host(address).is_ok())
+                .instead
+                .as_ref()
+                .is_none_or(|instead| url.set_ip_host(instead.address).is_ok())
         {
             let policy = AdminEgressPolicy::from_config(&state.config);
             if let Err(reason) = enforce_admin_egress_policy(&url, policy).await {

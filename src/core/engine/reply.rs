@@ -121,11 +121,18 @@ impl ProxyEngine {
             return Ok(self.respond(response));
         }
 
-        let mut unread = reply.length;
+        // A breakpoint may drop or change messages, which leaves the length open.
+        let mut unread = reply.length.filter(|_| !exchange.takes_turns);
         if exchange.takes_turns {
-            // A breakpoint may drop or change messages.
             response.headers.remove("content-length");
-            unread = None;
+        } else if !reply.body.is_finished() && response.headers.contains_key("content-length") {
+            // A rule may have miscounted.
+            match unread {
+                Some(length) => response
+                    .headers
+                    .insert("content-length", length.to_string()),
+                None => response.headers.remove("content-length"),
+            };
         }
         for observer in observers.lock().await.iter_mut() {
             observer
@@ -223,7 +230,11 @@ impl ProxyEngine {
     }
 
     /// Turns a finished reply into what the client gets.
-    pub(super) fn respond(&self, response: ResponseContext) -> Response {
+    pub(super) fn respond(&self, mut response: ResponseContext) -> Response {
+        if !response.body.is_empty() {
+            // The server counted another body, and a rule may have miscounted.
+            response.headers.remove("content-length");
+        }
         let Ok(status) = StatusCode::from_u16(response.status) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };

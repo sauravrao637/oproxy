@@ -1,6 +1,6 @@
 //! The HTTP clients that connect to upstream servers.
 
-use super::insecure_upstream_enabled;
+use super::{certified_for, insecure_upstream_enabled};
 use reqwest::{Client, ClientBuilder, redirect::Policy};
 use std::{collections::HashMap, net::IpAddr, time::Duration};
 
@@ -25,6 +25,7 @@ pub(super) struct ClientSettings {
 pub(super) struct UpstreamClients {
     settings: ClientSettings,
     pub(super) default: ClientSet,
+    has_upstream_proxy: bool,
     /// Clients for hosts with a DNS override, and the address they connect to.
     /// They are separate so that a changed override never reuses a connection
     /// to the previous address.
@@ -34,6 +35,7 @@ pub(super) struct UpstreamClients {
 impl UpstreamClients {
     pub(super) fn new(settings: ClientSettings, upstream_proxy: Option<String>) -> Self {
         Self {
+            has_upstream_proxy: upstream_proxy.is_some(),
             default: build(&settings, Route::Usual { upstream_proxy }),
             settings,
             overridden: HashMap::new(),
@@ -41,7 +43,12 @@ impl UpstreamClients {
     }
 
     pub(super) fn set_upstream_proxy(&mut self, upstream_proxy: Option<String>) {
+        self.has_upstream_proxy = upstream_proxy.is_some();
         self.default = build(&self.settings, Route::Usual { upstream_proxy });
+    }
+
+    pub(super) fn uses_upstream_proxy(&self) -> bool {
+        self.has_upstream_proxy
     }
 
     pub(super) fn known(&self, host: &str, address: IpAddr) -> Option<ClientSet> {
@@ -76,7 +83,7 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
             "OPROXY_INSECURE_UPSTREAM is set: upstream TLS certificate verification is DISABLED"
         );
     }
-    let builder = || {
+    let builder = |protocols: &[&str]| {
         let builder = Client::builder()
             .pool_max_idle_per_host(settings.max_idle_per_host)
             .pool_idle_timeout(settings.idle_timeout)
@@ -102,14 +109,27 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
             }
             // Port 0 stands for the port in the URL.
             Route::Direct { host, address } => {
-                builder.no_proxy().resolve(host, (*address, 0).into())
+                let builder = builder.no_proxy().resolve(host, (*address, 0).into());
+                // The URL has the new address then, but not the server's certificate.
+                match host.parse() {
+                    Ok(asked_for) if !insecure => {
+                        match certified_for::tls_config(asked_for, protocols) {
+                            Ok(config) => builder.tls_backend_preconfigured(config),
+                            Err(error) => {
+                                tracing::error!(%error, "Certificates must name the new address");
+                                builder
+                            }
+                        }
+                    }
+                    _ => builder,
+                }
             }
         }
     };
     ClientSet {
-        timed: finish(builder().timeout(settings.timeout)),
-        streaming: finish(builder()),
-        upgrading: finish(builder().http1_only()),
+        timed: finish(builder(&["h2", "http/1.1"]).timeout(settings.timeout)),
+        streaming: finish(builder(&["h2", "http/1.1"])),
+        upgrading: finish(builder(&["http/1.1"]).http1_only()),
     }
 }
 

@@ -4,6 +4,7 @@
 //! [`ProxyEngine::handle_request_with_destination`] shows the whole way. Each
 //! step has a module of its own; [`InFlight`] lists them.
 
+mod certified_for;
 mod clients;
 #[cfg(test)]
 mod dependency_tests;
