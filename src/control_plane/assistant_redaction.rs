@@ -28,13 +28,16 @@ pub(crate) const REDACTED: &str = "[REDACTED]";
 static SECRETS_IN_TEXT: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     const NAME: &str =
         r"[\w-]*(?:password|passwd|passphrase|secret|token|api[_ -]?key|credential)[\w-]*";
-    const VALUE: &str = r#"(?:"[^"\n]*"|'[^'\n]*'|[^\s&#,;<>"'}]+)"#;
+    // Quotes may be escaped, inside the value or around it, and may not be closed.
+    const VALUE: &str =
+        r#"(?:\\"[^"\n]*"?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|[^\s&#,;<>"'}]+)"#;
     [
         r"(?P<keep>\b(?:proxy-)?authorization\s*[:=]\s*)[^\n]+".to_string(),
         r"(?P<keep>\b(?:set-)?cookie\s*[:=]\s*)[^\n]+".to_string(),
-        r"(?P<keep>\bbearer\s+)[\w.~+/=-]{8,}".to_string(),
+        // Short words after it are more likely a sentence.
+        r"(?P<keep>\bbearer\s+)(?:[\w.~+/=-]{8,}|[\w.~+/=-]*\d[\w.~+/=-]*)".to_string(),
         r"(?P<keep>://)[^\s/?#]+@".to_string(),
-        format!(r#"(?P<keep>{NAME}["'`]?\s*(?:[:=>]|\bis\b)\s*){VALUE}"#),
+        format!(r#"(?P<keep>{NAME}\\?["'`]?\s*(?:[:=>]|\bis\b)\s*){VALUE}"#),
         format!(r"(?P<keep>{NAME}\s+)[^\s?&]*\d[^\s&]*"),
         r"(?P<keep>)\bsk-[\w-]+".to_string(),
         r"(?P<keep>)\b[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}\b".to_string(),
@@ -202,6 +205,15 @@ mod tests {
                 r#"mock {"api_key": "a b", "ok": 1}"#,
                 r#"mock {"api_key": [REDACTED], "ok": 1}"#,
             ),
+            (
+                r#"{"api_key": "abc\"def", "ok": 1}"#,
+                r#"{"api_key": [REDACTED], "ok": 1}"#,
+            ),
+            (
+                r#"-d "{\"password\": \"hunter2\"}""#,
+                r#"-d "{\"password\": [REDACTED]}""#,
+            ),
+            ("Bearer abc123 is refused", "Bearer [REDACTED] is refused"),
             ("the key sk-proj-a1 fails", "the key [REDACTED] fails"),
             (
                 "decode eyJhbGciOi.eyJzdWIiOi.sflKxwRJSM please",
@@ -212,6 +224,7 @@ mod tests {
         }
         for harmless in [
             "why was the token refused?",
+            "a bearer header is missing",
             "block cookies on www.example-shop.com",
             "max_tokens may not be negative",
         ] {

@@ -2,6 +2,7 @@
 //! `src/design/redaction.jsx`; `tests/redaction-cases.json` keeps them in step.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -187,11 +188,21 @@ pub fn sensitive_values(headers: &HeaderMap, body: &str) -> Vec<String> {
     for (key, value) in headers {
         if is_sensitive_key(key) {
             push_sensitive_value(&mut values, value);
+            // Messages may repeat a token without `Bearer`, or a cookie without its name.
+            // Short ones are more likely settings, such as `dark` or `true`.
+            let bare = value
+                .split("; ")
+                .filter_map(|part| part.split_once([' ', '=']));
+            for (_, secret) in bare.filter(|(_, secret)| secret.len() >= 8) {
+                push_sensitive_value(&mut values, secret);
+            }
         }
     }
     collect_sensitive_body_values(body, &mut values);
     values.sort();
     values.dedup();
+    // One may be a part of another, which is then to go first.
+    values.sort_by_key(|value| Reverse(value.len()));
     values
 }
 
@@ -392,16 +403,19 @@ mod tests {
             "id": "a", "timestamp": "2026-01-01T00:00:00Z",
             "request": {
                 "method": "GET", "uri": "ws://a.test/", "host": "a.test", "body": "",
-                "headers": {"authorization": "Bearer abc123xyz"},
+                "headers": {
+                    "authorization": "Bearer abc123xyz",
+                    "cookie": "theme=dark; sid=s3cr3tcookie",
+                },
             },
             "ws_frames": [{
                 "direction": "ClientToServer", "opcode": 1, "payload_len": 21,
-                "payload_text": "login Bearer abc123xyz", "timestamp": "2026-01-01T00:00:00Z",
+                "payload_text": "dark Bearer abc123xyz, abc123xyz, s3cr3tcookie", "timestamp": "2026-01-01T00:00:00Z",
             }],
         }))
         .unwrap();
         exchange = redact_exchange(exchange);
         let shown = exchange.ws_frames[0].payload_text.as_deref().unwrap();
-        assert!(!shown.contains("abc123xyz"), "{shown}");
+        assert_eq!(shown, "dark [redacted], [redacted], [redacted]");
     }
 }
