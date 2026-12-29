@@ -438,7 +438,7 @@ features:
       - limit bandwidth to 128 kbps
     notes:
       - Throttle config is global for matching proxy behavior.
-      - Prefer propose_throttling so omitted fields preserve the current throttling config.
+      - Prefer propose_throttling so omitted fields keep the limits that are in force.
 
   - id: lua_scripts
     title: Lua Scripts
@@ -832,14 +832,17 @@ tools:
       type: function
       function:
         name: propose_map_remote
-        description: Prepare a confirmed Map Remote rule. Use when the user asks to map, route, proxy, or forward all traffic from one host to another. This creates POST /admin/map-remote-rules, replacing only the upstream origin and preserving path/query.
+        description: Prepare a confirmed Map Remote rule. Use when the user asks to map, route, proxy, or forward traffic from one host, path, or both to another host. This creates POST /admin/map-remote-rules, replacing only the upstream origin and preserving path/query.
         parameters:
           type: object
-          required: [source_host, destination]
+          required: [destination]
           properties:
             source_host:
               type: string
-              description: Original request host to match, for example api.test.com. Do not include a path.
+              description: Original request host to match, for example api.test.com. Do not include a path. Without it the rule matches every host.
+            path:
+              type: string
+              description: Original request path to match, for example /api/*. Without it the rule matches every path.
             destination:
               type: string
               description: Destination origin, for example https://google.com or http://localhost:3000.
@@ -854,7 +857,7 @@ tools:
       type: function
       function:
         name: propose_dns_override
-        description: Prepare a confirmed DNS override change. Use when the user asks to resolve a hostname to an IP address or delete one DNS override. For set/update, this preserves existing overrides and changes only the requested host.
+        description: Prepare a confirmed DNS override change. Use when the user asks to resolve a hostname to another address or delete one DNS override. For set/update, this preserves existing overrides and changes only the requested host.
         parameters:
           type: object
           required: [operation, host]
@@ -867,7 +870,7 @@ tools:
               description: Hostname whose DNS override should be changed, for example api.test.com.
             ip:
               type: string
-              description: IP address to use for operation=set, for example 10.0.0.5 or 2001:db8::1.
+              description: Address to use for operation=set, for example 10.0.0.5, 2001:db8::1 or the host name staging.test.com.
 
   - name: propose_throttling
     category: mutate
@@ -876,7 +879,7 @@ tools:
       type: function
       function:
         name: propose_throttling
-        description: Prepare a confirmed throttling change. Use when the user asks to enable, disable, add latency, or set bandwidth throttling. Omitted fields preserve the current throttling config.
+        description: Prepare a confirmed throttling change. Use when the user asks to enable, disable, add latency, or set bandwidth throttling. Omitted fields keep the limits that are in force.
         parameters:
           type: object
           properties:

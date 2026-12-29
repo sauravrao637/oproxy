@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::net::IpAddr;
 use std::time::Duration;
 
-use super::assistant_redaction::redact_string;
+use super::assistant_redaction::redact_text;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AssistantProviderConfig {
@@ -62,15 +63,7 @@ impl OpenAiCompatibleProviderClient {
         messages: &[Value],
         tools: Option<&[Value]>,
     ) -> Result<ProviderChatMessage, String> {
-        let mut payload = json!({
-            "model": self.provider.model,
-            "messages": messages,
-            "temperature": 0.2,
-        });
-        if let Some(tools) = tools {
-            payload["tools"] = json!(tools);
-            payload["tool_choice"] = json!("auto");
-        }
+        let payload = chat_payload(&self.provider.model, messages, tools);
         let mut request_builder = self.client.post(chat_completions_url(&self.provider)?);
         if !self.api_key.trim().is_empty() {
             request_builder = request_builder.bearer_auth(&self.api_key);
@@ -78,18 +71,15 @@ impl OpenAiCompatibleProviderClient {
 
         let response = request_builder.json(&payload).send().await.map_err(|e| {
             format!(
-                "assistant provider request failed: {}",
-                redact_string(&e.to_string())
+                "The provider could not be reached: {}",
+                redact_text(&e.to_string())
             )
         })?;
 
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(format!(
-                "assistant provider returned {status}: {}",
-                redact_string(&body)
-            ));
+            return Err(provider_error(status, &body));
         }
 
         let body: Value = response
@@ -121,6 +111,30 @@ impl OpenAiCompatibleProviderClient {
             tool_calls,
         })
     }
+}
+
+/// Sampling settings are left to the provider: some models refuse a request that sets any.
+fn chat_payload(model: &str, messages: &[Value], tools: Option<&[Value]>) -> Value {
+    let mut payload = json!({ "model": model, "messages": messages });
+    if let Some(tools) = tools {
+        payload["tools"] = json!(tools);
+        payload["tool_choice"] = json!("auto");
+    }
+    payload
+}
+
+/// Providers wrap the reason as `{"error": {"message": "…"}}` or `{"error": "…"}`.
+fn provider_error(status: reqwest::StatusCode, body: &str) -> String {
+    let json = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let reason = ["/error/message", "/error", "/message"]
+        .iter()
+        .find_map(|path| json.pointer(path)?.as_str())
+        .unwrap_or(body)
+        .trim();
+    if reason.is_empty() {
+        return format!("The provider answered {status}.");
+    }
+    format!("The provider answered {status}: {}", redact_text(reason))
 }
 
 fn validate_provider(provider: &AssistantProviderConfig, api_key: &str) -> Result<(), String> {
@@ -169,10 +183,10 @@ fn chat_completions_url(provider: &AssistantProviderConfig) -> Result<reqwest::U
 }
 
 fn looks_like_local_no_auth_provider(url: &reqwest::Url) -> bool {
-    matches!(
-        url.host_str().unwrap_or_default(),
-        "localhost" | "127.0.0.1" | "::1" | "host.docker.internal"
-    )
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_matches(['[', ']']).parse::<IpAddr>();
+    matches!(host, "localhost" | "host.docker.internal")
+        || address.is_ok_and(|address| address.is_loopback())
 }
 
 #[cfg(test)]
@@ -195,27 +209,49 @@ mod tests {
     }
 
     #[test]
-    fn text_only_completion_omits_tool_fields_from_payload() {
-        // Mirror the payload construction in chat_completion_inner so we lock in
-        // that the final forced answer never advertises tools (some providers
-        // reject `tool_choice` with no `tools`, and we must not let the model
-        // start another tool call after the loop budget is spent).
-        let mut payload = json!({ "model": "gpt-test", "messages": [], "temperature": 0.2 });
-        let tools: Option<&[Value]> = None;
-        if let Some(tools) = tools {
-            payload["tools"] = json!(tools);
-            payload["tool_choice"] = json!("auto");
-        }
-        assert!(payload.get("tools").is_none());
-        assert!(payload.get("tool_choice").is_none());
+    fn requests_hold_only_what_every_provider_accepts() {
+        // Some providers refuse `tool_choice` without `tools`, others any `temperature`.
+        let without_tools = chat_payload("gpt-test", &[], None);
+        assert_eq!(
+            without_tools,
+            json!({ "model": "gpt-test", "messages": [] })
+        );
 
-        let mut with_tools = json!({ "model": "gpt-test", "messages": [], "temperature": 0.2 });
-        let tools: Option<&[Value]> = Some(&[]);
-        if let Some(tools) = tools {
-            with_tools["tools"] = json!(tools);
-            with_tools["tool_choice"] = json!("auto");
-        }
+        let with_tools = chat_payload("gpt-test", &[], Some(&[]));
         assert_eq!(with_tools["tool_choice"], "auto");
+        assert!(with_tools.get("temperature").is_none());
+    }
+
+    #[test]
+    fn provider_errors_read_as_a_sentence() {
+        let status = reqwest::StatusCode::UNAUTHORIZED;
+        for (body, reason) in [
+            (r#"{"error": {"message": "invalid key"}}"#, ": invalid key"),
+            (r#"{"error": "invalid key"}"#, ": invalid key"),
+            ("no such model", ": no such model"),
+            (
+                r#"{"error": {"message": "wrong key: sk-abc123"}}"#,
+                ": wrong key: [REDACTED]",
+            ),
+            ("", "."),
+        ] {
+            let expected = format!("The provider answered 401 Unauthorized{reason}");
+            assert_eq!(provider_error(status, body), expected);
+        }
+    }
+
+    #[test]
+    fn providers_on_this_computer_need_no_key() {
+        for (base, local) in [
+            ("http://localhost:11434", true),
+            ("http://127.0.0.1:11434", true),
+            ("http://[::1]:11434", true),
+            ("http://192.168.1.5:11434", false),
+            ("https://localhost.example.com", false),
+        ] {
+            let url = reqwest::Url::parse(base).unwrap();
+            assert_eq!(looks_like_local_no_auth_provider(&url), local, "{base}");
+        }
     }
 
     #[test]

@@ -33,7 +33,7 @@ use super::assistant_action_contracts::{
     id_backed_collection_bases, refreshed_resources_for_action,
 };
 use super::assistant_payload_repair::repair_assistant_payload;
-use super::assistant_redaction::{redact_string, redact_value};
+use super::assistant_redaction::{REDACTED, redact_string, redact_value};
 use super::validate::Validate;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +140,12 @@ pub(super) fn propose_action(args: Value) -> Result<AssistantAction, String> {
         .to_string();
     let route = validate_action_route(&method, &endpoint, &payload)?;
     let payload = normalize_action_payload(&method, &endpoint, payload, &summary)?;
+    if payload.to_string().contains(REDACTED) {
+        return Err(format!(
+            "the payload contains {REDACTED}, which would be saved in place of the secret. \
+             Secrets are hidden from the assistant: tell the user to make this change in the UI"
+        ));
+    }
     validate_action_payload_shape(&method, &endpoint, &payload)?;
     Ok(AssistantAction {
         action_id: String::new(),
@@ -306,41 +312,46 @@ fn require_payload<T: DeserializeOwned + Validate>(payload: &Value) -> Result<()
 }
 
 pub(super) fn propose_map_remote_action(args: Value) -> Result<AssistantAction, String> {
-    let source = args
-        .get("source_host")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "propose_map_remote requires source_host".to_string())?;
+    let text = |key| {
+        let value = args.get(key).and_then(Value::as_str)?.trim();
+        (!value.is_empty()).then_some(value)
+    };
     let destination = args
         .get("destination")
         .and_then(Value::as_str)
         .ok_or_else(|| "propose_map_remote requires destination".to_string())?;
-    let name = args
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string);
-    build_map_remote_action(source, destination, name)
+    build_map_remote_action(text("source_host"), text("path"), destination, text("name"))
 }
 
+/// A rule without a host or a path matches any, like one made on the Rules page.
 fn build_map_remote_action(
-    source_host: &str,
+    source_host: Option<&str>,
+    path: Option<&str>,
     destination: &str,
-    name: Option<String>,
+    name: Option<&str>,
 ) -> Result<AssistantAction, String> {
-    let source = normalize_source_host(source_host)?;
     let destination = normalize_destination_origin(destination)?;
-    let (host, port) = split_host_port(&source);
-    let summary = format!("Map all traffic from {source} to {destination}");
-    let mut location = json!({
-        "host": host,
-        "mode": "glob"
-    });
-    if let Some(port) = port {
-        location["port"] = json!(port);
+    let mut location = json!({ "mode": "glob" });
+    let mut source = String::new();
+    if let Some(host) = source_host {
+        source = normalize_source_host(host)?;
+        let (host, port) = split_host_port(&source);
+        location["host"] = json!(host);
+        if let Some(port) = port {
+            location["port"] = json!(port);
+        }
     }
+    if let Some(path) = path {
+        source.push_str(path);
+        location["path"] = json!(path);
+    }
+    if source.is_empty() {
+        source.push_str("any host");
+    }
+    let summary = format!("Map all traffic from {source} to {destination}");
     let payload = json!({
         "id": "",
-        "name": name.unwrap_or_else(|| format!("Map {source} to {destination}")),
+        "name": name.map_or_else(|| format!("Map {source} to {destination}"), str::to_string),
         "enabled": true,
         "location": location,
         "destination": destination
@@ -1266,6 +1277,45 @@ mod tests {
         assert_eq!(action.payload["location"]["mode"], "glob");
         assert_eq!(action.payload["destination"], "https://google.com");
         assert!(action.requires_confirmation);
+    }
+
+    #[test]
+    fn hidden_secrets_are_never_saved() {
+        let propose = |proxy: &str| {
+            propose_action(json!({
+                "method": "POST",
+                "endpoint": "/admin/upstream-proxy",
+                "payload": { "upstream_proxy": proxy },
+            }))
+        };
+        assert!(propose("http://proxy.test:81").is_ok());
+        let refused = propose("http://[REDACTED]@proxy.test:81").unwrap_err();
+        assert!(refused.contains("in the UI"), "{refused}");
+    }
+
+    #[test]
+    fn propose_map_remote_needs_no_source_host() {
+        let by_path = propose_map_remote_action(json!({
+            "path": "/api/*",
+            "destination": "http://localhost:3000",
+        }))
+        .expect("map remote action");
+        assert_eq!(
+            by_path.payload["location"],
+            json!({ "path": "/api/*", "mode": "glob" })
+        );
+        assert_eq!(
+            by_path.summary,
+            "Map all traffic from /api/* to http://localhost:3000"
+        );
+
+        let everything = propose_map_remote_action(json!({ "destination": "a.test" }))
+            .expect("map remote action");
+        assert_eq!(everything.payload["location"], json!({ "mode": "glob" }));
+        assert_eq!(
+            everything.summary,
+            "Map all traffic from any host to https://a.test"
+        );
     }
 
     #[test]

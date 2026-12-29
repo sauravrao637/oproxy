@@ -1,4 +1,4 @@
-use axum::{Json, extract::State, response::IntoResponse};
+use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -104,11 +104,7 @@ pub(super) async fn chat_assistant(
 ) -> impl IntoResponse {
     match run_assistant_chat(state, req).await {
         Ok(resp) => Json(resp).into_response(),
-        Err(e) => (
-            axum::http::StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
+        Err((status, error)) => (status, Json(json!({ "error": error }))).into_response(),
     }
 }
 
@@ -121,14 +117,14 @@ pub(super) async fn execute_assistant_action(
         prune_expired_actions(&mut pending);
         let Some(pending_action) = pending.get(&req.action_id).cloned() else {
             return (
-                axum::http::StatusCode::NOT_FOUND,
+                StatusCode::NOT_FOUND,
                 Json(json!({ "error": "assistant action not found or expired" })),
             )
                 .into_response();
         };
         if !constant_time_eq(&pending_action.confirmation_token, &req.confirmation_token) {
             return (
-                axum::http::StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
                 Json(json!({ "error": "assistant action confirmation failed" })),
             )
                 .into_response();
@@ -146,9 +142,9 @@ pub(super) async fn execute_assistant_action(
         .into_response(),
         Err(e) => {
             let status = if e.starts_with("assistant action precondition failed") {
-                axum::http::StatusCode::CONFLICT
+                StatusCode::CONFLICT
             } else {
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY
+                StatusCode::UNPROCESSABLE_ENTITY
             };
             (status, Json(json!({ "error": e }))).into_response()
         }
@@ -163,14 +159,14 @@ pub(super) async fn cancel_assistant_action(
     prune_expired_actions(&mut pending);
     let Some(pending_action) = pending.get(&req.action_id) else {
         return (
-            axum::http::StatusCode::NOT_FOUND,
+            StatusCode::NOT_FOUND,
             Json(json!({ "error": "assistant action not found or expired" })),
         )
             .into_response();
     };
     if !constant_time_eq(&pending_action.confirmation_token, &req.confirmation_token) {
         return (
-            axum::http::StatusCode::FORBIDDEN,
+            StatusCode::FORBIDDEN,
             Json(json!({ "error": "assistant action confirmation failed" })),
         )
             .into_response();
@@ -183,7 +179,7 @@ pub(super) async fn cancel_assistant_action(
 async fn run_assistant_chat(
     state: Arc<AppState>,
     req: AssistantChatRequest,
-) -> Result<AssistantChatResponse, String> {
+) -> Result<AssistantChatResponse, (StatusCode, String)> {
     // All intent resolution flows through the model. Earlier builds short-cut
     // certain phrasings ("map A to B", "show failed requests") with keyword
     // regex before calling the provider; those heuristics misfired often
@@ -191,7 +187,8 @@ async fn run_assistant_chat(
     // model drives workspace navigation/filtering via the workspace_* tools and
     // mutations via the propose_* tools, all of which carry full context.
     let provider_client =
-        OpenAiCompatibleProviderClient::new(req.provider.clone(), req.api_key.clone())?;
+        OpenAiCompatibleProviderClient::new(req.provider.clone(), req.api_key.clone())
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
 
     let assistant_context = build_assistant_context(&state, req.client_context.as_ref()).await;
     let mut tool_events = Vec::new();
@@ -200,7 +197,10 @@ async fn run_assistant_chat(
     let tools = openai_tool_specs();
 
     for _ in 0..MAX_TOOL_LOOPS {
-        let provider_message = provider_client.chat_completion(&messages, &tools).await?;
+        let provider_message = provider_client
+            .chat_completion(&messages, &tools)
+            .await
+            .map_err(|error| (StatusCode::BAD_GATEWAY, error))?;
         let assistant_content = provider_message.content;
         let tool_calls = provider_message.tool_calls;
 

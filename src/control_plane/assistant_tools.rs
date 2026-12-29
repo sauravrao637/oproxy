@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -391,10 +390,8 @@ fn propose_dns_override_action_from_map(
 
     match operation.as_str() {
         "set" | "update" => {
-            let ip =
-                normalize_dns_ip(args.get("ip").and_then(Value::as_str).ok_or_else(|| {
-                    "propose_dns_override operation=set requires ip".to_string()
-                })?)?;
+            let ip = non_empty_string_arg(&args, "ip")
+                .ok_or_else(|| "propose_dns_override operation=set requires ip".to_string())?;
             let mut next: crate::middleware::plugins::dns_override::DnsOverrides =
                 serde_json::from_value(current_state.clone())
                     .map_err(|e| format!("invalid current DNS state: {e}"))?;
@@ -455,13 +452,6 @@ fn normalize_dns_host(raw: &str) -> Result<String, String> {
     Ok(host)
 }
 
-fn normalize_dns_ip(raw: &str) -> Result<String, String> {
-    let ip = raw.trim();
-    ip.parse::<IpAddr>()
-        .map(|addr| addr.to_string())
-        .map_err(|_| "DNS override ip must be a valid IPv4 or IPv6 address".to_string())
-}
-
 async fn propose_throttling_action(
     state: &Arc<AppState>,
     args: Value,
@@ -488,23 +478,31 @@ fn propose_throttling_action_from_config(
         );
     }
 
+    // Asking for one limit must not bring back another that was saved but switched off.
+    let sets_a_limit = latency_ms.is_some() || bandwidth_limit_kbps.is_some();
+    let enabled = enabled.unwrap_or(true);
+    let keep = |saved| {
+        if enabled && sets_a_limit && !current.enabled {
+            0
+        } else {
+            saved
+        }
+    };
     let next = ThrottlingConfig {
-        enabled: enabled.unwrap_or_else(|| {
-            if latency_ms.is_some() || bandwidth_limit_kbps.is_some() {
-                true
-            } else {
-                current.enabled
-            }
-        }),
-        latency_ms: latency_ms.unwrap_or(current.latency_ms),
-        bandwidth_limit_kbps: bandwidth_limit_kbps.unwrap_or(current.bandwidth_limit_kbps),
+        enabled,
+        latency_ms: latency_ms.unwrap_or(keep(current.latency_ms)),
+        bandwidth_limit_kbps: bandwidth_limit_kbps.unwrap_or(keep(current.bandwidth_limit_kbps)),
     };
     let summary = if !next.enabled {
         "Disable throttling".to_string()
     } else {
+        let bandwidth = match next.bandwidth_limit_kbps {
+            0 => "no bandwidth limit".to_string(),
+            limit => format!("a limit of {limit} kbps"),
+        };
         format!(
-            "Set throttling to {} ms latency and {} kbps bandwidth",
-            next.latency_ms, next.bandwidth_limit_kbps
+            "Set throttling to {} ms latency and {bandwidth}",
+            next.latency_ms
         )
     };
 
@@ -1028,6 +1026,21 @@ mod tests {
     }
 
     #[test]
+    fn dns_overrides_take_what_the_dns_page_takes() {
+        let propose = |ip: &str| {
+            let args = json!({ "host": "api.test.com", "ip": ip });
+            propose_dns_override_action_from_map(HashMap::new(), args)
+        };
+        for address in ["10.0.0.5", "2001:db8::1", "staging.test.com"] {
+            let action = propose(address).expect("dns proposal");
+            assert_eq!(action.payload["api.test.com"]["ip"], address);
+        }
+        for address in ["", "999.1.1.1", "http://staging.test.com"] {
+            assert!(propose(address).is_err(), "{address:?}");
+        }
+    }
+
+    #[test]
     fn dns_override_delete_proposes_item_delete() {
         use crate::middleware::plugins::dns_override::DnsOverrides;
         let action = propose_dns_override_action_from_map(
@@ -1045,21 +1058,35 @@ mod tests {
     }
 
     #[test]
-    fn throttling_proposal_preserves_unspecified_fields() {
-        let action = propose_throttling_action_from_config(
-            ThrottlingConfig {
-                enabled: false,
+    fn throttling_proposal_keeps_only_limits_in_force() {
+        let propose = |enabled, args| {
+            let saved = ThrottlingConfig {
+                enabled,
                 latency_ms: 50,
                 bandwidth_limit_kbps: 128,
-            },
-            json!({ "latency_ms": "250" }),
-        )
-        .expect("throttling proposal");
+            };
+            propose_throttling_action_from_config(saved, args).expect("throttling proposal")
+        };
+        for (was_on, args, on, latency, bandwidth) in [
+            (true, json!({ "latency_ms": "250" }), true, 250, 128),
+            (false, json!({ "latency_ms": 250 }), true, 250, 0),
+            (false, json!({ "bandwidth_limit_kbps": 64 }), true, 0, 64),
+            (false, json!({ "enabled": true }), true, 50, 128),
+            (true, json!({ "enabled": false }), false, 50, 128),
+        ] {
+            let payload = propose(was_on, args).payload;
+            assert_eq!(
+                payload,
+                json!({ "enabled": on, "latency_ms": latency, "bandwidth_limit_kbps": bandwidth })
+            );
+        }
 
+        let action = propose(false, json!({ "latency_ms": 250 }));
         assert_eq!(action.endpoint, "/admin/throttling");
-        assert_eq!(action.payload["enabled"], true);
-        assert_eq!(action.payload["latency_ms"], 250);
-        assert_eq!(action.payload["bandwidth_limit_kbps"], 128);
+        assert_eq!(
+            action.summary,
+            "Set throttling to 250 ms latency and no bandwidth limit"
+        );
         assert_eq!(action.preconditions.len(), 1);
         assert_eq!(action.preconditions[0].resource, "throttling");
     }

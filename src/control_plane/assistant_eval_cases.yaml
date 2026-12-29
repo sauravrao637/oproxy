@@ -45,7 +45,7 @@ cases:
       payload:
         enabled: true
         latency_ms: 500
-        bandwidth_limit_kbps: 128
+        bandwidth_limit_kbps: 0
 
   - id: rewrite_set_header
     prompt: add header x-debug=yes for GET /api/*
