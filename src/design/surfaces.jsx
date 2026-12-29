@@ -1182,7 +1182,7 @@ function MapLocalTab({ rules, onReload, editTarget, setEditTarget, showDisabled 
     } catch (e) { notifyError(e.message || e); }
   };
 
-  const fields = [{ key: 'file_path', label: 'Local path', type: 'file', placeholder: 'users.json or /absolute/path/or/dir', hint: 'Upload or paste to store a fixture in storage/map-local/, or type any path. A file is returned for every matching request; a directory maps the request path to a file inside it.' }];
+  const fields = [{ key: 'file_path', label: 'Local path', type: 'file', placeholder: 'users.json or /absolute/path/or/dir', hint: 'Upload or paste to store a fixture in storage/map-local/, or type any path. A file is returned for every matching request; a directory maps the whole request path to a file inside it, and answers 502 if there is none.' }];
 
   return (
     <>

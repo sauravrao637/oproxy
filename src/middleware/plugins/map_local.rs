@@ -6,7 +6,8 @@
 //!
 //! `file_path` can point to either a **file** (always served verbatim) or a
 //! **directory** (the request path is appended and the resulting file is
-//! served, after path-traversal checks).
+//! served, after path-traversal checks). The first rule that matches answers, with
+//! a 502 if it has no file to serve, so a mocked request never reaches its server.
 //!
 //! When a base path is configured, relative paths are resolved from it;
 //! absolute paths work as before for backward compatibility.
@@ -147,25 +148,47 @@ impl MapLocalMiddleware {
         )
     }
 
-    fn path_for_request(&self, root: &Path, request_path: &str) -> Result<Option<PathBuf>, String> {
+    fn path_for_request(&self, root: &Path, request_path: &str) -> Result<PathBuf, String> {
         if !root.exists() {
             return Err(format!("root path '{}' does not exist", root.display()));
         }
         if root.is_dir() {
             let candidate = root.join(request_path.trim_start_matches('/'));
-            let Ok(resolved) = candidate.canonicalize() else {
-                return Ok(None);
-            };
             let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-            return Ok(
-                (resolved.starts_with(canonical_root) && resolved.is_file()).then_some(resolved)
-            );
+            return candidate
+                .canonicalize()
+                .ok()
+                .filter(|file| file.starts_with(canonical_root) && file.is_file())
+                .ok_or_else(|| format!("'{}' has no file {request_path}", root.display()));
         }
         match root.canonicalize() {
-            Ok(path) if path.is_file() => Ok(Some(path)),
+            Ok(path) if path.is_file() => Ok(path),
             Ok(_) => Err(format!("'{}' is not a regular file", root.display())),
             Err(error) => Err(format!("'{}' is not accessible: {error}", root.display())),
         }
+    }
+
+    /// The file that a rule has for a request, or why there is none.
+    async fn serve(
+        &self,
+        rule: &MapLocalRule,
+        request_path: &str,
+    ) -> Result<InterceptedResponse, String> {
+        let root = self.resolve_path(&rule.file_path);
+        let path = self.path_for_request(&root, request_path)?;
+        let contents = tokio::fs::read(&path)
+            .await
+            .map_err(|error| format!("'{}' cannot be read: {error}", path.display()))?;
+        let mut headers = crate::middleware::HeaderMap::new();
+        headers.insert("Content-Type", mime_for_path(&path));
+        headers.insert("Content-Length", contents.len().to_string());
+        Ok(InterceptedResponse {
+            status: 200,
+            headers,
+            body: Bytes::from(contents),
+            tags: vec!["map-local".to_string()],
+            ..Default::default()
+        })
     }
 }
 
@@ -198,58 +221,31 @@ impl Middleware for MapLocalMiddleware {
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
         let rules = self.rules.read().await;
         let target = MatchTarget::from_request(ctx);
-        for rule in rules.iter().filter(|r| r.enabled) {
-            if !rule.location.matches(&target) {
-                continue;
+        let mut enabled = rules.iter().filter(|rule| rule.enabled);
+        let Some(rule) = enabled.find(|rule| rule.location.matches(&target)) else {
+            return MiddlewareAction::Continue;
+        };
+        ctx.push_flow(RequestFlowEvent::RuleMatched {
+            rule_kind: FlowRuleKind::MapLocal,
+            rule_id: rule.id.clone(),
+            rule_name: rule.name.clone(),
+        });
+        let (response, reason) = match self.serve(rule, &target.path).await {
+            Ok(response) => (response, FlowShortCircuitReason::MapLocalFile),
+            Err(message) => {
+                tracing::warn!(rule = %rule.name, %message, "map_local has no file to serve");
+                let response = map_local_error(message);
+                (response, FlowShortCircuitReason::MapLocalError)
             }
-            ctx.push_flow(RequestFlowEvent::RuleMatched {
-                rule_kind: FlowRuleKind::MapLocal,
-                rule_id: rule.id.clone(),
-                rule_name: rule.name.clone(),
-            });
-            let file_path = self.resolve_path(&rule.file_path);
-            let path_to_serve = match self.path_for_request(&file_path, &target.path) {
-                Ok(Some(path)) => path,
-                Ok(None) => continue,
-                Err(message) => {
-                    tracing::warn!(path=%file_path.display(), %message, "map_local resolution failed");
-                    ctx.mock_response = Some(map_local_error(message));
-                    ctx.push_flow(RequestFlowEvent::ShortCircuited {
-                        reason: FlowShortCircuitReason::MapLocalError,
-                        status: 502,
-                        rule_id: Some(rule.id.clone()),
-                        rule_name: Some(rule.name.clone()),
-                    });
-                    return MiddlewareAction::StopAndReturn;
-                }
-            };
-            match tokio::fs::read(&path_to_serve).await {
-                Ok(contents) => {
-                    let ct = mime_for_path(&path_to_serve);
-                    let mut headers = crate::middleware::HeaderMap::new();
-                    headers.insert("Content-Type".to_string(), ct.to_string());
-                    headers.insert("Content-Length".to_string(), contents.len().to_string());
-                    ctx.mock_response = Some(InterceptedResponse {
-                        status: 200,
-                        headers,
-                        body: Bytes::from(contents),
-                        tags: vec!["map-local".to_string()],
-                        ..Default::default()
-                    });
-                    ctx.push_flow(RequestFlowEvent::ShortCircuited {
-                        reason: FlowShortCircuitReason::MapLocalFile,
-                        status: 200,
-                        rule_id: Some(rule.id.clone()),
-                        rule_name: Some(rule.name.clone()),
-                    });
-                    return MiddlewareAction::StopAndReturn;
-                }
-                Err(e) => {
-                    tracing::warn!(path=%path_to_serve.display(), error=%e, "map_local: read failed");
-                }
-            }
-        }
-        MiddlewareAction::Continue
+        };
+        ctx.push_flow(RequestFlowEvent::ShortCircuited {
+            reason,
+            status: response.status,
+            rule_id: Some(rule.id.clone()),
+            rule_name: Some(rule.name.clone()),
+        });
+        ctx.mock_response = Some(response);
+        MiddlewareAction::StopAndReturn
     }
 }
 
@@ -361,13 +357,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn directory_missing_path_falls_through() {
+    async fn a_directory_without_the_file_answers_for_the_server() {
         let dir = std::env::temp_dir().join("map_local_test_dir_miss");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let mw = MapLocalMiddleware::new(vec![rule("dir.mock", None, dir.to_str().unwrap())]);
-        let mut ctx = req("dir.mock", "/nonexistent.txt");
-        let action = mw.on_request(&mut ctx).await;
-        assert_eq!(action, MiddlewareAction::Continue);
+        for path in ["/nonexistent.txt", "/", "/../map_local_test_dir_miss"] {
+            let mut ctx = req("dir.mock", path);
+            let action = mw.on_request(&mut ctx).await;
+            assert_eq!(action, MiddlewareAction::StopAndReturn, "{path}");
+            assert_eq!(ctx.mock_response.unwrap().status, 502, "{path}");
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

@@ -23,6 +23,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Requests that lead back to oproxy are found by address, on all of its ports. Names such as
   `localhost.` or that of the machine sent them round in circles, and so did WebSockets.
+- A Map Local directory answers 502 when it has no file for a request, as documented. The request
+  went to the real server.
 - Messages may have 1,024 headers. More than 100 gave a 502 or 431.
 - Bodies with a transfer coding besides `chunked` are refused instead of arriving without the
   header that names it.
