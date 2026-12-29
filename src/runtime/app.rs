@@ -8,6 +8,7 @@ use crate::transport::socks5::ProxySocks5Service;
 use crate::transport::{TransportContext, http::ProxyHttpService};
 
 use super::StartupError;
+use super::listeners::{Sockets, with_certificate};
 
 struct RuntimeTimeouts {
     connect: Duration,
@@ -40,7 +41,8 @@ pub async fn run() -> Result<(), StartupError> {
         tracing::warn!(warning = %w, "Config validation");
     }
 
-    let services = super::state::build_runtime_services(&config).await?;
+    let sockets = Sockets::bind(&config).await?;
+    let services = super::state::build_runtime_services(&config, sockets.ports()).await?;
     let timeouts = build_timeouts(&config);
 
     // Best-effort, non-blocking update check (notify only).
@@ -50,7 +52,13 @@ pub async fn run() -> Result<(), StartupError> {
         ));
     }
 
-    let listeners = bind_listeners(&config, &services.ca).await?;
+    let listeners = BoundListeners {
+        http: sockets.http,
+        https: with_certificate(sockets.https, &services.ca).await,
+        socks5: sockets.socks5,
+        #[cfg(feature = "http3")]
+        http3: super::listeners::bind_http3_listener(&config, &services.ca).await,
+    };
     log_startup_summary(&config, &listeners);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -247,20 +255,6 @@ fn build_timeouts(config: &crate::config::Config) -> RuntimeTimeouts {
         idle: (config.idle_timeout_secs > 0).then(|| Duration::from_secs(config.idle_timeout_secs)),
         shutdown_grace: Duration::from_secs(config.shutdown_grace_secs),
     }
-}
-
-async fn bind_listeners(
-    config: &crate::config::Config,
-    ca: &std::sync::Arc<crate::certs::CertificateAuthority>,
-) -> Result<BoundListeners, StartupError> {
-    Ok(BoundListeners {
-        http: super::listeners::bind_http_listener(config).await?,
-        https: super::listeners::bind_https_listener(config, ca).await?,
-        socks5: super::listeners::bind_socks5_listener(config).await?,
-
-        #[cfg(feature = "http3")]
-        http3: super::listeners::bind_http3_listener(config, ca).await,
-    })
 }
 
 fn build_control_plane_app(state: Arc<super::state::AppState>) -> axum::Router {

@@ -11,9 +11,9 @@ pub(crate) struct OwnAddress {
 impl OwnAddress {
     /// `host` is an address as in the settings, where IPv6 has brackets.
     pub(super) fn new(host: &str, ports: Vec<u16>) -> Self {
-        let host = host.trim().trim_matches(['[', ']']).parse();
+        let host = host.trim().trim_matches(['[', ']']).parse::<IpAddr>();
         Self {
-            host: host.unwrap_or(Ipv4Addr::LOCALHOST.into()),
+            host: host.map_or(Ipv4Addr::LOCALHOST.into(), |host| host.to_canonical()),
             ports,
         }
     }
@@ -25,13 +25,12 @@ impl OwnAddress {
     /// Whether a connection to `address` arrives at oproxy.
     pub(crate) fn is_at(&self, address: SocketAddr) -> bool {
         let ip = address.ip().to_canonical();
-        // Systems connect to the unspecified address as to the loopback one.
-        let is_loopback = ip.is_loopback() || ip.is_unspecified();
         self.uses_port(address.port())
             && if self.host.is_unspecified() {
-                is_loopback || is_of_this_machine(ip)
+                ip.is_loopback() || is_of_this_machine(ip)
             } else {
-                ip == self.host || (is_loopback && self.host.is_loopback())
+                // Systems connect to the unspecified address as to a loopback one.
+                ip == self.host || (ip.is_unspecified() && self.host.is_loopback())
             }
     }
 }
@@ -53,7 +52,12 @@ mod tests {
             ("127.0.0.1", "127.0.0.1:81", true),
             ("127.0.0.1", "127.0.0.1:82", false),
             ("127.0.0.1", "0.0.0.0:80", true),
+            ("127.0.0.1", "127.0.0.2:80", false),
+            ("127.0.0.1", "[::1]:80", false),
             ("127.0.0.1", "192.0.2.1:80", false),
+            ("[::ffff:127.0.0.1]", "127.0.0.1:80", true),
+            ("[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:80", true),
+            ("0.0.0.0", "0.0.0.0:80", true),
             ("0.0.0.0", "127.0.0.2:80", true),
             ("0.0.0.0", "[::ffff:127.0.0.1]:80", true),
             ("0.0.0.0", "192.0.2.1:80", false),

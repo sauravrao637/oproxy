@@ -531,8 +531,29 @@ async fn oproxy_does_not_forward_to_any_of_its_ports() {
         .unwrap();
     let main_port = proxy.app.base.rsplit(':').next().unwrap();
     for port in [main_port, &proxy.socks5_port.to_string()] {
-        let url = format!("http://127.0.0.2:{port}/");
+        let url = format!("http://localhost.:{port}/");
         let reply = through.get(&url).send().await.unwrap();
         assert_eq!(reply.status(), 404, "{url}");
     }
+}
+
+/// oproxy starts without the listeners whose ports are taken.
+#[tokio::test]
+async fn ports_that_others_have_taken_are_not_its_own() {
+    let port = server(|mut stream| async move {
+        let _ = stream.read(&mut [0; 1024]).await;
+        let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let _ = stream.write_all(reply).await;
+    })
+    .await;
+    let settings = json!({"https_port": port, "socks5_port": port});
+    let (app, directory) = Application::with_settings(settings).await;
+    let through = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&app.base).unwrap())
+        .build()
+        .unwrap();
+    let reply = through.get(format!("http://127.0.0.1:{port}/")).send();
+    assert_eq!(reply.await.unwrap().status(), 200);
+    drop(app);
+    let _ = std::fs::remove_dir_all(directory);
 }
