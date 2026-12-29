@@ -418,3 +418,94 @@ async fn a_client_that_does_not_trust_oproxy_is_shown() {
     let reason = session["response"]["body"].as_str().unwrap();
     assert!(reason.contains("may not trust"), "{reason}");
 }
+
+#[tokio::test]
+async fn silent_clients_hear_when_the_server_is_gone() {
+    let leaving = server(|stream| async move { drop(stream) }).await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let proxy = Proxy::start(true).await;
+    for via in [Via::Connect, Via::Socks5] {
+        for (port, status) in [(leaving, 200), (closed_port, 502)] {
+            let mut stream = proxy.tunnel(via, port).await.unwrap();
+            let mut byte = [0];
+            let ending = tokio::time::timeout(Duration::from_secs(8), stream.read(&mut byte));
+            let end = ending.await.expect("the tunnel stayed open");
+            assert!(!matches!(end, Ok(1..)), "{via:?}: {end:?}");
+            drop(stream);
+            assert_eq!(proxy.session().await["response"]["status"], status);
+            proxy.forget().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_clients_use_one_connection() {
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = connections.clone();
+    let port = server(move |stream| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        echo(stream)
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let stream = proxy.tunnel(Via::Socks5, port).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(converse(stream, b"\x01raw").await, "\x01raw");
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn requests_that_arrive_in_pieces_are_read() {
+    let port = server(|mut stream| async move {
+        let _ = stream.read(&mut [0; 4096]).await;
+        let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+        let _ = stream.write_all(reply).await;
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let rest = format!("a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    for (first, second) in [("G", "ET /"), ("GET ", "/")] {
+        let mut stream = proxy.tunnel(Via::Socks5, port).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.write_all(first.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stream
+            .write_all((second.to_string() + &rest).as_bytes())
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.ends_with("ok"), "{first:?}: {reply}");
+        let uri = &proxy.session().await["request"]["uri"];
+        assert_eq!(uri, &format!("http://127.0.0.1:{port}/a"));
+        proxy.forget().await;
+    }
+}
+
+#[tokio::test]
+async fn websocket_replies_lose_what_was_for_one_connection() {
+    use tungstenite::handshake::server::{Request, Response};
+    let port = server(|stream| async move {
+        #[allow(clippy::result_large_err, reason = "tungstenite wants this type")]
+        let answer = |_: &Request, mut reply: Response| {
+            let headers = reply.headers_mut();
+            headers.insert("connection", "upgrade, x-internal".parse().unwrap());
+            headers.insert("x-internal", "1".parse().unwrap());
+            headers.insert("keep-alive", "timeout=5".parse().unwrap());
+            headers.insert("set-cookie", "a=1".parse().unwrap());
+            Ok(reply)
+        };
+        let _ = tokio_tungstenite::accept_hdr_async(stream, answer).await;
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let stream = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let url = format!("ws://127.0.0.1:{port}/live");
+    let (_, reply) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
+    let headers = reply.headers();
+    assert!(!headers.contains_key("x-internal"), "{headers:?}");
+    assert!(!headers.contains_key("keep-alive"), "{headers:?}");
+    assert_eq!(headers["set-cookie"], "a=1");
+}

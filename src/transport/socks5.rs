@@ -54,7 +54,7 @@ impl ProxySocks5Service {
         let Some(target) = self.accept_target(&mut stream).await else {
             return;
         };
-        let opened = Tunnel::open(self.context.clone(), target, peer).await;
+        let opened = Tunnel::open(self.context.clone(), target, peer, shutdown.clone()).await;
         let code = match &opened {
             Ok(_) => SUCCEEDED,
             Err(refusal) => match refusal.status {

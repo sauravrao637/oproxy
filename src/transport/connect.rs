@@ -21,7 +21,7 @@ pub async fn handle_connect(
         let message = "CONNECT needs a host, and optionally a port";
         return (StatusCode::BAD_REQUEST, message).into_response();
     };
-    let tunnel = match Tunnel::open(context.clone(), target, peer).await {
+    let tunnel = match Tunnel::open(context.clone(), target, peer, shutdown.clone()).await {
         Ok(tunnel) => tunnel,
         Err(refusal) => return (refusal.status, refusal.message).into_response(),
     };

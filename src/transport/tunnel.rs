@@ -118,17 +118,19 @@ pub struct Tunnel {
     request: RequestContext,
     /// Tunnels whose requests are read have one only if a tunnel rule applied.
     session: Option<TunnelSession>,
-    /// Set if the server must answer before the client is told that all is well.
+    /// The connection to the server, once there is one.
     upstream: Option<TcpStream>,
 }
 
 impl Tunnel {
     /// Applies the rules for tunnels, and connects to the server if oproxy does not
-    /// read tunnels.
+    /// read tunnels. If it does, a mock may answer for a server that does not exist,
+    /// so the client gets its tunnel first.
     pub async fn open(
         context: TransportContext,
         target: TunnelTarget,
         peer: Option<std::net::SocketAddr>,
+        mut shutdown: watch::Receiver<bool>,
     ) -> Result<Self, Refusal> {
         let mut tunnel = Self {
             request: target.request(peer),
@@ -137,7 +139,14 @@ impl Tunnel {
             session: None,
             upstream: None,
         };
-        match tunnel.admit().await {
+        let admitted = tokio::select! {
+            admitted = tunnel.admit() => admitted,
+            _ = wait_for_shutdown(&mut shutdown) => {
+                let message = "oproxy is shutting down";
+                Err(Refusal::new(StatusCode::SERVICE_UNAVAILABLE, message))
+            }
+        };
+        match admitted {
             Ok(()) => Ok(tunnel),
             Err(refusal) => {
                 tunnel.record_failure(&refusal).await;
@@ -227,18 +236,15 @@ impl Tunnel {
         };
 
         let access = self.apply_access_rules().await;
-        let first = tokio::select! {
-            first = self.who_speaks_first(&mut io, access.is_ok()) => first,
+        let sent = tokio::select! {
+            sent = self.first_bytes(&mut io, access.is_ok()) => sent,
             _ = wait_for_shutdown(&mut shutdown) => return,
         };
-        let sent = match first {
-            First::Client(sent) => sent,
-            First::Server(upstream) => {
-                self.upstream = Some(upstream);
-                Vec::new()
-            }
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(refusal) => return self.record_failure(&refusal).await,
         };
-        let traffic = Traffic::of(&sent);
+        let traffic = Traffic::of(&sent).unwrap_or(Traffic::Other);
         let io = PrefixedIo::new(sent, io);
         let authority = self.target.authority();
         match traffic {
@@ -267,26 +273,35 @@ impl Tunnel {
         }
     }
 
-    /// Waits for the first bytes. A silent client may be waiting for the server.
-    async fn who_speaks_first(&self, io: &mut impl ClientStream, may_connect: bool) -> First {
+    /// Reads the first bytes of the client. There are none if the server speaks
+    /// first, which a silent client may be waiting for.
+    async fn first_bytes(
+        &mut self,
+        io: &mut impl ClientStream,
+        may_connect: bool,
+    ) -> Result<Vec<u8>, Refusal> {
+        let mut sent = Vec::with_capacity(8192);
         let server_speaks = async {
             sleep(CLIENT_SPEAKS_FIRST).await;
-            if may_connect
-                && let Ok(upstream) = self.connect().await
-                && upstream.peek(&mut [0]).await.is_ok_and(|read| read > 0)
-            {
-                return upstream;
+            if !may_connect {
+                return std::future::pending().await;
             }
-            std::future::pending().await
+            let upstream = self.connect().await?;
+            // It may also hang up, which the client is then to hear.
+            let _ = self.upstream.insert(upstream).peek(&mut [0]).await;
+            Ok(())
         };
-        let mut sent = vec![0; 8192];
         tokio::select! {
-            read = io.read(&mut sent) => {
-                sent.truncate(read.unwrap_or(0));
-                First::Client(sent)
-            }
-            upstream = server_speaks => First::Server(upstream),
+            _ = io.read_buf(&mut sent) => {}
+            spoken = server_speaks => spoken?,
         }
+        while Traffic::of(&sent).is_none() {
+            let more = timeout(CLIENT_SPEAKS_FIRST, io.read_buf(&mut sent)).await;
+            if !matches!(more, Ok(Ok(1..))) {
+                break;
+            }
+        }
+        Ok(sent)
     }
 
     fn leads_back(&self) -> bool {
@@ -300,10 +315,16 @@ impl Tunnel {
         self.session().await;
         let mut upstream = match self.upstream.take() {
             Some(upstream) => upstream,
-            None => match self.connect().await {
-                Ok(upstream) => upstream,
-                Err(refusal) => return self.record_failure(&refusal).await,
-            },
+            None => {
+                let connected = tokio::select! {
+                    connected = self.connect() => connected,
+                    _ = wait_for_shutdown(shutdown) => return,
+                };
+                match connected {
+                    Ok(upstream) => upstream,
+                    Err(refusal) => return self.record_failure(&refusal).await,
+                }
+            }
         };
         tokio::select! {
             copied = tokio::io::copy_bidirectional(&mut io, &mut upstream) => {
@@ -370,11 +391,6 @@ impl Tunnel {
     }
 }
 
-enum First {
-    Client(Vec<u8>),
-    Server(TcpStream),
-}
-
 /// What a client sends through a tunnel.
 #[derive(Debug, PartialEq, Eq)]
 enum Traffic {
@@ -384,32 +400,95 @@ enum Traffic {
 }
 
 impl Traffic {
-    /// Tells from the first bytes that arrived together.
-    fn of(sent: &[u8]) -> Self {
+    /// Tells from the first bytes, or `None` if there are too few of them.
+    fn of(sent: &[u8]) -> Option<Self> {
         match sent.first() {
-            Some(&TLS_HANDSHAKE_RECORD) => Self::Tls,
-            Some(_) if starts_http1(sent) => Self::Http,
-            _ => Self::Other,
+            Some(&TLS_HANDSHAKE_RECORD) => Some(Self::Tls),
+            Some(_) => starts_http1(sent).map(|http| if http { Self::Http } else { Self::Other }),
+            None => Some(Self::Other),
         }
     }
 }
 
 /// Whether a request line of HTTP/1 comes first, for a path on the server. The line
 /// may be longer than what has arrived.
-fn starts_http1(sent: &[u8]) -> bool {
+///
+/// `OPTIONS *` is for the server as a whole. The HTTP client cannot send it, so it is
+/// better passed on unread.
+fn starts_http1(sent: &[u8]) -> Option<bool> {
+    const LONGEST_METHOD: usize = 32;
     let line = sent.split(|&byte| byte == b'\n').next().unwrap_or(sent);
     let complete = line.len() < sent.len();
     let mut parts = line.trim_ascii_end().split(|&byte| byte == b' ');
     let is_method = |method: &[u8]| {
         !method.is_empty()
+            && method.len() <= LONGEST_METHOD
             && method
                 .iter()
                 .all(|byte| byte.is_ascii_uppercase() || *byte == b'-')
     };
-    parts.next().is_some_and(is_method)
-        && parts.next().is_some_and(|path| path.starts_with(b"/"))
-        && (!complete
-            || parts
-                .next()
-                .is_some_and(|version| version.starts_with(b"HTTP/1.")))
+    if !parts.next().is_some_and(is_method) {
+        return Some(false);
+    }
+    let Some(path) = parts.next() else {
+        return complete.then_some(false);
+    };
+    let is_version = |version: &[u8]| version.starts_with(b"HTTP/1.");
+    Some(path.starts_with(b"/") && (!complete || parts.next().is_some_and(is_version)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traffic_is_told_by_its_first_bytes() {
+        for (sent, traffic) in [
+            (&b"\x16\x03\x01"[..], Some(Traffic::Tls)),
+            (b"GET /a HTTP/1.1\r\n", Some(Traffic::Http)),
+            (b"GET /a-long-path-that-goes-o", Some(Traffic::Http)),
+            (b"G", None),
+            (b"GET", None),
+            (b"GET ", None),
+            (b"", Some(Traffic::Other)),
+            (b"\0GET /", Some(Traffic::Other)),
+            (b"QUIT\r\n", Some(Traffic::Other)),
+            (b"EHLO me\r\n", Some(Traffic::Other)),
+            (b"GET /a\r\n", Some(Traffic::Other)),
+            (b"OPTIONS * HTTP/1.1\r\n", Some(Traffic::Other)),
+            (&[b'A'; 40], Some(Traffic::Other)),
+        ] {
+            let shown = String::from_utf8_lossy(sent);
+            assert_eq!(Traffic::of(sent), traffic, "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_does_not_wait_for_a_tunnel_to_open() {
+        let context = TransportContext::for_tests();
+        let slow: crate::middleware::plugins::mock::MockRule = serde_json::from_value(serde_json::json!({
+            "name": "slow", "enabled": true, "location": {},
+            "behavior": {"type": "tunnel_decision", "decision": {"allow": true, "delay_ms": 60_000}},
+        }))
+        .unwrap();
+        context.mock_rules.write().await.push(slow);
+        let target = TunnelTarget {
+            via: Via::Socks5,
+            host: "a.test".into(),
+            port: 1,
+        };
+        let (stop, shutdown) = watch::channel(false);
+        let opening = tokio::spawn(Tunnel::open(context, target, None, shutdown));
+        sleep(Duration::from_millis(50)).await;
+        assert!(!opening.is_finished());
+        stop.send(true).unwrap();
+        let opened = timeout(Duration::from_secs(5), opening)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            opened.err().unwrap().status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 }
