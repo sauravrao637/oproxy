@@ -107,7 +107,7 @@ impl ProxyEngine {
                 rule_name: None,
             });
         }
-        if self.is_self_proxy(&url, address) {
+        if self.leads_back(&url, address).await {
             if destination.is_none() && address.is_none() {
                 return Err((
                     StatusCode::NOT_FOUND,
@@ -193,51 +193,21 @@ impl ProxyEngine {
         }
     }
 
-    /// Whether a URL leads back to oproxy.
-    pub(crate) fn is_self_proxy(&self, target_url: &str, address: Option<IpAddr>) -> bool {
-        let Ok(url) = reqwest::Url::parse(target_url) else {
+    /// Whether a URL leads back to oproxy, at `address` if an override gives one.
+    pub(crate) async fn leads_back(&self, url: &str, address: Option<IpAddr>) -> bool {
+        let port = reqwest::Url::parse(url).ok();
+        let port = port.and_then(|url| url.port_or_known_default());
+        let (Some(host), Some(port)) = (host_of(url), port) else {
             return false;
         };
-        let Some(host) = url.host_str() else {
-            return false;
-        };
-        let host_clean = address.map_or_else(|| host.to_ascii_lowercase(), |ip| ip.to_string());
-
-        let target_port = url
-            .port()
-            .unwrap_or_else(|| if url.scheme() == "https" { 443 } else { 80 });
-
-        if target_port != self.bind_port {
+        if !self.own_address.uses_port(port) {
             return false;
         }
-
-        // 1. Loopback and wildcard hosts
-        if matches!(
-            host_clean.as_str(),
-            "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "[::]"
-        ) {
-            return true;
-        }
-
-        // 2. Direct match with configured bind_host
-        let bind_host_clean = self
-            .bind_host
-            .split(':')
-            .next()
-            .unwrap_or(&self.bind_host)
-            .trim()
-            .to_ascii_lowercase();
-        if host_clean == bind_host_clean {
-            return true;
-        }
-        // 3. If bound to wildcard, check matching LAN hosts
-        if matches!(bind_host_clean.as_str(), "0.0.0.0" | "::" | "[::]")
-            && self.self_lan_hosts.contains(&host_clean)
-        {
-            return true;
-        }
-
-        false
+        let host = address.map_or(host, |address| address.to_string());
+        // Not every resolver knows `localhost.`, which is the same name.
+        tokio::net::lookup_host((host.trim_end_matches('.'), port))
+            .await
+            .is_ok_and(|mut found| found.any(|address| self.own_address.is_at(address)))
     }
 }
 

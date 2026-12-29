@@ -9,7 +9,7 @@ pub async fn create_test_engine() -> ProxyEngine {
         middleware_chain: chain,
         ca: None,
         mitm_enabled: false,
-        bind_port: 8080,
+        bind_ports: vec![8080],
         bind_host: "127.0.0.1".to_string(),
         timeout_secs: 30,
         max_body_bytes: 10 * 1024 * 1024,

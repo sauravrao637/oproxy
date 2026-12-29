@@ -555,3 +555,19 @@ async fn websocket_replies_lose_what_was_for_one_connection() {
     assert!(!headers.contains_key("keep-alive"), "{headers:?}");
     assert_eq!(headers["set-cookie"], "a=1");
 }
+
+#[tokio::test]
+async fn oproxy_does_not_forward_to_any_of_its_ports() {
+    let proxy = Proxy::start(true).await;
+    let through = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&proxy.app.base).unwrap())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let main_port = proxy.app.base.rsplit(':').next().unwrap();
+    for port in [main_port, &proxy.socks5_port.to_string()] {
+        let url = format!("http://127.0.0.2:{port}/");
+        let reply = through.get(&url).send().await.unwrap();
+        assert_eq!(reply.status(), 404, "{url}");
+    }
+}

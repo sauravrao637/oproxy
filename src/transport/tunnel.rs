@@ -14,7 +14,7 @@
     )
 )]
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -74,7 +74,7 @@ impl TunnelTarget {
         authority(&self.host, self.port)
     }
 
-    fn request(&self, peer: Option<std::net::SocketAddr>) -> RequestContext {
+    fn request(&self, peer: Option<SocketAddr>) -> RequestContext {
         let (scheme, wire) = match self.via {
             Via::Connect => ("https", WireProtocol::Http1),
             Via::Socks5 => ("socks5", WireProtocol::Socks5),
@@ -120,6 +120,7 @@ pub struct Tunnel {
     context: TransportContext,
     target: TunnelTarget,
     request: RequestContext,
+    client: Option<SocketAddr>,
     /// Tunnels whose requests are read have one only if a tunnel rule applied.
     session: Option<TunnelSession>,
     /// The connection to the server, once there is one.
@@ -133,11 +134,12 @@ impl Tunnel {
     pub async fn open(
         context: TransportContext,
         target: TunnelTarget,
-        peer: Option<std::net::SocketAddr>,
+        peer: Option<SocketAddr>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<Self, Refusal> {
         let mut tunnel = Self {
             request: target.request(peer),
+            client: peer,
             context,
             target,
             session: None,
@@ -265,7 +267,7 @@ impl Tunnel {
             }
             // A client that reaches the web UI through a tunnel must not get proxied
             // requests to oproxy itself.
-            Traffic::Http if !self.leads_back() => {
+            Traffic::Http if !self.leads_back().await => {
                 serve_intercepted_http(io, format!("http://{authority}"), false, client).await;
                 self.record_interception();
             }
@@ -319,9 +321,20 @@ impl Tunnel {
         Ok(sent)
     }
 
-    fn leads_back(&self) -> bool {
+    async fn leads_back(&self) -> bool {
         let url = format!("http://{}", self.target.authority());
-        self.context.engine.is_self_proxy(&url, None)
+        self.context.engine.leads_back(&url, None).await
+    }
+
+    /// Whether oproxy would take a client from another machine for a local one, which
+    /// may use the admin API without a token.
+    fn hides_a_remote_client(&self, upstream: &TcpStream) -> bool {
+        let is_loopback = |address: SocketAddr| address.ip().to_canonical().is_loopback();
+        !self.client.is_some_and(is_loopback)
+            && upstream.local_addr().is_ok_and(is_loopback)
+            && upstream
+                .peer_addr()
+                .is_ok_and(|address| self.context.engine.own_address.is_at(address))
     }
 
     /// Copies bytes both ways. An unread tunnel cannot tell when it is idle, so a
@@ -364,6 +377,10 @@ impl Tunnel {
         let host = host.as_deref().unwrap_or(&self.target.host);
         let connecting = TcpStream::connect((host, self.target.port));
         match timeout(self.context.connect_timeout, connecting).await {
+            Ok(Ok(upstream)) if self.hides_a_remote_client(&upstream) => {
+                let message = "Other machines cannot reach oproxy itself through a tunnel";
+                Err(Refusal::new(StatusCode::FORBIDDEN, message))
+            }
             Ok(Ok(upstream)) => Ok(upstream),
             Ok(Err(error)) => {
                 let message = format!("The server could not be reached: {error}");
@@ -456,6 +473,7 @@ fn starts_http1(sent: &[u8]) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::engine::{ProxyEngine, ProxyEngineConfig};
 
     #[test]
     fn traffic_is_told_by_its_first_bytes() {
@@ -508,5 +526,38 @@ mod tests {
             opened.err().unwrap().status,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    /// The admin API trusts local clients, and a tunnel from oproxy looks like one.
+    #[tokio::test]
+    async fn only_local_clients_reach_oproxy_through_a_tunnel() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let own = listener.local_addr().unwrap();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = other.local_addr().unwrap();
+        let mut context = TransportContext::for_tests();
+        context.engine = std::sync::Arc::new(ProxyEngine::new(ProxyEngineConfig {
+            bind_ports: vec![own.port()],
+            ..Default::default()
+        }));
+        let (_stop, shutdown) = watch::channel(false);
+        let remote = "192.0.2.1:5000".parse().ok();
+        for (client, port, allowed) in [
+            ("127.0.0.1:5000".parse().ok(), own.port(), true),
+            ("[::ffff:127.0.0.1]:5000".parse().ok(), own.port(), true),
+            (remote, own.port(), false),
+            (None, own.port(), false),
+            (remote, other.port(), true),
+        ] {
+            let target = TunnelTarget {
+                via: Via::Connect,
+                host: "localhost".into(),
+                port,
+            };
+            let opened = Tunnel::open(context.clone(), target, client, shutdown.clone()).await;
+            let refused = opened.err().map(|refusal| refusal.status);
+            let expected = (!allowed).then_some(StatusCode::FORBIDDEN);
+            assert_eq!(refused, expected, "{client:?} to port {port}");
+        }
     }
 }

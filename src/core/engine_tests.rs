@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::core::engine::{ProxyEngine, ProxyEngineConfig, TunnelSession};
+    use crate::core::engine::{NotOpened, ProxyEngine, ProxyEngineConfig, TunnelSession};
     use crate::middleware::chain::MiddlewareChain;
     use crate::middleware::matcher::Location;
     use crate::middleware::plugins::inspection::InspectionMiddleware;
@@ -325,23 +325,53 @@ mod tests {
             middleware_chain: Arc::new(RwLock::new(MiddlewareChain::new())),
             mitm_enabled: false,
             bind_host: "0.0.0.0".to_string(),
+            bind_ports: vec![8080, 1080],
             ..Default::default()
         }));
 
-        // Target: http://0.0.0.0:8080/
-        let req = Request::builder()
-            .method("GET")
-            .uri("http://0.0.0.0:8080/")
-            .header("host", "0.0.0.0:8080")
-            .body(Body::empty())
-            .unwrap();
+        for host in [
+            "0.0.0.0:8080",
+            "127.0.0.1:8080",
+            "127.0.0.2:8080",
+            "localhost:8080",
+            "localhost.:8080",
+            "LOCALHOST:1080",
+            "[::1]:8080",
+            "[::ffff:127.0.0.1]:8080",
+        ] {
+            let req = Request::builder()
+                .uri(format!("http://{host}/"))
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            let res = engine.clone().handle_request(req).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{host}");
+            let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("This is oproxy itself"), "{host}: {text}");
 
-        let res = engine.handle_request(req).await;
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
-        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("This is oproxy itself"));
+            let url = format!("ws://{host}/");
+            let opened = engine.open_websocket(&url, &Default::default()).await;
+            let Err(NotOpened::Failed(reason)) = opened else {
+                panic!("a WebSocket to {host} must fail");
+            };
+            assert!(reason.contains("leads back"), "{host}: {reason}");
+
+            // As rules such as Map Remote send it.
+            let req = Request::get("http://shop.test/")
+                .body(Body::empty())
+                .unwrap();
+            let to = Some(format!("http://{host}"));
+            let res = engine
+                .clone()
+                .handle_request_with_destination(req, to)
+                .await;
+            assert_eq!(res.status(), StatusCode::BAD_GATEWAY, "{host}");
+            let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("loop detected"), "{host}: {text}");
+        }
     }
 }

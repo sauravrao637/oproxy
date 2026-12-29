@@ -47,6 +47,10 @@ impl ProxyEngine {
             .apply_dns_override(&mut url, &mut headers)
             .await
             .map_err(NotOpened::Failed)?;
+        let address = instead.as_ref().map(|instead| instead.address);
+        if self.leads_back(&url, address).await {
+            return Err(NotOpened::Failed("It leads back to oproxy".to_string()));
+        }
         let upstream = PreparedUpstream {
             url,
             headers,

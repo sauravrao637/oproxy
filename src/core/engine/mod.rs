@@ -9,6 +9,7 @@ mod clients;
 #[cfg(test)]
 mod dependency_tests;
 mod in_flight;
+mod own_address;
 mod receive;
 mod recording;
 mod reply;
@@ -38,6 +39,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use clients::{ClientSettings, UpstreamClients};
+use own_address::OwnAddress;
 use reply::Delivery;
 use reqwest::Client;
 use std::sync::{
@@ -82,11 +84,7 @@ pub struct ProxyEngine {
     /// larger ones are streamed straight through instead. Not currently
     /// hot-reloadable (config/env-only), unlike `max_body_bytes`.
     stream_threshold_bytes: u64,
-    pub(crate) bind_port: u16,
-    pub(crate) bind_host: String,
-    /// LAN/host IPs of this proxy, resolved once at construction. Used for
-    /// self-proxy loop detection when bound to a wildcard address.
-    self_lan_hosts: Vec<String>,
+    pub(crate) own_address: OwnAddress,
     /// If set, injected as `alt-svc` on every forwarded response to advertise
     /// the HTTP/3 listener. Built once from `Config.http3_port` at startup.
     /// Set once during startup via [`ProxyEngine::set_alt_svc_header`]; a
@@ -112,7 +110,7 @@ pub struct ProxyEngine {
 ///     middleware_chain: Arc::new(RwLock::new(MiddlewareChain::new())),
 ///     ca: None,
 ///     mitm_enabled: false,
-///     bind_port: 8080,
+///     bind_ports: vec![8080],
 ///     bind_host: "127.0.0.1".to_string(),
 ///     timeout_secs: 30,
 ///     max_body_bytes: 10 * 1024 * 1024,
@@ -128,7 +126,8 @@ pub struct ProxyEngineConfig {
     pub middleware_chain: Arc<RwLock<MiddlewareChain>>,
     pub ca: Option<Arc<crate::certs::CertificateAuthority>>,
     pub mitm_enabled: bool,
-    pub bind_port: u16,
+    /// Every TCP port that oproxy listens on.
+    pub bind_ports: Vec<u16>,
     pub bind_host: String,
     pub timeout_secs: u64,
     pub max_body_bytes: usize,
@@ -150,7 +149,7 @@ impl Default for ProxyEngineConfig {
             middleware_chain: Arc::new(RwLock::new(MiddlewareChain::new())),
             ca: None,
             mitm_enabled: false,
-            bind_port: 8080,
+            bind_ports: vec![8080],
             bind_host: "127.0.0.1".to_string(),
             timeout_secs: 30,
             max_body_bytes: 10 * 1024 * 1024,
@@ -169,7 +168,7 @@ impl ProxyEngine {
             middleware_chain,
             ca,
             mitm_enabled,
-            bind_port,
+            bind_ports,
             bind_host,
             timeout_secs,
             max_body_bytes,
@@ -193,11 +192,7 @@ impl ProxyEngine {
             short_circuit_session_manager: Arc::new(RwLock::new(None)),
             max_body_bytes: Arc::new(AtomicUsize::new(max_body_bytes)),
             stream_threshold_bytes,
-            bind_port,
-            bind_host,
-            self_lan_hosts: crate::setup::public_lan_ip_for_setup()
-                .map(|h| vec![h.to_ascii_lowercase()])
-                .unwrap_or_default(),
+            own_address: OwnAddress::new(&bind_host, bind_ports),
             alt_svc_header: std::sync::OnceLock::new(),
         }
     }

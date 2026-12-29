@@ -13,8 +13,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tag marks them.
 - Rules, mocks, scripts and the upstream proxy are checked when they are saved. Those that
   cannot work are refused with the reason, unless they are off.
+- For programs that embed the engine: `ProxyEngineConfig` takes all ports as `bind_ports`, in place
+  of `bind_port`.
+
+### Security
+- Other machines could use the admin API without a token, through a `CONNECT` or SOCKS5 tunnel to
+  oproxy's own address, when it listened on `0.0.0.0` or `::`. Such tunnels are refused.
 
 ### Fixed
+- Requests that lead back to oproxy are found by address, on all of its ports. Names such as
+  `localhost.` or that of the machine sent them round in circles, and so did WebSockets.
 - Access rules apply to SOCKS5 and `CONNECT` tunnels and to WebSockets. They could be bypassed.
 - Plain HTTP and WebSockets inside tunnels are read, and TLS is found on any port. Tunnels that
   stay unread are recorded as such, for `CONNECT` as well as SOCKS5.

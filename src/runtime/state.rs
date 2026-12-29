@@ -162,7 +162,10 @@ async fn build_proxy_engine(
         middleware_chain,
         ca: Some(ca),
         mitm_enabled: config.mitm.enabled,
-        bind_port: config.port,
+        bind_ports: [Some(config.port), config.https_port, config.socks5_port]
+            .into_iter()
+            .flatten()
+            .collect(),
         bind_host: config.bind_host.clone(),
         timeout_secs: config.timeout_secs,
         max_body_bytes,

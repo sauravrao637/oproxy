@@ -62,7 +62,7 @@ request directly (see `docs/security.md` for the full list of accepted token
 locations). If you only ever access oproxy from inside the container itself,
 or you switch to `network_mode: host` (Linux only), you can leave
 `OPROXY_ALLOW_REMOTE_ADMIN` at its default `false` — the loopback peer check
-is accurate again in both of those cases.
+is accurate again in both of those cases. Keep the token.
 
 ## Docker Compose
 
