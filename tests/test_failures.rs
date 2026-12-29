@@ -383,23 +383,29 @@ async fn servers_may_take_uploads_late() {
 }
 
 #[tokio::test]
-async fn composed_requests_have_no_limit_if_it_is_zero() {
-    let proxy = Proxy::start(json!({"timeout_secs": 0})).await;
-    let url = format!("http://{}/", proxy.origin.address);
-    let request = json!({"method": "GET", "url": url, "headers": {}, "body": ""});
-    let sending = proxy
-        .app
-        .client
-        .post(format!("{}/admin/forward", proxy.app.base));
-    let reply: Value = sending
-        .json(&request)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(reply["status"], 200, "{reply:#}");
+async fn composed_requests_end_at_the_limit() {
+    for (limit, path, status) in [(0, "/", 200), (1, "/", 200), (1, "/late", 502)] {
+        let proxy = Proxy::start(json!({"timeout_secs": limit})).await;
+        let url = format!("http://{}{path}", proxy.origin.address);
+        let request = json!({"method": "GET", "url": url, "headers": {}, "body": ""});
+        let forward = format!("{}/admin/forward", proxy.app.base);
+        let sending = proxy.app.client.post(forward).json(&request);
+        let reply = sending.send().await.unwrap();
+        assert_eq!(reply.status(), status, "{limit} s, {path}");
+    }
+}
+
+#[tokio::test]
+async fn requests_are_logged_when_they_are_done() {
+    let proxy = Proxy::start(json!({})).await;
+    read(&mut proxy.request("/").await).await.unwrap();
+    let logged = || {
+        let files = std::fs::read_dir(&proxy.directory).unwrap();
+        files
+            .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+            .any(|text| text.contains("Request completed"))
+    };
+    eventually("the request is not in the log", logged).await;
 }
 
 #[tokio::test]

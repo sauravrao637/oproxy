@@ -1055,17 +1055,31 @@ mod tests {
     }
 
     #[test]
-    fn stream_threshold_bytes_zero_warns() {
-        let cfg = Config {
-            stream_threshold_bytes: 0,
-            ..Config::default()
-        };
-        assert!(
-            cfg.validate()
-                .iter()
-                .any(|w| w.contains("stream_threshold_bytes")),
-            "a 0 threshold silently streams every response and should warn"
-        );
+    fn limits_of_zero_warn() {
+        fn warnings(config: &Config) -> Vec<String> {
+            let mut warnings = Vec::new();
+            config.validate_limits(&mut warnings);
+            warnings
+        }
+        assert_eq!(warnings(&Config::default()), [""; 0]);
+        type Clear = fn(&mut Config);
+        let limits: [(&str, Clear); 8] = [
+            ("port", |c| c.port = 0),
+            ("timeout_secs", |c| c.timeout_secs = 0),
+            ("shutdown_grace_secs", |c| c.shutdown_grace_secs = 0),
+            ("max_body_bytes", |c| c.max_body_bytes = 0),
+            ("stream_threshold_bytes", |c| c.stream_threshold_bytes = 0),
+            ("lua_timeout_ms", |c| c.lua_timeout_ms = 0),
+            ("lua_memory_limit_mb", |c| c.lua_memory_limit_mb = 0),
+            ("max_connections", |c| c.max_connections = 0),
+        ];
+        for (name, clear) in limits {
+            let mut config = Config::default();
+            clear(&mut config);
+            let warnings = warnings(&config);
+            assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+            assert!(warnings[0].starts_with(name), "{warnings:?}");
+        }
     }
 
     #[test]
