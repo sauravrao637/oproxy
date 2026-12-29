@@ -1,7 +1,7 @@
 //! Decides which server gets a request, and how to reach it.
 
 use super::{
-    Ended, InFlight, ProxyEngine,
+    Ended, InFlight, Patience, ProxyEngine,
     clients::ClientSet,
     wire::{
         sanitize_forwarded_request_headers, target_url, unknown_transfer_coding, upstream_headers,
@@ -13,6 +13,7 @@ use crate::redaction::loggable_url;
 use crate::session::{FlowStage, FlowTargetSource, RequestFlowEvent};
 use axum::http::StatusCode;
 use std::net::IpAddr;
+use tokio::time::timeout_at;
 
 pub(crate) struct PreparedUpstream {
     pub(crate) url: String,
@@ -51,8 +52,18 @@ impl ProxyEngine {
     pub(crate) async fn prepare_upstream(
         &self,
         exchange: &mut InFlight,
+        patience: Patience,
     ) -> Result<PreparedUpstream, Ended> {
-        let resolved = self.resolve(&mut exchange.request).await;
+        let resolving = self.resolve(&mut exchange.request);
+        let resolved = match patience {
+            Patience::Unlimited => resolving.await,
+            Patience::Until(deadline) => {
+                timeout_at(deadline, resolving).await.unwrap_or_else(|_| {
+                    let message = "Proxy error: looking up the server took too long";
+                    Err((StatusCode::BAD_GATEWAY, message.into()))
+                })
+            }
+        };
         if let Some(guard) = &mut exchange.guard {
             guard.follow(&exchange.request);
         }

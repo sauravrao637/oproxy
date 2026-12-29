@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use crate::core::engine::{NotOpened, ProxyEngine, ProxyEngineConfig, TunnelSession};
+    use crate::core::engine::{
+        InFlight, NotOpened, Patience, ProxyEngine, ProxyEngineConfig, TunnelSession,
+    };
     use crate::middleware::chain::MiddlewareChain;
     use crate::middleware::matcher::Location;
     use crate::middleware::plugins::inspection::InspectionMiddleware;
@@ -372,6 +374,19 @@ mod tests {
             let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
             let text = String::from_utf8_lossy(&bytes);
             assert!(text.contains("loop detected"), "{host}: {text}");
+        }
+    }
+
+    /// To tell whether they lead back, oproxy looks up names with one of its ports.
+    #[tokio::test]
+    async fn its_own_requests_do_not_wait_for_dns_forever() {
+        let engine = ProxyEngine::new(ProxyEngineConfig::default());
+        let now = tokio::time::Instant::now();
+        for (patience, gives_up) in [(Patience::Unlimited, false), (Patience::Until(now), true)] {
+            let request = req("http://unknown.invalid:8080/", "unknown.invalid:8080");
+            let mut exchange = InFlight::new(request, std::time::Instant::now());
+            let prepared = engine.prepare_upstream(&mut exchange, patience).await;
+            assert_eq!(prepared.is_err(), gives_up);
         }
     }
 }

@@ -209,6 +209,13 @@ impl ProxyEngine {
         self.clients.read().await.default.timed.clone()
     }
 
+    /// How long to wait for the reply to a request that oproxy makes now.
+    pub(crate) async fn limited_patience(&self) -> Patience {
+        let limit = self.clients.read().await.timeout();
+        let deadline = tokio::time::Instant::now().checked_add(limit);
+        deadline.map_or(Patience::Unlimited, Patience::Until)
+    }
+
     /// Rebuilds both clients with a new upstream proxy URL. Pass None to disable proxy.
     pub async fn set_upstream_proxy(&self, proxy_url: Option<&str>) {
         let proxy_url = proxy_url.map(str::to_string);
@@ -283,7 +290,9 @@ impl ProxyEngine {
     ) -> Result<Response, Ended> {
         let (mut exchange, body) = self.receive_request(request, destination).await?;
         self.apply_request_rules(&mut exchange).await?;
-        let upstream = self.prepare_upstream(&mut exchange).await?;
+        let upstream = self
+            .prepare_upstream(&mut exchange, Patience::Unlimited)
+            .await?;
 
         let observers = self.observers(&exchange).await;
         let mut reply = self

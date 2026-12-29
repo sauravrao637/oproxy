@@ -12,7 +12,7 @@ use crate::session::{BodySizes, FlowStage, RequestFlowEvent};
 use axum::body::Body;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use std::time::Instant;
+use tokio::time::Instant;
 use tracing::debug;
 
 /// How long to wait for a server.
@@ -20,8 +20,8 @@ use tracing::debug;
 pub(crate) enum Patience {
     /// As long as the client does: downloads and event streams may take hours.
     Unlimited,
-    /// For the configured timeout. For requests that oproxy makes itself.
-    Limited,
+    /// For requests that oproxy makes itself.
+    Until(Instant),
 }
 
 /// A server's reply, of which only the head has arrived.
@@ -61,11 +61,14 @@ impl ProxyEngine {
         } = self.clients_for(&upstream).await;
         let client = match patience {
             Patience::Unlimited => streaming,
-            Patience::Limited => timed,
+            Patience::Until(_) => timed,
         };
         let mut request = client
             .request(upstream.method, &upstream.url)
             .headers(upstream.headers);
+        if let Patience::Until(deadline) = patience {
+            request = request.timeout(deadline.saturating_duration_since(Instant::now()));
+        }
 
         let held = &exchange.request.body;
         // Bodies keep their length: without one, hyper sends them in chunks, which
@@ -103,6 +106,7 @@ impl ProxyEngine {
         let mut headers = HeaderMap::from(reply.headers());
         let chunked = header_value(&headers, "transfer-encoding")
             .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        let status = reply.status().as_u16();
         if let Some(coding) = unknown_transfer_coding(&headers) {
             let cause =
                 format!("the reply has the transfer coding {coding}, which is not supported");
@@ -110,7 +114,7 @@ impl ProxyEngine {
         }
         strip_hop_by_hop_response_headers(&mut headers);
         Ok(UpstreamReply {
-            status: reply.status().as_u16(),
+            status,
             headers,
             protocol: protocol_label(reply.version()),
             ttfb_ms,

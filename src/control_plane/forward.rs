@@ -8,7 +8,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
 use crate::AppState;
 use crate::core::engine::{
-    Ended, InFlight, NotOpened, Patience, PreparedUpstream, RequestBody, UpstreamWebSocket,
+    Ended, InFlight, NotOpened, PreparedUpstream, RequestBody, UpstreamWebSocket,
 };
 use crate::core::forward::{
     ApplicationProtocol, BodyMode, ProtocolContext, WireProtocol, encode_grpc_frame,
@@ -420,8 +420,9 @@ async fn whole_reply(
 ) -> Result<ResponseContext, NoReply> {
     let engine = &state.proxy_engine;
     engine.apply_request_rules(exchange).await?;
+    let patience = engine.limited_patience().await;
     let upstream = if exchange.applies_rules {
-        let upstream = engine.prepare_upstream(exchange).await?;
+        let upstream = engine.prepare_upstream(exchange, patience).await?;
         // Rules and DNS overrides may have led somewhere that is not allowed.
         if let Ok(mut url) = reqwest::Url::parse(&upstream.url)
             && upstream
@@ -441,13 +442,7 @@ async fn whole_reply(
     };
     let nobody = Default::default();
     let reply = engine
-        .send(
-            exchange,
-            upstream,
-            RequestBody::Held,
-            &nobody,
-            Patience::Limited,
-        )
+        .send(exchange, upstream, RequestBody::Held, &nobody, patience)
         .await?;
     let (response, _) = engine.receive_whole(exchange, reply).await?;
     Ok(response)

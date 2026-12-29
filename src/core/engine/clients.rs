@@ -48,6 +48,10 @@ impl UpstreamClients {
         self.default = build(&self.settings, Route::Usual { upstream_proxy });
     }
 
+    pub(super) fn timeout(&self) -> Duration {
+        self.settings.timeout
+    }
+
     pub(super) fn uses_upstream_proxy(&self) -> bool {
         self.has_upstream_proxy
     }
