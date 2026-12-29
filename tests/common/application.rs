@@ -3,19 +3,22 @@
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
 
-/// A port that refuses connections. It stays so while the socket exists, as nothing
-/// else can take it.
+/// A port that refuses connections. It stays so while the returned connection exists,
+/// as nothing else can take it. A socket that is only bound would not do: macOS does
+/// not answer those who try to reach it.
 #[allow(dead_code, reason = "not every test that shares this file needs it")]
-pub fn closed_port() -> (tokio::net::TcpSocket, u16) {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
-    let port = socket.local_addr().unwrap().port();
-    (socket, port)
+pub fn closed_port() -> ([TcpStream; 2], u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    ([client, server], address.port())
 }
 
 pub struct Application {
@@ -31,7 +34,7 @@ impl Application {
     pub async fn with_settings(settings: Value) -> (Self, PathBuf) {
         let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
         let mut config = json!({
