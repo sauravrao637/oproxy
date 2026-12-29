@@ -28,6 +28,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Messages may have 1,024 headers. More than 100 gave a 502 or 431.
 - Bodies with a transfer coding besides `chunked` are refused instead of arriving without the
   header that names it.
+- Certificates have the key usages that Apple's systems require of servers.
 - Access rules apply to SOCKS5 and `CONNECT` tunnels and to WebSockets. They could be bypassed.
 - Plain HTTP and WebSockets inside tunnels are read, and TLS is found on any port. Tunnels that
   stay unread are recorded as such, for `CONNECT` as well as SOCKS5.
