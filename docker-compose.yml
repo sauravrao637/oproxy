@@ -79,7 +79,8 @@ services:
       # login page also accepts it directly.
       OPROXY_ADMIN_TOKEN: "change-me-to-a-strong-secret"
       # Allow admin-initiated requests (/admin/forward, webhooks, replay) to reach
-      # private/local IPs. Disabled by default to reduce SSRF exposure.
+      # private/local IPs. Disabled by default to reduce SSRF exposure. The switch
+      # under Settings, Private addresses does the same without a restart.
       # OPROXY_ALLOW_PRIVATE_ADMIN_EGRESS: "false"
 
       # ── Capture limits ────────────────────────────────────────────────────────
@@ -181,8 +182,8 @@ services:
     build:
       context: .
       dockerfile: tests/fixtures/Dockerfile
-    # Publish on host loopback so host-network oproxy, browser tests, and local
-    # CLI clients all target the same addresses (see docs/docker.md).
+    # For clients on the host. Through oproxy, use the name protocol-fixtures
+    # instead of 127.0.0.1 (see docs/docker.md).
     ports:
       - "127.0.0.1:18080:18080" # HTTP/1.1 origin
       - "127.0.0.1:18443:18443" # HTTP/2 TLS origin

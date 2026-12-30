@@ -53,7 +53,9 @@ allow_private_admin_egress: false
 
 Set a token. The server warns if remote admin is enabled without one.
 
-When remote admin is enabled, `/admin/forward`, playback, and webhooks cannot target private, loopback, link-local, multicast, or unspecified IP ranges unless `allow_private_admin_egress` is true.
+When remote admin is enabled, `/admin/forward`, playback, and webhooks cannot target private, loopback, link-local, multicast, or unspecified IP ranges unless `allow_private_admin_egress` is true. The switch under Settings, Private addresses, changes this while oproxy runs, and `hot_config.json` in the storage directory remembers it over the config file and the environment.
+
+Allow it if you debug services on your own network. Everyone with the admin token can then reach all addresses that oproxy can, including metadata services of cloud providers such as `169.254.169.254`. Since they can also turn it on themselves, the setting guards against accidents and not against people who have the token.
 
 ### `allow_remote_admin` and containerized deployments
 

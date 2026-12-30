@@ -7,6 +7,10 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- Compose, replays and webhooks may reach private addresses while remote admin is on, if you allow
+  it under Settings, Private addresses. That takes effect at once, is remembered, and wins over
+  `allow_private_admin_egress`. The error that refuses such an address says where to allow it.
+- `POST /admin/config/reload` also takes `allow_private_admin_egress`, and remembers what it is given.
 - Session details offer the raw view only where the redacted one hides something.
 - Replays are sent like requests from Compose: they do not follow redirects, a failed one shows
   up as a failed session, and their method is no longer prefixed with `[REPLAY]`. The `replay`
@@ -16,11 +20,46 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - For programs that embed the engine: `ProxyEngineConfig` takes all ports as `bind_ports`, in place
   of `bind_port`.
 
+### Added
+- Live streams, such as server-sent events, show up in the session while they are open, and what
+  arrived is kept when either side breaks off.
+- `oproxy --help` and `oproxy --version`. Options that do not exist are refused, and settings in
+  the YAML file that do not exist are named in a warning.
+- The session list marks requests that came through the SOCKS5 port, and its SOCKS filter finds them.
+- The flow of a session names the Lua scripts that changed it, and what they changed.
+
+### Removed
+- The `otel` feature with `otel_enabled` and `otel_endpoint`. It never exported proxied traffic.
+
 ### Security
 - Other machines could use the admin API without a token, through a `CONNECT` or SOCKS5 tunnel to
   oproxy's own address, when it listened on `0.0.0.0` or `::`. Such tunnels are refused.
 
 ### Fixed
+- Requests that an access rule, a redirect or a block answers are recorded. The capture filter
+  decides about them too.
+- The session list no longer stands still while traffic is steady, shows new WebSocket messages, and
+  drops sessions that are gone after a restart.
+- JSON is shown, redacted, beautified and prettified without changing it. Large numbers were
+  rounded, `1.0` became `1`, and repeated keys were lost.
+- Replays say why they failed. They ask first if oproxy has only part of the request, and
+  Compose and copied commands point it out. Binary WebSocket messages are replayed too.
+- Sessions whose bodies made room for newer ones say so, also in HAR files, instead of looking empty.
+- Browser tabs with Compose no longer overwrite each other's collections and variables. Compose says
+  so when the browser cannot store them, that credentials are not saved, and asks before you leave
+  the page with unsaved requests. Ctrl+Enter sends from any field.
+- Resume in the breakpoint list sends your edits instead of discarding them.
+- Delays of rules count as time in oproxy and not as download time.
+- The HTTPS and HTTP/3 listeners have a certificate for their IP addresses.
+- Imported requests that never got a reply are not called pending. The filter for them and for those
+  that wait is now named `no reply`.
+- HAR files of browsers show protocols and sizes as in oproxy's own sessions. Only requests that
+  were read out of a TLS connection are marked MITM.
+- The page and the startup message for other machines say what the web UI needs to open there.
+- The setup guide sets `NODE_EXTRA_CA_CERTS` before Node starts, where it works.
+- The docs name the addresses at which oproxy in Docker reaches the protocol fixtures.
+- Mock call counts update while you look at them, and mock names have room in small windows.
+- The list of shortcuts no longer names Ctrl+T and Ctrl+W, which browsers keep for themselves.
 - Requests that lead back to oproxy are found by address, on all of its ports. Names such as
   `localhost.` or that of the machine sent them round in circles, and so did WebSockets.
 - A Map Local directory answers 502 when it has no file for a request, as documented. The request
@@ -153,7 +192,6 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Mock Server, Webhooks and DNS Override show their column headings as a row again.
 - What you click or type while the UI is still loading is no longer undone.
 - Extreme timings in an imported HAR file no longer break its export.
-- Exchanges of proxied traffic are exported to OpenTelemetry (`otel` feature).
 
 ## [0.1.12] - 2026-12-28
 

@@ -82,8 +82,8 @@ pub trait Middleware: Send + Sync {
 `StopAndReturn` returns 403 by default. To return a custom response, set `ctx.mock_response` before returning `StopAndReturn`.
 
 **Middleware chain insertion order** (`runtime/state.rs`):
-1. AccessControl (block/allow rules)
-2. CaptureFilter (skip recording for filtered hosts)
+1. CaptureFilter (skip recording for filtered hosts; first, so it also covers what others stop)
+2. AccessControl (block/allow rules)
 3. MapRemote (routing table)
 4. Throttling (latency/bandwidth)
 5. Rewrite (request/response mutations)

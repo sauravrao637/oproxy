@@ -43,14 +43,17 @@ to its response. Compose shows the response as they leave it. In the API, set
 ## Binary Bodies
 
 A captured request with a binary body, such as a file upload or a gRPC message,
-opens as a read-only attachment. Compose sends it exactly as captured. Use
+opens as a read-only attachment. Compose sends it as it was captured, and says so if
+oproxy kept only part of it. Use
 **Replace with text** to type a new body instead.
 
 In the API, send binary data as base64 and add `"body_encoding": "base64"`.
 
 ## Collections
 
-Compose collections are saved in browser local storage under `oproxy.compose.workspace.v1`. They are not written to the server `storage_path`.
+Compose collections are saved in browser local storage under `oproxy.compose.workspace.v1`, which all tabs of the browser share. They are not written to the server `storage_path`.
+
+What you enter under Auth is not saved, because the browser would store it unprotected. The values of headers and variables are, so keep secrets out of them or accept that.
 
 Using UI one can:
 
