@@ -16,6 +16,7 @@ test.describe('HAR export from the UI', () => {
       responseBody: PNG,
     });
     image.response.body_encoding = 'base64';
+    image.metrics.response_size_bytes = 6;
     await importSession(request, image);
     await importSession(request, sampleSession({ id: 'other', host: 'other.test' }), true);
     await page.goto('/');

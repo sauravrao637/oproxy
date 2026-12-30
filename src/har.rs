@@ -272,6 +272,13 @@ pub struct HarPostData {
         skip_serializing_if = "Option::is_none"
     )]
     pub encoding: Option<String>,
+    /// The size of the whole body, if `text` is not all of it.
+    #[serde(
+        rename = "_oproxy_length",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub length: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }
@@ -340,9 +347,23 @@ fn missing_part(kept: usize, size: usize) -> Option<String> {
     (kept < size).then(|| format!("oproxy kept {kept} of the {size} bytes."))
 }
 
+/// The size of a request body, and a comment if oproxy does not have all of it.
+fn request_extent(request: &RequestContext) -> (usize, Option<String>) {
+    let kept = request.body.len();
+    let size = request.full_size.unwrap_or(kept);
+    (size, missing_part(kept, size))
+}
+
+/// The same for the reply.
+fn response_extent(ex: &Exchange) -> (usize, Option<String>) {
+    let kept = ex.response.as_ref().map_or(0, |reply| reply.body.len());
+    let recorded = ex.metrics.as_ref().map_or(0, |m| m.response_size_bytes);
+    let size = recorded.max(kept);
+    (size, missing_part(kept, size))
+}
+
 fn exchange_request_to_har(request: &RequestContext) -> HarRequest {
-    let size = request.full_size.unwrap_or(request.body.len());
-    let comment = missing_part(request.body.len(), size);
+    let (size, comment) = request_extent(request);
     let headers = request
         .headers
         .iter()
@@ -365,6 +386,7 @@ fn exchange_request_to_har(request: &RequestContext) -> HarRequest {
             mime_type,
             text,
             encoding,
+            length: comment.is_some().then_some(size),
             comment,
         })
     };
@@ -400,9 +422,7 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
         .cloned()
         .unwrap_or_else(|| "text/plain".to_string());
     let (text, encoding) = body::encode(&response.body, &response.headers);
-    let kept = response.body.len();
-    let recorded = ex.metrics.as_ref().map_or(0, |m| m.response_size_bytes);
-    let size = recorded.max(kept);
+    let (size, comment) = response_extent(ex);
     let har_response = HarResponse {
         status: response.status,
         status_text: http_status_text(response.status),
@@ -418,7 +438,7 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
             mime_type,
             text: (!text.is_empty()).then_some(text),
             encoding,
-            comment: missing_part(kept, size),
+            comment,
         },
         redirect_url: response
             .headers
@@ -528,6 +548,7 @@ pub fn har_entry_to_exchange(entry: &HarEntry) -> Exchange {
             uri: entry.request.url.clone(),
             headers,
             body,
+            full_size: entry.request.post_data.as_ref().and_then(|p| p.length),
             host,
             ..Default::default()
         },
@@ -665,12 +686,15 @@ pub fn har_to_exchanges(har: &Har) -> Vec<Exchange> {
 /// Credentials cannot be found in compressed or binary bodies, so those are
 /// left out rather than exported unchecked.
 fn redacted_har_entry(ex: &Exchange) -> HarEntry {
+    // Redaction changes the length of what is there.
+    let (request_size, request_comment) = request_extent(&ex.request);
+    let (response_size, response_comment) = response_extent(ex);
     let mut ex = ex.clone();
-    let request_size = take_unreadable(&mut ex.request.body, &ex.request.headers);
-    let response_size = ex
+    let request_omitted = take_unreadable(&mut ex.request.body, &ex.request.headers);
+    let response_omitted = ex
         .response
         .as_mut()
-        .and_then(|response| take_unreadable(&mut response.body, &response.headers));
+        .is_some_and(|response| take_unreadable(&mut response.body, &response.headers));
     let mime_type = ex.request.headers.get("content-type").cloned();
 
     let mut ex = crate::redaction::redact_exchange(ex);
@@ -679,26 +703,36 @@ fn redacted_har_entry(ex: &Exchange) -> HarEntry {
         strip_har_headers(&mut response.headers);
     }
     let mut entry = exchange_to_har_entry(&ex);
-    if let Some(size) = request_size {
-        entry.request.body_size = size;
+    entry.request.body_size = request_size as i64;
+    entry.response.body_size = response_size as i64;
+    entry.response.content.size = response_size as i64;
+    entry.response.content.comment = response_comment;
+    if let Some(body) = &mut entry.request.post_data {
+        body.length = request_comment.is_some().then_some(request_size);
+        body.comment = request_comment;
+    }
+    if request_omitted {
         entry.request.post_data = Some(HarPostData {
             mime_type: mime_type.unwrap_or_default(),
             text: String::new(),
             encoding: None,
+            length: Some(request_size),
             comment: Some(OMITTED.to_string()),
         });
     }
-    if let Some(size) = response_size {
-        entry.response.body_size = size;
-        entry.response.content.size = size;
+    if response_omitted {
         entry.response.content.comment = Some(OMITTED.to_string());
     }
     entry
 }
 
-/// Empties a body that is not text and returns the size it had.
-fn take_unreadable(bytes: &mut Bytes, headers: &HeaderMap) -> Option<i64> {
-    (!body::is_text(bytes, headers)).then(|| std::mem::take(bytes).len() as i64)
+/// Empties a body that is not text. Returns whether it did.
+fn take_unreadable(bytes: &mut Bytes, headers: &HeaderMap) -> bool {
+    let unreadable = !body::is_text(bytes, headers);
+    if unreadable {
+        bytes.clear();
+    }
+    unreadable
 }
 
 fn strip_har_headers(headers: &mut crate::middleware::HeaderMap) {
@@ -1136,10 +1170,47 @@ mod tests {
         assert_eq!(comment, "oproxy kept 0 of the 7 bytes.");
     }
 
+    /// A replay has to warn about them, wherever the session comes from.
+    #[test]
+    fn incomplete_requests_stay_so_when_they_are_imported() {
+        let mut ex = make_exchange("POST", "https://example.com/", 200, "ok", "part");
+        for full_size in [Some(7), None] {
+            ex.request.full_size = full_size;
+            let har = serde_json::to_string(&exchange_to_har_entry(&ex)).unwrap();
+            let imported = har_entry_to_exchange(&serde_json::from_str(&har).unwrap());
+            assert_eq!(imported.request.full_size, full_size);
+        }
+    }
+
+    /// Redaction makes text longer or shorter.
+    #[test]
+    fn redacted_har_tells_which_bodies_were_incomplete() {
+        let secret = r#"{"token":"a"}"#;
+        let long_secret = format!(r#"{{"token":"{}"}}"#, "a".repeat(100));
+        for (body, lost) in [(secret, 3), (secret, 0), (&*long_secret, 0)] {
+            let mut ex = make_exchange("POST", "https://example.com/", 200, body, body);
+            let size = body.len() + lost;
+            ex.request.full_size = (lost > 0).then_some(size);
+            ex.metrics.as_mut().unwrap().response_size_bytes = size;
+            let comment =
+                (lost > 0).then(|| format!("oproxy kept {} of the {size} bytes.", body.len()));
+
+            let entry = redacted_har_entry(&ex);
+            assert_eq!(entry.response.content.comment, comment);
+            assert_eq!(entry.response.content.size, size as i64);
+            assert_eq!(entry.request.body_size, size as i64);
+            let sent = entry.request.post_data.unwrap();
+            assert!(sent.text.contains("[redacted]"), "{}", sent.text);
+            assert_eq!(sent.comment, comment);
+            assert_eq!(sent.length, ex.request.full_size);
+        }
+    }
+
     /// Browsers write protocols and unknown sizes in their own way.
     #[test]
     fn browser_har_shows_protocols_and_sizes_as_oproxy_does() {
         for (written, shown) in [
+            ("http/1.0", Some("HTTP/1.0")),
             ("http/1.1", Some("HTTP/1.1")),
             ("http/2.0", Some("HTTP/2")),
             ("h2", Some("HTTP/2")),
