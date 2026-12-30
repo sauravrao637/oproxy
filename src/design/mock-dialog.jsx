@@ -1,5 +1,5 @@
 import React from 'react';
-const { Toggle, Modal, Field, LocationEditor, applyTrafficKind, notifyError, headerEntries, headersFromEntries } = window;
+const { Toggle, Modal, Field, LocationEditor, applyTrafficKind, notifyError, headerEntries, headersFromEntries, formatJson } = window;
 /* The dialog that adds or changes a mock: what it matches, and what it sends. */
 
 const EMPTY_MOCK_LOC = {
@@ -156,7 +156,7 @@ function HttpReply({ step, onChange, captures }) {
       <div className="mock-note">
         {jsonError
           ? <span style={{ color: 'var(--c-5xx)' }}>{jsonError}</span>
-          : <button type="button" className="copy-btn" onClick={() => onChange({ body: JSON.stringify(JSON.parse(step.body), null, 2) })}>Prettify</button>}
+          : <button type="button" className="copy-btn" onClick={() => onChange({ body: formatJson(step.body) })}>Prettify</button>}
       </div>
     )}
   </>;

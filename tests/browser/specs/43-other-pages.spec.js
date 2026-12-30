@@ -155,6 +155,56 @@ test('Settings hide the password of the upstream proxy and keep it', async ({ pa
   }
 });
 
+test('Settings can allow private addresses when others may sign in', async ({ page, request }) => {
+  await gotoRail(page, 'Settings');
+  const card = page.locator('.insp-card', { hasText: 'Private addresses' });
+  const allow = card.getByRole('button', { name: 'Allow private addresses' });
+  await expect(card).toContainText('only this machine');
+  await expect(allow).toHaveCount(0);
+
+  const config = await (await request.get('/admin/config')).json();
+  await page.route('**/admin/config', route => route.fulfill({
+    json: { ...config, allow_remote_admin: true, allow_private_admin_egress: false },
+  }));
+  const changes = [];
+  await page.route('**/admin/config/reload', route => {
+    changes.push(route.request().postDataJSON());
+    return route.fulfill({ json: {} });
+  });
+  await gotoRail(page, 'Settings');
+  await expect(allow).toHaveAttribute('aria-pressed', 'false');
+  await allow.click();
+  await expect(allow).toHaveAttribute('aria-pressed', 'true');
+  expect(changes).toEqual([{ allow_private_admin_egress: true }]);
+});
+
+test.describe('Mocks', () => {
+  let path;
+  test.beforeEach(async ({ request }) => {
+    const rule = await (await request.post('/admin/mock/rules', { data: {
+      id: '', name: 'A mock for the shop', enabled: true, location: { host: 'shop.test', path: '/items/all', mode: 'glob' },
+      responses: [{ status: 200, headers: {}, body: 'ok' }],
+    } })).json();
+    path = `/admin/mock/rules/${rule.id}`;
+  });
+  test.afterEach(async ({ request }) => { await request.delete(path); });
+
+  test('have room for their names in a small window', async ({ page }) => {
+    await page.setViewportSize({ width: 820, height: 700 });
+    await gotoRail(page, 'Mock Server');
+    const name = page.locator('.rule-row', { hasText: 'A mock for the shop' }).locator('.col-match').first();
+    expect((await name.boundingBox())?.width).toBeGreaterThan(100);
+  });
+
+  test('count calls while you look', async ({ page, request }) => {
+    await gotoRail(page, 'Mock Server');
+    await expect(page.getByText('A mock for the shop')).toBeVisible();
+    await expect(page.getByText('0 mock responses served')).toBeVisible();
+    await request.post('/admin/forward', { data: { method: 'GET', url: 'http://shop.test/items/all', headers: {} } });
+    await expect(page.getByText('1 mock responses served')).toBeVisible();
+  });
+});
+
 test('the setup guide only offers other devices an address they can reach', async ({ page, request }) => {
   const info = await (await request.get('/admin/setup/network-info')).json();
   for (const lan_listening of [true, false]) {
@@ -169,7 +219,7 @@ test('the setup guide only offers other devices an address they can reach', asyn
 test('an address that oproxy does not have is not found', async ({ request }) => {
   const reply = await request.get('/rules');
   expect(reply.status()).toBe(404);
-  expect(await reply.text()).toContain('no page at /rules');
+  expect(await reply.text()).toContain('serves nothing at /rules');
 });
 
 test('the theme is remembered', async ({ page }) => {

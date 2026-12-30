@@ -4,8 +4,8 @@ const {
   Icon, SessionsTable, DetailPanel, RulesSurface, BreakpointsSurface,
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
-  grpcResult, isReplayableHeader, curlCommand, websocatCommand, copyText, decodeTextCapture, openInCompose,
-  SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
+  grpcResult, isFrameCut, isReplayableHeader, curlCommand, websocatCommand, copyText, decodeTextCapture, openInCompose,
+  SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, sendJson, plural, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
@@ -301,14 +301,13 @@ function adaptExchange(exchange, idx) {
   const status = metrics.status_code || res?.status || 0;
   const inferredType = inferType(exchange);
   const protocol = protocolIdentity(exchange, inferredType, parts);
-  const tags = [
+  const tags = [...new Set([
     ...(exchange.tags || []),
     exchange.inspector_data?.jwt ? 'jwt' : null,
     exchange.inspector_data?.graphql ? 'graphql' : null,
     (exchange.inspector_data?.grpc || protocol.protoBucket === 'grpc') ? 'grpc' : null,
     protocol.protoBucket === 'ws' ? 'ws' : null,
-    parts.scheme === 'https' ? 'mitm' : null,
-  ].filter(Boolean);
+  ].filter(Boolean))];
   const ts = Date.parse(exchange.timestamp || exchange.updated_at || new Date().toISOString());
   const wsFrames = exchange.ws_frames || [];
   const isWs = protocol.appBucket === 'ws';
@@ -316,6 +315,11 @@ function adaptExchange(exchange, idx) {
   // A socket is open for as long as its frames show.
   const total = Math.max(metrics.latency_ms || 0, isWs && wsFrames.length > 0 ? Date.parse(wsFrames.at(-1).timestamp) - ts : 0);
   const grpc = exchange.inspector_data?.grpc;
+  const paused = !!exchange.paused_at;
+  // Nothing more will arrive for an imported request.
+  const isLive = exchange.source !== 'imported' && !exchange.metrics;
+  const pending = isLive && !res && !paused && !isWs;
+  const arriving = isLive && !!res;
   return {
     id: exchange.id || `live_${idx}`,
     idx: idx + 1,
@@ -337,7 +341,7 @@ function adaptExchange(exchange, idx) {
       ? grpcResult({ status: grpc.grpc_status, statusMessage: grpc.grpc_status_message })
       : null,
     type: inferredType,
-    reqSize: isWs && wsFrames.length > 0 ? frameBytes('ClientToServer') : metrics.request_size_bytes || req.body_bytes || (req.body ? String(req.body).length : 0),
+    reqSize: isWs && wsFrames.length > 0 ? frameBytes('ClientToServer') : metrics.request_size_bytes || req.full_size || req.body_bytes || (req.body ? String(req.body).length : 0),
     resSize: isWs && wsFrames.length > 0 ? frameBytes('ServerToClient') : metrics.response_size_bytes || res?.body_bytes || (res?.body ? String(res.body).length : 0),
     // How the body came over the wire, if it was compressed.
     encoding: metrics.content_encoding,
@@ -347,11 +351,9 @@ function adaptExchange(exchange, idx) {
     timing: phasesOf(metrics),
     upstreamProtocol: isWs ? null : metrics.protocol,
     tags,
-    // paused_at is only set by the breakpoint middleware when a rule is actively holding the request.
-    // A request with no response but no paused_at is simply in-flight (pending).
-    paused: !!exchange.paused_at,
-    // An imported request without a reply will not get one any more.
-    pending: !res && !exchange.paused_at && exchange.source !== 'imported' && (req.method || 'GET').toUpperCase() !== 'WS',
+    paused,
+    pending,
+    unfinished: paused || pending || arriving,
     note: exchange.note || '',
     // Captured WebSocket frames (empty for non-WS exchanges).
     wsFrames,
@@ -374,6 +376,7 @@ function adaptExchange(exchange, idx) {
     // The bodies exactly as recorded, for replaying and saving. The fields after
     // these are for display.
     reqCapture: { body: req.body || '', body_encoding: req.body_encoding },
+    incomplete: isWs ? wsFrames.some(f => isClientWsFrame(f) && isFrameCut(f)) : req.full_size != null,
     resCapture: { body: res?.body || '', body_encoding: res?.body_encoding },
     reqBodyRaw: reqText ?? req.body,
     reqBodyEncoding: reqText === null ? 'base64' : null,
@@ -407,6 +410,7 @@ function sessionToComposeRequest(s) {
   if (bucket === 'tunnel') return null;
   const kind = bucket === 'ws' ? 'websocket' : bucket === 'grpc' ? 'grpc' : 'http';
   const headers = s.reqHeadersRaw ?? s.reqHeaders ?? {};
+  const messages = kind === 'websocket' ? clientMessages(s) : [];
   return {
     name: `${s.host}${s.path || '/'}`,
     kind,
@@ -418,7 +422,8 @@ function sessionToComposeRequest(s) {
     bodyEncoding: s.reqCapture?.body_encoding,
     bodyMode: 'raw',
     contentType: headerValues(headers, 'content-type')[0] || (kind === 'grpc' ? 'application/grpc+proto' : 'application/json'),
-    wsFrames: kind === 'websocket' ? wsFramesForCompose(s) : undefined,
+    wsFrames: messages.length > 0 ? messages : [{ opcode: 'text', payload: '' }],
+    incomplete: s.incomplete,
   };
 }
 
@@ -466,26 +471,15 @@ function isClientWsFrame(frame) {
   return dir === 'client' || dir === 'request' || dir === 'clienttoserver' || dir === 'outbound';
 }
 
-function wsFramePayload(frame) {
-  return frame?.payload ?? frame?.payload_text ?? frame?.text ?? '';
-}
+const hexToBase64 = hex => btoa((hex.match(/../g) || []).map(byte => String.fromCharCode(parseInt(byte, 16))).join(''));
 
-function wsOpcodeLabel(opcode) {
-  if (opcode === 1 || opcode === '1') return 'text';
-  if (opcode === 2 || opcode === '2') return 'binary';
-  if (opcode === 8 || opcode === '8') return 'close';
-  if (opcode === 9 || opcode === '9') return 'ping';
-  if (opcode === 10 || opcode === '10') return 'pong';
-  return opcode || 'text';
-}
+const WS_MESSAGES = { 1: 'text', 2: 'binary' };
 
-function wsFramesForCompose(s) {
-  const frames = (s.wsFrames || []).filter(isClientWsFrame);
-  return (frames.length ? frames : [{ opcode: 'text', payload: '' }]).map((frame, idx) => ({
-    id: `wf_${Date.now()}_${idx}`,
-    on: true,
-    opcode: wsOpcodeLabel(frame.opcode),
-    payload: wsFramePayload(frame),
+/** The messages that a client sent. Pings and the closing belong to its connection. */
+function clientMessages(s) {
+  return s.wsFrames.filter(frame => isClientWsFrame(frame) && WS_MESSAGES[frame.opcode]).map(frame => ({
+    opcode: WS_MESSAGES[frame.opcode],
+    payload: frame.payload_text ?? hexToBase64(frame.payload_hex || ''),
   }));
 }
 
@@ -834,6 +828,7 @@ function App() {
         const live = (await listSessions()).sessions.map(adaptExchange);
         setSessions(live);
         setSelectedId(prev => live.some(s => s.id === prev) ? prev : null);
+        setDetailVersion(v => v + 1);
       } catch (err) {
         console.warn('Failed to load live sessions', err);
         setSessionsError(err);
@@ -850,15 +845,16 @@ function App() {
       // Changes reach the list a moment after they are made.
       const since = new Date(Date.parse(listTimeRef.current) - 2000).toISOString();
       const { sessions: updated, not_matching: hidden, total } = await listSessions(since);
-      if (updated.length === 0 && hidden.length === 0) return;
       const rows = new Map(sessionsRef.current.map(s => [s.id, s]));
       hidden.forEach(id => rows.delete(id));
       for (const ex of updated) rows.set(ex.id, adaptExchange(ex, (rows.get(ex.id)?.idx || rows.size + 1) - 1));
-      const changed = [...hidden, ...updated.map(ex => ex.id)];
-      setDetailById(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => !changed.includes(id))));
-      if (changed.includes(selectedIdRef.current)) setDetailVersion(v => v + 1);
-      // The oldest sessions make room for new ones once oproxy holds enough.
+      // The oldest sessions make room for new ones once oproxy holds enough, and
+      // all are gone after a restart.
       if (rows.size > total) return void loadSessions();
+      const changed = [...hidden, ...updated.map(ex => ex.id)];
+      if (changed.length === 0) return;
+      setDetailById(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => id === selectedIdRef.current || !changed.includes(id))));
+      if (changed.includes(selectedIdRef.current)) setDetailVersion(v => v + 1);
       const all = [...rows.values()];
       sessionsRef.current = all.length > SESSION_LIST_LIMIT
         ? sortSessions(all, viewRef.current.sort).slice(0, SESSION_LIST_LIMIT)
@@ -977,12 +973,19 @@ function App() {
   React.useEffect(() => {
     if (!liveRefresh) return;
     let es = null;
-    let debounceTimer = null;
+    let updateTimer = null;
     let watchdogTimer = null;
 
+    // Waiting for a quiet moment would never show steady traffic.
     const scheduleIncremental = () => {
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(fetchIncremental, 150);
+      updateTimer ??= setTimeout(() => {
+        updateTimer = null;
+        fetchIncremental();
+      }, 150);
+    };
+    const cancelIncremental = () => {
+      clearTimeout(updateTimer);
+      updateTimer = null;
     };
 
     function connect() {
@@ -1006,13 +1009,13 @@ function App() {
         try {
           const ev = JSON.parse(e.data);
           if (ev.kind === 'sessions_cleared') {
-            clearTimeout(debounceTimer);
+            cancelIncremental();
             setSessions([]);
             setDetailById({});
             setSelectedId(null);
             setSessionMeta(NO_SESSIONS);
           } else if (ev.kind === 'sessions_imported' || ev.kind === 'reload') {
-            clearTimeout(debounceTimer);
+            cancelIncremental();
             loadSessions();
           } else {
             scheduleIncremental();
@@ -1033,7 +1036,7 @@ function App() {
     connect();
 
     return () => {
-      clearTimeout(debounceTimer);
+      cancelIncremental();
       clearTimeout(watchdogTimer);
       if (es) { es.close(); es = null; }
     };
@@ -1072,7 +1075,7 @@ function App() {
   // The server applies every filter but these two.
   const filtered = React.useMemo(() => {
     const shown = sessions.filter(s =>
-      (wireFilter.size === 0 || wireFilter.has(s.wireBucket || wireBucketOf(s.wireProtocol, s)))
+      (wireFilter.size === 0 || wireFilter.has(s.wireBucket) || (wireFilter.has('socks') && s.tags.includes('socks5')))
       && (appFilter.size === 0 || appFilter.has(s.appBucket || appBucketOf(s.appProtocol, s)))
     );
     return sortSessions(shown, sort);
@@ -1311,52 +1314,43 @@ function App() {
     return s;
   };
 
-  const replaySession = async (s) => {
-    if (!s) return;
-    const source = await loadFullSession(s);
-    const bucket = source.appBucket || appBucketOf(source.appProtocol, source);
-    if (bucket === 'tunnel') {
-      showToast('Tunnel sessions are metadata-only and cannot be replayed from the session page.', true);
-      return;
-    }
+  /** Sends a recorded request again. Says why if that is not possible. */
+  const replay = async (source) => {
+    const bucket = source.appBucket;
+    if (bucket === 'tunnel') throw new Error('Tunnel sessions are metadata-only and cannot be replayed from the session page.');
+    const request = {
+      url: source.url,
+      headers: replayableHeaders(source.reqHeadersRaw),
+      note: `Replay of ${source.id}`,
+      tags: ['replay'],
+    };
     if (bucket === 'ws') {
-      await fetch('/admin/forward/websocket', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          url: source.url,
-          headers: replayableHeaders(source.reqHeadersRaw ?? source.reqHeaders),
-          frames: wsFramesForCompose(source).filter(f => f.payload !== '').map(f => ({
-            opcode: f.opcode || 'text',
-            payload: f.payload || '',
-          })),
-          note: `Replay of ${s.id}`,
-          tags: ['replay'],
-        }),
-      }).catch(() => {});
-      await loadSessions();
-      return;
-    }
-    const wireBucket = source.wireBucket || wireBucketOf(source.wireProtocol, source);
-    const replayKind = bucket === 'grpc' ? 'grpc'
-      : wireBucket === 'h3' ? 'http3'
-      : wireBucket === 'h2' ? 'http2'
-      : 'http';
-    await fetch('/admin/forward', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        kind: replayKind,
-        method: bucket === 'grpc' ? 'POST' : source.method,
-        url: source.url,
-        headers: replayableHeaders(source.reqHeadersRaw ?? source.reqHeaders),
+      await sendJson('/admin/forward/websocket', 'POST', { ...request, frames: clientMessages(source) });
+    } else {
+      await sendJson('/admin/forward', 'POST', {
+        ...request,
         ...source.reqCapture,
-        note: `Replay of ${s.id}`,
-        tags: ['replay'],
-      }),
-    }).catch(() => {});
+        kind: bucket === 'grpc' ? 'grpc' : { h3: 'http3', h2: 'http2' }[source.wireBucket] || 'http',
+        method: bucket === 'grpc' ? 'POST' : source.method,
+      });
+    }
+  };
+
+  const replaySessions = async (chosen) => {
+    const sources = await Promise.all(chosen.map(loadFullSession));
+    const incomplete = sources.filter(source => source.incomplete).length;
+    if (incomplete > 0 && !await confirmAction(
+      `oproxy does not have all of ${sources.length === 1 ? 'this request' : plural(incomplete, 'request')}, so the server would get less than before. Replay anyway?`,
+      'Replay',
+    )) return;
+    const failures = [];
+    for (const source of sources) await replay(source).catch(error => failures.push(error.message));
+    if (failures.length > 0) {
+      showToast(`${failures.length === 1 ? 'Replay failed' : `${failures.length} replays failed`}: ${[...new Set(failures)].join(' ')}`, true);
+    }
     await loadSessions();
   };
+  const replaySession = s => replaySessions([s]);
 
   const openSessionInCompose = async (s) => {
     if (!s) return;
@@ -1413,7 +1407,9 @@ function App() {
       return;
     }
     copyText(text);
-    if (source.reqCapture?.body_encoding) {
+    if (source.incomplete) {
+      showToast('Copied, but incomplete: oproxy does not have all of the body that was sent.', true);
+    } else if (source.reqCapture?.body_encoding) {
       showToast('Copied. This request has a binary body: open Request, switch to Raw and download it as body.bin first.');
     }
   };
@@ -1451,7 +1447,7 @@ function App() {
   // Ticked sessions can be cleared or replaced, so count only the ones still here.
   const ticked = sessions.filter(s => bulkSel.has(s.id));
   const replaySelected = async () => {
-    for (const s of ticked) await replaySession(s);
+    await replaySessions(ticked);
     setBulkSel(new Set());
   };
   const startSplitResize = React.useCallback((event) => {
@@ -1961,7 +1957,7 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
         <button className={'chip' + (statusFilter.has('3') ? ' on' : '')} data-tone="3xx" onClick={() => toggleStatus('3')} aria-pressed={statusFilter.has('3')}>3xx</button>
         <button className={'chip' + (statusFilter.has('4') ? ' on' : '')} data-tone="4xx" onClick={() => toggleStatus('4')} aria-pressed={statusFilter.has('4')}>4xx</button>
         <button className={'chip' + (statusFilter.has('5') ? ' on' : '')} data-tone="5xx" onClick={() => toggleStatus('5')} aria-pressed={statusFilter.has('5')}>5xx</button>
-        <button className={'chip' + (statusFilter.has('-') ? ' on' : '')} onClick={() => toggleStatus('-')} aria-pressed={statusFilter.has('-')}>pending</button>
+        <button className={'chip' + (statusFilter.has('-') ? ' on' : '')} onClick={() => toggleStatus('-')} aria-pressed={statusFilter.has('-')}>no reply</button>
       </div></div>
       <div className="filter-group"><span className="filter-label">Wire</span>
       <div className="chip-group">
@@ -2112,7 +2108,7 @@ function StatusBar({ overview, liveRefresh, sseConnected, t, runtime, setActiveR
         <div className="group"><span className="k">4xx</span><span className="v" style={{ color: 'var(--c-4xx)' }}>{answered('4')}</span></div>
         <div className="group"><span className="k">5xx</span><span className="v" style={{ color: 'var(--c-5xx)' }}>{answered('5')}</span></div>
         <div className="group"><span className="k">HELD</span><span className="v" style={{ color: 'var(--c-paused)' }}>{runtime?.breakpointHeld || 0}</span></div>
-        {answered('-') > 0 && <div className="group"><span className="k">PENDING</span><span className="v" style={{ color: 'var(--text-low)' }}>{answered('-')}</span></div>}
+        {answered('-') > 0 && <div className="group"><span className="k">NO REPLY</span><span className="v" style={{ color: 'var(--text-low)' }}>{answered('-')}</span></div>}
         <div className="group"><span className="k">BYTES</span><span className="v">{fmtBytes(overview.bytes)}</span></div>
       </div>
     </div>

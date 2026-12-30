@@ -210,6 +210,26 @@ test.describe('Breakpoints', () => {
     }, received);
   });
 
+  test('Resume in the list sends what was edited', async ({ page, request }) => {
+    const received = [];
+    await withServer(async port => {
+      await request.post('/admin/breakpoints', {
+        data: { id: '', location: location({ path: '/resume' }), bp_type: 'Request', enabled: true },
+      });
+      await gotoRail(page, 'Breakpoints');
+      const reply = request.post('/admin/forward', {
+        data: { method: 'POST', url: `http://127.0.0.1:${port}/resume`, headers: {}, body: 'old' },
+      });
+      const held = page.locator('.qrow', { hasText: '/resume' });
+      await expect(held.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
+      await held.click();
+      await page.getByPlaceholder('(empty body)').fill('new');
+      await held.getByRole('button', { name: 'Resume with changes' }).click();
+      expect((await reply).ok()).toBe(true);
+      expect(received).toEqual(['new']);
+    }, received);
+  });
+
   test('Disable all turns off rules and releases held requests', async ({ page, request, baseURL }) => {
     await withServer(async port => {
       await request.post('/admin/breakpoints', {

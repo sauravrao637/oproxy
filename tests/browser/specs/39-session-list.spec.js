@@ -33,7 +33,7 @@ test.describe('Session list', () => {
     await page.goto('/');
     await expect(rows(page)).toHaveCount(2);
     const search = page.getByLabel('Filter requests');
-    for (const [query, path] of [['404', '/users'], ['post', '/login'], ['mitm', '/users'], ['Status:4xx', '/users'], ['HOST:web', '/login']]) {
+    for (const [query, path] of [['404', '/users'], ['post', '/login'], ['Status:4xx', '/users'], ['HOST:web', '/login']]) {
       await search.fill(query);
       await expect(rows(page)).toHaveCount(1);
       await expect(rows(page)).toContainText(path);
@@ -67,7 +67,7 @@ test.describe('Session list', () => {
 
   test('a session leaves the list when it stops matching', async ({ page, request }) => {
     await page.goto('/');
-    await page.getByRole('button', { name: 'pending', exact: true }).click();
+    await page.getByRole('button', { name: 'no reply', exact: true }).click();
     await expect(page.locator('.list-panel .empty')).toBeVisible();
     let arrived;
     const waiting = new Promise(resolve => { arrived = resolve; });
@@ -197,5 +197,68 @@ test.describe('Session list', () => {
       await expect(rows(page)).toContainText('200');
       await expect(page.locator('.detail-panel')).not.toContainText(/pending/i);
     });
+  });
+
+  test('steady traffic shows while it flows', async ({ page, request }) => {
+    await page.goto('/');
+    await expect(page.locator('.list-panel .empty')).toContainText('No sessions captured');
+    await withServer((_, reply) => reply.end('ok'), async port => {
+      let flows = true;
+      const send = async () => {
+        while (flows) {
+          await request.post('/admin/forward', { data: { method: 'GET', url: `http://127.0.0.1:${port}/busy`, headers: {} } });
+        }
+      };
+      const traffic = Promise.all([send(), send()]);
+      try {
+        await expect(rows(page).first()).toBeVisible();
+        const shown = await total(page).innerText();
+        await expect(total(page)).not.toHaveText(shown, { timeout: 3000 });
+      } finally {
+        flows = false;
+        await traffic;
+      }
+    });
+  });
+
+  test('sessions that oproxy no longer has leave the list', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/a' }]);
+    await page.goto('/');
+    await expect(rows(page)).toHaveCount(1);
+    // As after a restart, of which no event tells.
+    await page.route(/api\/sessions\?/, async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), sessions: [], total: 0 } });
+    });
+    await request.post('/admin/forward', { data: { method: 'GET', url: 'http://127.0.0.1:9/', headers: {} } });
+    await expect(rows(page)).toHaveCount(0);
+  });
+
+  test('a request that will not get a reply is not pending', async ({ page, request }) => {
+    const blocked = sampleSession({ id: 'a', uri: 'http://a.test/blocked' });
+    blocked.response.status = blocked.metrics.status_code = 0;
+    await importSession(request, blocked);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'no reply', exact: true }).click();
+    await expect(rows(page)).toHaveCount(1);
+    await expect(page.locator('.list-panel')).not.toContainText(/pending/i);
+    await rows(page).click();
+    await expect(page.locator('.detail-panel')).toContainText('/blocked');
+    await expect(page.locator('.detail-panel')).not.toContainText(/pending/i);
+  });
+
+  test('the SOCKS filter and the MITM badge say how a request arrived', async ({ page, request }) => {
+    await request.post('/admin/sessions/import', { data: { sessions: [
+      { ...sampleSession({ id: 'a', uri: 'http://a.test/socks' }), tags: ['socks5'] },
+      { ...sampleSession({ id: 'b', uri: 'https://a.test/read' }), tags: ['mitm'] },
+      sampleSession({ id: 'c', uri: 'https://a.test/composed' }),
+    ] } });
+    await page.goto('/');
+    await expect(rows(page)).toHaveCount(3);
+    await expect(rows(page).filter({ hasText: 'MITM' })).toHaveCount(1);
+    await expect(rows(page).filter({ hasText: 'MITM' })).toContainText('/read');
+    await page.getByRole('button', { name: 'SOCKS', exact: true }).click();
+    await expect(rows(page)).toHaveCount(1);
+    await expect(rows(page)).toContainText('/socks');
   });
 });

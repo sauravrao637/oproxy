@@ -66,7 +66,7 @@ function SavedSessionsDialog({ count, onLoaded, onClose }) {
         </button>
       </form>
       <p className="dialog-note">
-        Files stay on the machine running oproxy and hold everything, including passwords and tokens.
+        Files stay on the machine running oproxy and hold everything that oproxy has, including passwords and tokens.
         To share sessions, export a redacted HAR instead.
       </p>
       {files?.length === 0 && <p className="dialog-note">Nothing saved yet.</p>}

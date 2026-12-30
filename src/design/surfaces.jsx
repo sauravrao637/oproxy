@@ -5,6 +5,23 @@ const { Icon, headerEntries, headersFromEntries } = window;
    sessions list/detail split. */
 
 // ─── small primitives ──────────────────────────────────────────────────
+/** Calls `refresh` soon after sessions change. Returns what ends that. */
+function onSessionChanges(refresh) {
+  let es, refreshTimer, reconnectTimer;
+  const refreshSoon = () => {
+    refreshTimer ??= setTimeout(() => { refreshTimer = null; refresh(); }, 120);
+  };
+  const connect = () => {
+    es = new EventSource('/api/sessions/stream');
+    // Something may have changed between the first load and the stream opening.
+    es.onopen = refreshSoon;
+    es.onmessage = refreshSoon;
+    es.onerror = () => { es.close(); clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 3000); };
+  };
+  connect();
+  return () => { clearTimeout(refreshTimer); clearTimeout(reconnectTimer); es.close(); };
+}
+
 function Toggle({ on, onChange, label = 'Toggle' }) {
   return <button className={'toggle' + (on ? ' on' : '')} onClick={() => onChange && onChange(!on)} aria-pressed={on} aria-label={label} />;
 }
@@ -213,7 +230,7 @@ function confirmAction(message, confirmLabel = 'Confirm', tone = 'primary') {
   });
 }
 
-Object.assign(window, { Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, Field, LocationEditor, applyTrafficKind });
+Object.assign(window, { onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, Field, LocationEditor, applyTrafficKind });
 
 function nonEmpty(v) {
   return v != null && String(v).trim() !== '';
@@ -545,7 +562,7 @@ function LocationEditor({ loc, onChange }) {
       {advOpen && (
         <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr max-content 1fr', gap: '5px 10px', alignItems: 'center', marginTop: 8 }}>
           <span style={lbl}>Query</span>
-          <input className="cmp-input" value={loc.query || ''} onChange={e => set('query', e.target.value)} placeholder="key=value*" />
+          <input className="cmp-input" value={loc.query || ''} onChange={e => set('query', e.target.value)} placeholder="*key=value*" title="Compared with the whole query, so put * on both sides to find one parameter" />
           <span style={lbl}>Port</span>
           <input className="cmp-input" type="number" min="1" max="65535" value={loc.port || ''} onChange={e => set('port', e.target.value ? Number(e.target.value) : null)} placeholder="any" />
 
@@ -1674,26 +1691,9 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
   // Pre-fill from create-from-session action
   React.useEffect(() => { if (createFrom) setBpEdit(createFrom); }, [createFrom]);
 
-  // SSE-driven queue — react to paused/resumed sessions immediately, no polling
   React.useEffect(() => {
     load();
-    let es, refreshTimer, reconnectTimer;
-    const refreshSoon = () => {
-      refreshTimer ??= setTimeout(() => { refreshTimer = null; loadPending(); }, 120);
-    };
-    function connect() {
-      es = new EventSource('/api/sessions/stream');
-      // Requests can pause between the first load and the stream opening.
-      es.onopen = refreshSoon;
-      es.onmessage = (e) => {
-        try {
-          if (['session_paused', 'session_updated', 'reload'].includes(JSON.parse(e.data).kind)) refreshSoon();
-        } catch (_) { }
-      };
-      es.onerror = () => { es.close(); clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 3000); };
-    }
-    connect();
-    return () => { clearTimeout(refreshTimer); clearTimeout(reconnectTimer); es.close(); };
+    return onSessionChanges(loadPending);
   }, [load, loadPending]);
 
   const paused = pending;
@@ -1818,7 +1818,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                 </div>
                 <div className="acts" onClick={e => e.stopPropagation()}>
                   <button className="btn sm" onClick={() => resolvePending(s.id, 'drop')}>Abort</button>
-                  <button className="btn sm primary" onClick={() => resolvePending(s.id, 'continue')}><Icon name="resume" size={10} /> Resume</button>
+                  <button className="btn sm primary" onClick={() => resolvePending(s.id, ec.edited ? 'modify' : 'continue')}><Icon name="resume" size={10} /> {ec.edited ? 'Resume with changes' : 'Resume'}</button>
                 </div>
               </div>
               {isExpanded && (
@@ -1833,7 +1833,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                         readOnly={ec.binary}
                         title={ec.binary ? 'Binary body, shown as base64. It is passed on unchanged.' : undefined}
                         value={ec.body}
-                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, body: e.target.value } }))}
+                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, body: e.target.value, edited: true } }))}
                         placeholder="(empty body)" />
                     </div>
                     <div>
@@ -1841,7 +1841,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                       <textarea className="cmp-input" rows={5}
                         style={{ width: '100%', resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, boxSizing: 'border-box' }}
                         value={ec.headers}
-                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, headers: e.target.value } }))}
+                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, headers: e.target.value, edited: true } }))}
                         placeholder="Content-Type: application/json" />
                     </div>
                   </div>

@@ -319,9 +319,9 @@ proxies = {<span class="str">"http"</span>: <span class="str">"http://<span clas
 r = requests.get(<span class="str">"https://api.example.com/"</span>, proxies=proxies,
                  verify=<span class="str">"oproxy-ca.crt"</span>)</code></pre>
       <div class="section-label">Node.js (undici / fetch)</div>
-<pre><code><span class="kw">const</span> { ProxyAgent } = require(<span class="str">'undici'</span>);
+<pre><code><span class="cm">// Node reads this only when it starts: NODE_EXTRA_CA_CERTS=oproxy-ca.crt node app.js</span>
+<span class="kw">const</span> { ProxyAgent } = require(<span class="str">'undici'</span>);
 <span class="kw">const</span> agent = <span class="kw">new</span> ProxyAgent(<span class="str">'http://<span class="cli-ip5-i">127.0.0.1</span>:<span class="cli-port5-i">8080</span>'</span>);
-<span class="kw">process.env</span>.NODE_EXTRA_CA_CERTS = <span class="str">'oproxy-ca.crt'</span>;
 fetch(<span class="str">'https://api.example.com/'</span>, { dispatcher: agent });</code></pre>
       <div class="section-label">Go (net/http)</div>
 <pre><code>proxyURL, _ := url.Parse(<span class="str">"http://<span class="cli-ip6-i">127.0.0.1</span>:<span class="cli-port6-i">8080</span>"</span>)

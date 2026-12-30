@@ -109,4 +109,96 @@ test.describe('Session details', () => {
     await tab(page, 'Headers');
     await expect(panel(page)).not.toContainText('top-secret');
   });
+
+  test('JSON keeps its numbers, its order and repeated keys', async ({ page }) => {
+    const body = '{"id":12345678901234567890,"price":1.0,"b":1,"a":2,"a":3,"10":[],"2":{},"note":"é\\u00e9"}';
+    await show(page, sampleSession({ responseBody: body }));
+    await tab(page, 'Response');
+    await expect(panel(page).locator('.src')).toHaveText([
+      '{', '  "id": 12345678901234567890,', '  "price": 1.0,', '  "b": 1,', '  "a": 2,', '  "a": 3,',
+      '  "10": [],', '  "2": {},', '  "note": "é\\u00e9"', '}',
+    ].join('\n'), { useInnerText: true });
+  });
+
+  test('a live stream shows what has arrived', async ({ page, baseURL }) => {
+    /** @type {import('node:http').ServerResponse} */
+    let stream;
+    const answer = (_, res) => {
+      stream = res;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: first\n\n');
+    };
+    await withServer(answer, async port => {
+      const ended = viaProxy(baseURL, `http://127.0.0.1:${port}/live`);
+      await page.goto('/');
+      await expect(row(page, '/live')).toContainText('200');
+      await row(page, '/live').click();
+      await expect(panel(page)).toContainText('The reply is still arriving');
+      await tab(page, 'Response');
+      await expect(panel(page)).toContainText('data: first');
+      stream.write('data: second\n\n');
+      await expect(panel(page)).toContainText('data: second');
+      stream.end();
+      await ended;
+      await expect(panel(page)).not.toContainText('still arriving');
+    });
+  });
+
+  test('replaying says what is missing, and why it failed', async ({ page }) => {
+    const session = sampleSession({ method: 'POST', uri: 'http://127.0.0.1:9/upload', requestBody: 'part' });
+    session.request.full_size = 100;
+    session.tags = ['request-cut'];
+    await show(page, session);
+    const sent = [];
+    await page.route('**/admin/forward', route => {
+      sent.push(route.request().postDataJSON());
+      return route.fulfill({ status: 403, json: { error: '127.0.0.1 is on a private network' } });
+    });
+    const replay = () => panel(page).getByRole('button', { name: 'Replay' }).click();
+    const question = page.getByRole('alertdialog');
+    await replay();
+    await expect(question).toContainText('does not have all of this request');
+    await question.getByRole('button', { name: 'Cancel' }).click();
+    expect(sent).toEqual([]);
+    await replay();
+    await question.getByRole('button', { name: 'Replay' }).click();
+    await expect(page.getByText('Replay failed: 127.0.0.1 is on a private network')).toBeVisible();
+    expect(sent).toHaveLength(1);
+
+    await panel(page).getByRole('button', { name: 'Send to builder' }).click();
+    const warning = page.getByText('oproxy kept only part of what was sent');
+    await expect(warning).toBeVisible();
+    await page.locator('.cmp-body-tabs .tab', { hasText: 'Body' }).click();
+    await page.getByLabel('Request body', { exact: true }).fill('all of it');
+    await expect(warning).toHaveCount(0);
+  });
+
+  test('replayed WebSockets send binary messages, and leave pings out', async ({ page }) => {
+    const frame = (opcode, size, text, hex) => ({
+      direction: 'ClientToServer', opcode, payload_len: size, payload_text: text, payload_hex: hex, timestamp: new Date().toISOString(),
+    });
+    await show(page, sampleSession({
+      method: 'WS',
+      uri: 'ws://chat.test/room',
+      status: 101,
+      protocol_context: { downstream: 'web_socket', application: 'http', body_mode: 'frames', scheme: 'ws' },
+      ws_frames: [frame(1, 2, 'hi', null), frame(9, 0, null, null), frame(2, 3, null, '00ff10'), frame(8, 0, null, null)],
+    }));
+    const sent = page.waitForRequest('**/admin/forward/websocket');
+    await page.route('**/admin/forward/websocket', route => route.fulfill({ json: {} }));
+    await panel(page).getByRole('button', { name: 'Replay' }).click();
+    expect((await sent).postDataJSON().frames).toEqual([
+      { opcode: 'text', payload: 'hi' }, { opcode: 'binary', payload: 'AP8Q' },
+    ]);
+  });
+
+  test('bodies that made room for others are said to be gone', async ({ page }) => {
+    const session = sampleSession({ responseBody: ' ' });
+    session.response.body = '';
+    session.tags = ['bodies-dropped'];
+    await show(page, session);
+    await expect(row(page, '/path')).toContainText('NO BODY');
+    await tab(page, 'Response');
+    await expect(panel(page)).toContainText('made room for newer ones');
+  });
 });
