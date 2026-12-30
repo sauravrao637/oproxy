@@ -103,6 +103,8 @@ async fn private_addresses_can_be_allowed_while_it_runs() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains("Settings can allow it"), "{error}");
+    // A choice made in Settings wins over the variable.
+    assert!(!error.contains("OPROXY_"), "{error}");
 
     allow(&app, true).await;
     let (_, answer) = send(&app).await;
@@ -114,6 +116,9 @@ async fn private_addresses_can_be_allowed_while_it_runs() {
     assert_eq!(answer["body"], "private", "{answer}");
     let (_, config) = admin(&app, Method::GET, "/admin/config", Value::Null).await;
     assert_eq!(config["allow_private_admin_egress"], true);
+    // Reading the config file again leaves the choice alone.
+    let (_, answer) = admin(&app, Method::POST, "/admin/config/reload", json!({})).await;
+    assert_eq!(answer["allow_private_admin_egress"], true);
 
     allow(&app, false).await;
     assert_eq!(send(&app).await.0, StatusCode::FORBIDDEN);

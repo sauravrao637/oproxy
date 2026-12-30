@@ -96,14 +96,28 @@ fn own_names(config: &Config) -> Vec<String> {
     let everywhere = matches!(bound, "0.0.0.0" | "::");
     let advertised = crate::setup::advertised_lan_ip(config.advertised_host.as_deref());
     let mut names: Vec<_> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
-    names.extend(if everywhere {
+    let host = if everywhere {
         advertised
     } else {
         Some(bound.to_string())
-    });
+    };
+    names.extend(host.and_then(|host| certificate_name(&host)));
     let mut seen = std::collections::HashSet::new();
     names.retain(|name| seen.insert(name.clone()));
     names
+}
+
+/// The name as certificates and TLS clients write it, which is ASCII only.
+fn certificate_name(host: &str) -> Option<String> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Some(host.to_string());
+    }
+    let url = reqwest::Url::parse(&format!("https://{host}/"));
+    let name = url.ok().and_then(|url| url.host_str().map(String::from));
+    if name.is_none() {
+        tracing::warn!(host, "The certificate of the web UI cannot cover this host");
+    }
+    name
 }
 
 async fn build_https_acceptor(
@@ -303,4 +317,30 @@ pub fn spawn_socks5_listener(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn any_advertised_host_leaves_https_on() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let ca = CertificateAuthority::new(&directory).await.unwrap();
+        for (host, name) in [
+            ("büro.test", Some("xn--bro-hoa.test")),
+            ("no name", None),
+            ("fe80::1", Some("fe80::1")),
+        ] {
+            let config = Config {
+                bind_host: "0.0.0.0".into(),
+                advertised_host: Some(host.into()),
+                ..Default::default()
+            };
+            let names = own_names(&config);
+            assert_eq!(names.get(3).map(String::as_str), name);
+            assert!(build_https_acceptor(&config, &ca).await.is_ok(), "{host}");
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
 }

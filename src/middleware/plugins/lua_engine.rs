@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use axum::http::StatusCode;
 use bytes::Bytes;
 use mlua::{Lua, VmState};
 use serde::{Deserialize, Serialize};
@@ -549,7 +550,10 @@ fn check_abort(lua: &Lua) -> Option<(u16, Vec<u8>)> {
     let status: Option<u16> = lua.globals().get("__abort_status__").ok();
     let body: Option<mlua::LuaString> = lua.globals().get("__abort_body__").ok();
     match (status, body) {
-        (Some(s), Some(b)) => Some((s, b.as_bytes().to_vec())),
+        (Some(status), Some(body)) => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+            Some((status.as_u16(), body.as_bytes().to_vec()))
+        }
         _ => None,
     }
 }
@@ -612,12 +616,10 @@ impl Middleware for LuaEngineMiddleware {
             ctx.push_flow(event);
         }
         if let Some((status, body)) = outcome.abort {
-            let sc = axum::http::StatusCode::from_u16(status)
-                .unwrap_or(axum::http::StatusCode::FORBIDDEN);
             let mut headers = crate::middleware::HeaderMap::new();
             headers.insert("content-type".to_string(), "text/plain".to_string());
             ctx.mock_response = Some(crate::middleware::InterceptedResponse {
-                status: sc.as_u16(),
+                status,
                 headers,
                 body: Bytes::from(body),
                 ..Default::default()
@@ -777,6 +779,10 @@ mod tests {
         assert_eq!(request[0]["type"], "short_circuited");
         assert_eq!(request[0]["reason"], "lua_abort");
         assert_eq!(request[0]["status"], 451);
+
+        // No client could be told this, so it gets a 403.
+        let [request, _] = flow_of("if request then abort(0, 'no') end").await;
+        assert_eq!(request[0]["status"], 403);
     }
 
     const BINARY: &[u8] = &[0x89, b'P', b'N', b'G', 0xff, 0x00];

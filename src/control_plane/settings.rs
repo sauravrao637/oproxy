@@ -15,12 +15,13 @@ pub(super) async fn reload_config(
     body: Option<axum::Json<HotConfig>>,
 ) -> impl IntoResponse {
     let mut changes = body.map(|body| body.0).unwrap_or_default();
+    let saved = storage::load_hot_config(&state.storage_path);
     if changes.max_body_bytes.is_none() && changes.allow_private_admin_egress.is_none() {
         let config = crate::config::Config::load();
         changes.max_body_bytes = Some(config.max_body_bytes);
-        changes.allow_private_admin_egress = Some(config.allow_private_admin_egress);
+        changes.allow_private_admin_egress =
+            (saved.allow_private_admin_egress).or(Some(config.allow_private_admin_egress));
     } else {
-        let saved = storage::load_hot_config(&state.storage_path);
         let merged = HotConfig {
             max_body_bytes: changes.max_body_bytes.or(saved.max_body_bytes),
             allow_private_admin_egress: changes

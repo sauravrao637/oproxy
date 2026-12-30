@@ -79,7 +79,7 @@ pub async fn enforce_admin_egress_policy(
 fn private_target(target: &str) -> String {
     format!(
         "{target} is on a private network, which Compose, replays and webhooks may not reach while \
-         remote admin is on. Settings can allow it, and so can OPROXY_ALLOW_PRIVATE_ADMIN_EGRESS=true."
+         remote admin is on. Settings can allow it."
     )
 }
 
