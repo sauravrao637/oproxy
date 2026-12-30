@@ -856,12 +856,6 @@ pub trait ExchangeRecorder: Send + Sync {
             encoded_size_bytes,
             ..Default::default()
         };
-        #[cfg(feature = "otel")]
-        crate::telemetry::export_exchange(&Exchange {
-            response: Some(response.clone()),
-            metrics: Some(metrics.clone()),
-            ..session.clone()
-        });
         self.record_response(id, response, metrics);
     }
 }

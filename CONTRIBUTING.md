@@ -163,7 +163,7 @@ make test-rust
 
 This runs `RUSTFLAGS="-D warnings" cargo test --all-features`, which:
 - Treats all warnings as errors
-- Tests all feature flags including `http3` and `otel`
+- Tests all feature flags such as `http3`
 
 Four of the integration tests guard what a proxy must never get wrong:
 
@@ -383,7 +383,6 @@ waits, the real clients and three hours of load. Every week, `fuzz.yaml` fuzzes 
 oproxy uses Cargo feature flags for optional functionality:
 
 - **`http3`**: HTTP/3 (QUIC) support using quinn and h3
-- **`otel`**: OpenTelemetry export for protocol spans
 
 Build with features:
 ```bash

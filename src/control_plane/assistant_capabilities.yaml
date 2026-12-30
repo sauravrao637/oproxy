@@ -607,24 +607,6 @@ features:
       - HTTP/3 uses UDP, so the port is independent of the TCP proxy port; clients must trust the oproxy CA for QUIC TLS.
       - Listener configuration is config/env only; there is no admin endpoint to toggle it at runtime.
 
-  - id: telemetry
-    title: OpenTelemetry Export
-    category: integrate
-    purpose: Export one OpenTelemetry span per completed exchange, carrying protocol, connection/stream identity, latency, and gRPC status attributes.
-    ui_steps:
-      - Build oproxy with the otel Cargo feature.
-      - Set otel_enabled and otel_endpoint (OTLP collector, e.g. http://localhost:4317) in YAML config or OPROXY_OTEL_ENABLED / OPROXY_OTEL_ENDPOINT env vars.
-      - Restart oproxy and watch spans arrive in your collector; group by oproxy.connection_id to reconstruct connections.
-    use_when:
-      - The user wants proxy traffic visible in an observability stack (Jaeger, Grafana, etc.).
-    read_tools: [get_config]
-    action_endpoints: []
-    examples:
-      - export traffic spans to my OTLP collector
-    notes:
-      - Disabled by default; requires both the otel build feature and otel_enabled config, otherwise validation warns and nothing is exported.
-      - Configuration is config/env only; there is no admin endpoint to toggle it at runtime.
-
   - id: settings
     title: Runtime Settings
     category: setup

@@ -323,7 +323,6 @@ async fn read_config(state: &Arc<AppState>) -> Result<Value, String> {
         "socks5_port": state.config.socks5_port,
         "http3_enabled": state.config.http3_enabled,
         "http3_port": state.config.http3_port,
-        "otel_enabled": state.config.otel_enabled,
         "max_body_bytes": state.proxy_engine.max_body_bytes(),
         "max_sessions": state.config.max_sessions,
         "max_connections": state.config.max_connections,
