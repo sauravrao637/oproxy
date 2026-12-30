@@ -4,7 +4,7 @@ use super::{
     Ended, InFlight, ProxyEngine, SharedObservers, TerminalSessionGuard, UpstreamReply,
     passing_body::{Hold, body_with_trailers},
     send::explain,
-    wire::is_live_stream,
+    wire::{has_no_body, is_live_stream},
 };
 use crate::core::decompression::SentBody;
 use crate::middleware::{HeaderMap, ResponseContext, StreamEnd, header_value, is_grpc};
@@ -114,10 +114,14 @@ impl ProxyEngine {
 
         // A breakpoint may drop or change messages, which leaves the length open.
         let has_messages = is_grpc(&exchange.request.headers);
+        // Nobody asks for a body that a rule took away with the status.
+        let is_complete =
+            reply.body.is_finished() || has_no_body(&response.request_method, response.status);
         let mut unread = reply.length.filter(|_| !has_messages);
-        if has_messages {
+        let lost_its_body = response.status == 204 && !reply.body.is_finished();
+        if has_messages || lost_its_body {
             response.headers.remove("content-length");
-        } else if !reply.body.is_finished() && response.headers.contains_key("content-length") {
+        } else if !is_complete && response.headers.contains_key("content-length") {
             // A rule may have miscounted.
             match unread {
                 Some(length) => response
@@ -137,7 +141,7 @@ impl ProxyEngine {
             log: Some(CompletionLog::new(&response, exchange.started_at)),
         };
         let mut body = reply.body;
-        if body.is_finished() {
+        if is_complete {
             end.record(&HeaderMap::new(), None).await;
             return Ok(self.respond(response));
         }

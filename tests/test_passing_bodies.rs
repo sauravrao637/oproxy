@@ -682,3 +682,26 @@ async fn a_new_breakpoint_leaves_alone_a_call_whose_length_is_announced() {
     read.unwrap().unwrap();
     assert_eq!(&body, b"\0\0\0\0\x03\x0a\x01a");
 }
+
+/// Nobody asks for the body of such a reply, so its end cannot wait for that.
+#[tokio::test]
+async fn replies_that_lose_their_body_to_a_rule_are_complete() {
+    let origin = origin(count).await;
+    for (method, status) in [("GET", 204), ("GET", 304), ("HEAD", 200)] {
+        let proxy = Proxy::start().await;
+        if method == "HEAD" {
+            proxy.add_script("request.method = 'GET'").await;
+        } else {
+            let change = json!({"type": "set_status", "code": status});
+            proxy.add_rule("response", everything(), change).await;
+        }
+        let start = format!("{method} /");
+        let mut client = proxy.request(&start, &origin, "").await;
+        let head = read_head(&mut client).await;
+        assert!(head.contains(&format!(" {status}")), "{head}");
+        // A 304 may tell the length of what it stands for.
+        assert!(status != 204 || !head.contains("content-length"), "{head}");
+        let session = proxy.finished().await;
+        assert_eq!(session["response"]["status"], status, "{session:#}");
+    }
+}
