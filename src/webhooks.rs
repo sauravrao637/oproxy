@@ -155,15 +155,11 @@ impl WebhookDispatcher {
                             let c = client.clone();
                             let id = hook.id.clone();
                             let configs = configs.clone();
+                            let policy = egress_policy.clone();
                             tokio::spawn(async move {
-                                let outcome = fire_webhook(
-                                    &c,
-                                    egress_policy,
-                                    &url,
-                                    &payload_str,
-                                    sig.as_deref(),
-                                )
-                                .await;
+                                let outcome =
+                                    fire_webhook(&c, &policy, &url, &payload_str, sig.as_deref())
+                                        .await;
                                 let mut hooks = configs.write().await;
                                 if let Some(hook) = hooks.iter_mut().find(|hook| hook.id == id) {
                                     let at = Utc::now();
@@ -182,7 +178,7 @@ impl WebhookDispatcher {
 
 async fn fire_webhook(
     client: &reqwest::Client,
-    policy: crate::security::AdminEgressPolicy,
+    policy: &crate::security::AdminEgressPolicy,
     url: &str,
     payload: &str,
     signature: Option<&str>,
@@ -218,7 +214,7 @@ async fn fire_webhook(
 
 async fn validate_webhook_destination(
     url: &str,
-    policy: crate::security::AdminEgressPolicy,
+    policy: &crate::security::AdminEgressPolicy,
 ) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
     crate::security::enforce_admin_egress_policy(&parsed, policy).await
@@ -286,8 +282,8 @@ mod tests {
             .unwrap()
         };
         let client = reqwest::Client::new();
-        let policy = crate::security::AdminEgressPolicy::from_config(&Default::default());
-        let outcome = fire_webhook(&client, policy, "http://127.0.0.1:1/", "{}", None).await;
+        let policy = crate::security::AdminEgressPolicy::new(false, false);
+        let outcome = fire_webhook(&client, &policy, "http://127.0.0.1:1/", "{}", None).await;
         assert_eq!(
             outcome,
             DeliveryOutcome::Error("it could not be reached".into())

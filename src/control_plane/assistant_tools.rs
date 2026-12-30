@@ -328,7 +328,7 @@ async fn read_config(state: &Arc<AppState>) -> Result<Value, String> {
         "max_connections": state.config.max_connections,
         "inspect_ws_frames": state.config.inspect_ws_frames,
         "allow_remote_admin": state.config.allow_remote_admin,
-        "allow_private_admin_egress": state.config.allow_private_admin_egress,
+        "allow_private_admin_egress": state.egress_policy.allows_private_targets(),
         "admin_auth_enabled": state.config.admin_token.as_deref().is_some_and(|token| !token.trim().is_empty()),
         "storage_path": state.storage_path.display().to_string(),
         "uptime_secs": state.started_at.elapsed().as_secs(),

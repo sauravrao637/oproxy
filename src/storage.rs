@@ -111,9 +111,12 @@ pub async fn save_breakpoints(path: &Path, rules: &[BreakpointRule]) -> io::Resu
     save_json(path, "breakpoints.json", &rules).await
 }
 
+/// Settings that were changed while oproxy ran. They win over the config file.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
 pub struct HotConfig {
     pub max_body_bytes: Option<usize>,
+    pub allow_private_admin_egress: Option<bool>,
 }
 
 pub fn load_hot_config(path: &Path) -> HotConfig {
@@ -420,6 +423,7 @@ mod tests {
         let dir = tmp("hot_rt");
         let cfg = HotConfig {
             max_body_bytes: Some(4096),
+            ..Default::default()
         };
         save_hot_config(&dir, &cfg).await.unwrap();
         let loaded = load_hot_config(&dir);
@@ -430,9 +434,7 @@ mod tests {
     #[tokio::test]
     async fn hot_config_roundtrip_none_value() {
         let dir = tmp("hot_none");
-        let cfg = HotConfig {
-            max_body_bytes: None,
-        };
+        let cfg = HotConfig::default();
         save_hot_config(&dir, &cfg).await.unwrap();
         let loaded = load_hot_config(&dir);
         assert_eq!(loaded.max_body_bytes, None);

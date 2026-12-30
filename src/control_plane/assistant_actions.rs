@@ -24,7 +24,7 @@ use crate::middleware::plugins::map_remote::MapRemoteRule;
 use crate::middleware::plugins::mock::MockRule;
 use crate::middleware::plugins::routing::ThrottlingConfig;
 use crate::middleware::plugins::rules::RewriteRuleSet;
-use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
+use crate::security::enforce_admin_egress_policy;
 use crate::storage;
 use crate::webhooks::{WebhookConfig, sanitize_webhook_events};
 
@@ -943,7 +943,7 @@ async fn validate_webhook(state: &Arc<AppState>, hook: &mut WebhookConfig) -> Re
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("unsupported webhook URL scheme: {}", url.scheme()));
     }
-    enforce_admin_egress_policy(&url, AdminEgressPolicy::from_config(&state.config)).await
+    enforce_admin_egress_policy(&url, &state.egress_policy).await
 }
 
 #[derive(Deserialize)]

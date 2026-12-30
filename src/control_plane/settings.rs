@@ -3,43 +3,51 @@ use std::sync::Arc;
 
 use crate::AppState;
 use crate::core::engine::check_upstream_proxy;
-use crate::storage;
+use crate::storage::{self, HotConfig};
 
 use super::storage_error_response;
 use super::validate::unprocessable;
 
-#[derive(serde::Deserialize, Default)]
-pub(super) struct HotReloadBody {
-    max_body_bytes: Option<usize>,
-}
-
+/// Changes the settings that are given and remembers them. Without any, reads the
+/// config file again.
 pub(super) async fn reload_config(
     State(state): State<Arc<AppState>>,
-    body: Option<axum::Json<HotReloadBody>>,
+    body: Option<axum::Json<HotConfig>>,
 ) -> impl IntoResponse {
-    let posted = body.map(|b| b.0).unwrap_or_default();
-    let max_body_bytes = if let Some(v) = posted.max_body_bytes {
-        // Persist the UI-supplied override so it survives restarts
-        if let Err(e) = storage::save_hot_config(
-            &state.storage_path,
-            &storage::HotConfig {
-                max_body_bytes: Some(v),
-            },
-        )
-        .await
-        {
-            return storage_error_response(e);
-        }
-        v
+    let mut changes = body.map(|body| body.0).unwrap_or_default();
+    if changes.max_body_bytes.is_none() && changes.allow_private_admin_egress.is_none() {
+        let config = crate::config::Config::load();
+        changes.max_body_bytes = Some(config.max_body_bytes);
+        changes.allow_private_admin_egress = Some(config.allow_private_admin_egress);
     } else {
-        // No value supplied - re-read from YAML.
-        crate::config::Config::load().max_body_bytes
-    };
-    state.proxy_engine.set_max_body_bytes(max_body_bytes);
-    tracing::info!(max_body_bytes, "Config hot-reloaded");
+        let saved = storage::load_hot_config(&state.storage_path);
+        let merged = HotConfig {
+            max_body_bytes: changes.max_body_bytes.or(saved.max_body_bytes),
+            allow_private_admin_egress: changes
+                .allow_private_admin_egress
+                .or(saved.allow_private_admin_egress),
+        };
+        if let Err(error) = storage::save_hot_config(&state.storage_path, &merged).await {
+            return storage_error_response(error);
+        }
+    }
+    if let Some(limit) = changes.max_body_bytes {
+        state.proxy_engine.set_max_body_bytes(limit);
+    }
+    if let Some(allow) = changes.allow_private_admin_egress {
+        state.egress_policy.allow_private_targets(allow);
+    }
+    let max_body_bytes = state.proxy_engine.max_body_bytes();
+    let allow_private_admin_egress = state.egress_policy.allows_private_targets();
+    tracing::info!(
+        max_body_bytes,
+        allow_private_admin_egress,
+        "Config hot-reloaded"
+    );
     axum::Json(serde_json::json!({
         "reloaded": true,
         "max_body_bytes": max_body_bytes,
+        "allow_private_admin_egress": allow_private_admin_egress,
         "note": "timeout_secs and pool settings require restart to take effect",
     }))
     .into_response()
@@ -121,7 +129,7 @@ pub(super) async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoR
         "shutdown_grace_secs": state.config.shutdown_grace_secs,
         "inspect_ws_frames": state.config.inspect_ws_frames,
         "allow_remote_admin": state.config.allow_remote_admin,
-        "allow_private_admin_egress": state.config.allow_private_admin_egress,
+        "allow_private_admin_egress": state.egress_policy.allows_private_targets(),
         "admin_auth_enabled": state.config.admin_token.as_deref().is_some_and(|token| !token.trim().is_empty()),
         "storage_path": state.storage_path.display().to_string(),
         "uptime_secs": uptime,
