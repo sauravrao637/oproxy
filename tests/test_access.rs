@@ -225,9 +225,7 @@ async fn check(policy: Policy, mitm: bool) {
         .expect("this test needs a network");
     let lan = socket.local_addr().unwrap().ip().to_string();
 
-    let free = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    let [tls_port, socks5_port] = free.each_ref().map(|l| l.local_addr().unwrap().port());
-    drop(free);
+    let [tls_port, socks5_port] = [(); 2].map(|()| application::free_port());
     let mut settings = json!({
         "bind_host": "0.0.0.0", "https_port": tls_port, "socks5_port": socks5_port,
         "allow_remote_admin": policy == Policy::AllClientsWithToken,

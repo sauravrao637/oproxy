@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::Write,
-    net::{TcpListener, UdpSocket},
+    net::UdpSocket,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -178,11 +178,7 @@ async fn restart_case(encoding: &'static str, margin: isize, mime: Option<&'stat
         }),
     );
     let origin = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = application::free_port();
     let udp_port = UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

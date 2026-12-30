@@ -125,9 +125,7 @@ async fn private_addresses_can_be_allowed_while_it_runs() {
 /// Clients that open the web UI by its address do not name it in the handshake.
 #[tokio::test]
 async fn the_web_ui_has_a_certificate_for_its_address() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let https_port = free.local_addr().unwrap().port();
-    drop(free);
+    let https_port = application::free_port();
     let (app, directory) = Application::with_settings(json!({"https_port": https_port})).await;
     let ca = app
         .client

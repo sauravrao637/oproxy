@@ -38,9 +38,7 @@ struct Proxy {
 
 impl Proxy {
     async fn start(mitm: bool) -> Self {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socks5_port = free.local_addr().unwrap().port();
-        drop(free);
+        let socks5_port = application::free_port();
         let mut settings = json!({"socks5_port": socks5_port});
         if !mitm {
             settings["mitm"] = json!({"enabled": false, "root_ca_path": "certs"});
