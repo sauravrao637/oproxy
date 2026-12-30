@@ -33,6 +33,7 @@ impl Drop for Waiting<'_> {
 impl ProxyEngine {
     /// Lets rules change the request or answer it themselves.
     pub(crate) async fn apply_request_rules(&self, exchange: &mut InFlight) -> Result<(), Ended> {
+        let mut stopped = false;
         if exchange.applies_rules {
             let received = exchange.request.clone();
             let chain = self.chain().await;
@@ -47,11 +48,9 @@ impl ProxyEngine {
             if !exchange.request.same_message(&received) {
                 self.record_changed_request(&exchange.request).await;
             }
-            if action == MiddlewareAction::StopAndReturn {
-                if let Some(sessions) = self.sessions().await {
-                    sessions.begin_exchange(&mut exchange.request);
-                }
-                return Err(self.answer(exchange).await);
+            stopped = action == MiddlewareAction::StopAndReturn;
+            if stopped && let Some(sessions) = self.sessions().await {
+                sessions.begin_exchange(&mut exchange.request);
             }
         }
         exchange.guard = TerminalSessionGuard::new(
@@ -60,6 +59,13 @@ impl ProxyEngine {
             exchange.started_at,
             "Client closed the connection before oproxy recorded the end of the reply.",
         );
+        if stopped {
+            let ended = self.answer(exchange).await;
+            if let Some(guard) = &mut exchange.guard {
+                guard.disarm();
+            }
+            return Err(ended);
+        }
         Ok(())
     }
 

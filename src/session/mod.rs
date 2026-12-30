@@ -449,6 +449,11 @@ enum WriteOp {
         response: ResponseContext,
         metrics: InspectionMetrics,
     },
+    RecordFailure {
+        id: String,
+        response: ResponseContext,
+        metrics: InspectionMetrics,
+    },
     AppendWsFrame {
         id: String,
         frame: WsFrame,
@@ -614,6 +619,21 @@ impl SessionManager {
         metrics: InspectionMetrics,
     ) {
         self.enqueue(WriteOp::RecordResponse {
+            id,
+            response,
+            metrics,
+        });
+    }
+
+    /// Records that an exchange broke off. What arrived of the reply is kept, and
+    /// `response` tells the rest.
+    pub fn record_failure(
+        &self,
+        id: String,
+        response: ResponseContext,
+        metrics: InspectionMetrics,
+    ) {
+        self.enqueue(WriteOp::RecordFailure {
             id,
             response,
             metrics,
@@ -837,6 +857,7 @@ pub trait ExchangeRecorder: Send + Sync {
     fn begin_response(&self, id: &str, response: ResponseContext);
     fn append_response_body(&self, id: &str, chunk: bytes::Bytes);
     fn record_response(&self, id: String, response: ResponseContext, metrics: InspectionMetrics);
+    fn record_failure(&self, id: String, response: ResponseContext, metrics: InspectionMetrics);
     fn import_sessions(&self, exchanges: Vec<Exchange>);
     fn append_ws_frame(&self, id: &str, frame: WsFrame);
     fn append_event(&self, id: &str, event: SessionEvent);
@@ -943,6 +964,9 @@ impl ExchangeRecorder for SessionManager {
     }
     fn record_response(&self, id: String, response: ResponseContext, metrics: InspectionMetrics) {
         self.record_response(id, response, metrics)
+    }
+    fn record_failure(&self, id: String, response: ResponseContext, metrics: InspectionMetrics) {
+        self.record_failure(id, response, metrics)
     }
     fn import_sessions(&self, exchanges: Vec<Exchange>) {
         self.import_sessions(exchanges)
@@ -1071,8 +1095,10 @@ impl SessionStore<'_> {
         if let Some(exchange) = changed(&mut exchanges, id)
             && exchange.response.is_none()
         {
-            self.body_bytes += response.body.len();
-            exchange.response = Some(response);
+            exchange.response = Some(ResponseContext {
+                body: bytes::Bytes::new(),
+                ..response
+            });
         }
     }
 
@@ -1118,6 +1144,23 @@ impl SessionStore<'_> {
             exchange.metrics = Some(metrics);
         }
         self.enforce_body_budget(&mut exchanges);
+    }
+
+    fn record_failure(
+        &mut self,
+        id: &str,
+        mut response: ResponseContext,
+        mut metrics: InspectionMetrics,
+    ) {
+        if let Some(exchange) = write_lock(self.exchanges).get(id) {
+            metrics.request_size_bytes = exchange.request.body.len();
+            if let Some(arrived) = &exchange.response {
+                response.headers = arrived.headers.clone();
+                response.body = arrived.body.clone();
+            }
+        }
+        metrics.response_size_bytes = response.body.len();
+        self.record_response(id, response, metrics);
     }
 
     fn append_ws_frame(&mut self, id: &str, frame: WsFrame) {
@@ -1297,6 +1340,15 @@ fn process_write_op(
             metrics,
         } => {
             store.record_response(&id, response, metrics);
+            publish_change(change_tx, Some(id), SessionChangeKind::ResponseCaptured);
+        }
+
+        WriteOp::RecordFailure {
+            id,
+            response,
+            metrics,
+        } => {
+            store.record_failure(&id, response, metrics);
             publish_change(change_tx, Some(id), SessionChangeKind::ResponseCaptured);
         }
 

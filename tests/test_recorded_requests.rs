@@ -122,6 +122,50 @@ async fn private_addresses_can_be_allowed_while_it_runs() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+/// It would look as if the client still waited.
+#[tokio::test]
+async fn a_dropped_reply_of_a_rule_ends_its_session() {
+    let (app, directory) = Application::with_settings(json!({})).await;
+    let location = json!({"host": "moved.test", "mode": "glob"});
+    let redirect = json!({
+        "name": "elsewhere", "applies_to": "request", "location": location,
+        "actions": [{"type": "redirect", "status": 302, "location": "http://new.test/"}],
+    });
+    let breakpoint = json!({"location": location, "bp_type": "Response", "enabled": true});
+    for (path, rule) in [
+        ("/admin/rule-sets", redirect),
+        ("/admin/breakpoints", breakpoint),
+    ] {
+        let (status, answer) = admin(&app, Method::POST, path, rule).await;
+        assert!(status.is_success(), "{path}: {answer}");
+    }
+
+    let client = client_of(&app);
+    let reply = async { client.get("http://moved.test/").send().await.unwrap() };
+    let drop_it = async {
+        let pending = "/admin/breakpoints/pending";
+        loop {
+            let (_, held) = admin(&app, Method::GET, pending, Value::Null).await;
+            if let Some(id) = held[0]["id"].as_str() {
+                let path = format!("{pending}/{id}/resolve");
+                let (status, answer) =
+                    admin(&app, Method::POST, &path, json!({"action": "drop"})).await;
+                assert!(status.is_success(), "{answer}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (reply, ()) = tokio::join!(reply, drop_it);
+    assert_eq!(reply.status(), 403);
+    let (_, answer) = admin(&app, Method::GET, "/admin/sessions", Value::Null).await;
+    let session = &answer["sessions"][0];
+    assert_eq!(session["response"]["status"], 403, "{answer:#}");
+    assert!(session["metrics"].is_object(), "{answer:#}");
+    drop(app);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
 /// Clients that open the web UI by its address do not name it in the handshake.
 #[tokio::test]
 async fn the_web_ui_has_a_certificate_for_its_address() {

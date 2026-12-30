@@ -98,33 +98,21 @@ impl TerminalSessionGuard {
         };
         let mut response = std::mem::take(&mut self.response);
         let id = response.session_id.clone().unwrap_or_default();
-        let session = sessions.get_session(&id);
-        if session.as_ref().is_some_and(|s| s.is_finished()) {
-            return;
-        }
         response.status = status.as_u16();
-        let arrived = session.as_ref().and_then(|s| s.response.as_ref());
-        if let Some(arrived) = arrived.filter(|reply| !reply.body.is_empty()) {
-            response.headers = arrived.headers.clone();
-            response.body = arrived.body.clone();
-        } else {
-            response.body = Bytes::copy_from_slice(message.as_bytes());
-        }
+        response.body = Bytes::copy_from_slice(message.as_bytes());
         response.push_flow(RequestFlowEvent::Failed {
             stage,
             message: message.to_string(),
         });
         let metrics = InspectionMetrics {
             latency_ms: self.started_at.elapsed().as_millis() as u64,
-            request_size_bytes: session.map_or(0, |session| session.request.body.len()),
-            response_size_bytes: response.body.len(),
             status_code: response.status,
             ttfb_ms: response.ttfb_ms,
             body_ms: (self.body_started_at).map_or(0, |start| start.elapsed().as_millis() as u64),
             protocol: response.protocol.clone(),
             ..Default::default()
         };
-        sessions.record_response(id, response, metrics);
+        sessions.record_failure(id, response, metrics);
     }
 }
 
@@ -164,7 +152,7 @@ pub(crate) fn end_of_response(
 mod tests {
     use super::*;
     use crate::core::forward::{ApplicationProtocol, BodyMode, ProtocolContext, WireProtocol};
-    use crate::session::SessionManager;
+    use crate::session::{ExchangeRecorder, SessionManager};
     use axum::http::Version;
     use std::sync::Arc;
 
@@ -287,5 +275,44 @@ mod tests {
         let metrics = session.metrics.expect("metrics must be recorded");
         assert_eq!(metrics.response_size_bytes, 42);
         assert_eq!(session.tags, ["response-cut"]);
+    }
+
+    /// The chunks are still on their way to the session when the client leaves.
+    #[tokio::test]
+    async fn a_reply_that_breaks_off_keeps_what_arrived() {
+        for chunks in [&[][..], &["one ", "two"]] {
+            let sessions = Arc::new(SessionManager::new(10));
+            let mut request = RequestContext::default();
+            sessions.begin_exchange(&mut request);
+            let guard = TerminalSessionGuard::new(
+                Some(sessions.clone()),
+                &request,
+                Instant::now(),
+                "The client left.",
+            );
+            let id = request.session_id.unwrap();
+            let head = ResponseContext {
+                headers: [("x-reply".to_string(), "yes".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            sessions.begin_response(&id, head);
+            for chunk in chunks {
+                sessions.append_response_body(&id, Bytes::from_static(chunk.as_bytes()));
+            }
+            drop(guard);
+            sessions.flush().await;
+
+            let session = sessions.get_session(&id).unwrap();
+            let response = session.response.unwrap();
+            assert_eq!(response.status, 499);
+            assert_eq!(response.headers.get("x-reply").unwrap(), "yes");
+            assert_eq!(response.body, chunks.concat());
+            assert_eq!(
+                session.metrics.unwrap().response_size_bytes,
+                response.body.len()
+            );
+        }
     }
 }
