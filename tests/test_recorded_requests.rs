@@ -44,17 +44,9 @@ async fn requests_that_a_rule_answers_are_recorded() {
 
     let client = client_of(&app);
     let send = async |url: &str| client.get(url).send().await.unwrap().status().as_u16();
-    let recorded = async || {
-        let path = "/admin/sessions?include_bodies=true";
-        let (_, mut answer) = admin(&app, Method::GET, path, Value::Null).await;
-        let Value::Array(sessions) = answer["sessions"].take() else {
-            panic!("{answer}");
-        };
-        sessions
-    };
     assert_eq!(send("http://blocked.test/a").await, 403);
     assert_eq!(send("http://moved.test/b").await, 302);
-    let sessions = recorded().await;
+    let sessions = app.finished_sessions(2).await;
     for (host, status, reason) in [
         ("blocked.test", 403, "access_denied"),
         ("moved.test", 302, "rewrite_redirect"),
@@ -72,7 +64,7 @@ async fn requests_that_a_rule_answers_are_recorded() {
     assert!(status.is_success(), "{answer}");
     assert_eq!(send("http://blocked.test/c").await, 403);
     assert_eq!(send("http://moved.test/d").await, 302);
-    assert_eq!(recorded().await.len(), sessions.len());
+    assert_eq!(app.finished_sessions(2).await, sessions);
 
     drop(app);
     let _ = std::fs::remove_dir_all(directory);
@@ -163,10 +155,8 @@ async fn a_dropped_reply_of_a_rule_ends_its_session() {
     };
     let (reply, ()) = tokio::join!(reply, drop_it);
     assert_eq!(reply.status(), 403);
-    let (_, answer) = admin(&app, Method::GET, "/admin/sessions", Value::Null).await;
-    let session = &answer["sessions"][0];
-    assert_eq!(session["response"]["status"], 403, "{answer:#}");
-    assert!(session["metrics"].is_object(), "{answer:#}");
+    let session = &app.finished_sessions(1).await[0];
+    assert_eq!(session["response"]["status"], 403, "{session:#}");
     drop(app);
     let _ = std::fs::remove_dir_all(directory);
 }

@@ -562,11 +562,7 @@ async fn failures_are_recorded_as_the_client_got_them() {
         .await
         .unwrap();
     assert_eq!(reply["status"], 418);
-    let list = app.client.get(format!("{}/admin/sessions", app.base));
-    let list: Value = list.send().await.unwrap().json().await.unwrap();
-    let sessions = list["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 2);
-    for session in sessions {
+    for session in app.finished_sessions(2).await {
         assert_eq!(session["response"]["status"], 418);
     }
     drop(app);

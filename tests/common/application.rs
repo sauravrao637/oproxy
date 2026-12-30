@@ -110,6 +110,24 @@ impl Application {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+
+    /// The sessions, once there are `count` and all have ended. Recording happens in
+    /// the background, so it can finish after the reply arrives.
+    #[allow(dead_code, reason = "not every test that shares this file needs it")]
+    pub async fn finished_sessions(&self, count: usize) -> Vec<Value> {
+        let url = format!("{}/admin/sessions?include_bodies=true", self.base);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let answer = self.client.get(&url).send().await.unwrap();
+            let mut answer: Value = answer.json().await.unwrap();
+            let sessions = answer["sessions"].as_array_mut().unwrap();
+            if sessions.len() == count && sessions.iter().all(|s| s["metrics"].is_object()) {
+                return std::mem::take(sessions);
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{answer:#}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 impl Drop for Application {
