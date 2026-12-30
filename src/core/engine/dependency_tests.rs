@@ -172,6 +172,7 @@ async fn assert_intercepted_tls(
     let (client_io, server_io) = tokio::io::duplex(16_384);
     let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
     let intercepted_client = crate::transport::tls::InterceptedClient {
+        via: crate::transport::tunnel::Via::Connect,
         transport: crate::transport::TransportContext {
             engine,
             handshake_timeout: None,
@@ -346,6 +347,7 @@ async fn downstream_tls_rejects_unknown_ca_and_wrong_hostname_without_capture() 
         let (client, server) = tokio::io::duplex(16_384);
         let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
         let intercepted_client = crate::transport::tls::InterceptedClient {
+            via: crate::transport::tunnel::Via::Connect,
             transport: crate::transport::TransportContext {
                 engine,
                 handshake_timeout: None,

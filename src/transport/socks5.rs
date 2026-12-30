@@ -73,6 +73,7 @@ impl ProxySocks5Service {
         };
         let client = InterceptedClient {
             transport: self.context,
+            via: Via::Socks5,
             peer,
             slot: Some(Arc::new(slot)),
             shutdown,

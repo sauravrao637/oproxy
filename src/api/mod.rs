@@ -257,7 +257,7 @@ fn matches_since(session: &Exchange, since: Option<chrono::DateTime<chrono::Utc>
     match since {
         Some(since_dt) => {
             session.timestamp > since_dt
-                || session.response.is_none()
+                || !session.is_finished()
                 || session.updated_at.is_some_and(|t| t > since_dt)
         }
         None => true,

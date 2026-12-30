@@ -48,6 +48,9 @@ impl ProxyEngine {
                 self.record_changed_request(&exchange.request).await;
             }
             if action == MiddlewareAction::StopAndReturn {
+                if let Some(sessions) = self.sessions().await {
+                    sessions.begin_exchange(&mut exchange.request);
+                }
                 return Err(self.answer(exchange).await);
             }
         }

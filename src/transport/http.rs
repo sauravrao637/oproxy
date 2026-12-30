@@ -25,6 +25,25 @@ pub struct ShutdownSignal(pub watch::Receiver<bool>);
 #[derive(Clone, Copy, Debug)]
 pub struct DownstreamPeer(pub SocketAddr);
 
+/// What oproxy took a request out of. Requests from clients that use it as an HTTP
+/// proxy or a server come through neither.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArrivedThrough {
+    pub mitm: bool,
+    pub socks5: bool,
+}
+
+impl ArrivedThrough {
+    /// The tags of its session.
+    pub fn tags(self) -> Vec<String> {
+        [("mitm", self.mitm), ("socks5", self.socks5)]
+            .into_iter()
+            .filter(|(_, applies)| *applies)
+            .map(|(tag, _)| tag.to_string())
+            .collect()
+    }
+}
+
 /// Per-connection identity threaded into every request's extensions so the engine
 /// can record which downstream connection (and which stream within it) an
 /// exchange belongs to. The counter is shared across all requests on

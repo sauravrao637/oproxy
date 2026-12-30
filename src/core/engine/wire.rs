@@ -158,7 +158,7 @@ pub(super) fn display_request_uri(
 
 /// Whether a reply sends events as they happen, so that waiting for its end
 /// would withhold them, perhaps forever.
-pub(super) fn is_live_stream(content_type: &str) -> bool {
+pub(crate) fn is_live_stream(content_type: &str) -> bool {
     const LIVE: [&str; 7] = [
         "text/event-stream",
         "application/x-ndjson",

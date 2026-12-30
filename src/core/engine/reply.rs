@@ -135,6 +135,9 @@ impl ProxyEngine {
                 .on_response_head(&response, exchange.started_at)
                 .await;
         }
+        if let Some(guard) = &mut exchange.guard {
+            guard.body_started_at = Some(Instant::now());
+        }
         let mut end = ReplyEnd {
             observers,
             guard: exchange.guard,

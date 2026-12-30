@@ -97,12 +97,13 @@ impl RuntimeComponents {
     ) -> MiddlewareChain {
         let mut chain = MiddlewareChain::new();
 
-        let mut access = AccessControlMiddleware::new(vec![]);
-        access.rules = self.access_rules.clone();
-        chain.add_middleware(Arc::new(access));
+        // It comes first, because it also decides whether a blocked request is shown.
         chain.add_middleware(Arc::new(CaptureFilterMiddleware::new(
             self.capture_filter.clone(),
         )));
+        let mut access = AccessControlMiddleware::new(vec![]);
+        access.rules = self.access_rules.clone();
+        chain.add_middleware(Arc::new(access));
         let mut map_remote = MapRemoteMiddleware::new(vec![]);
         map_remote.rules = self.map_remote_rules.clone();
         chain.add_middleware(Arc::new(map_remote));

@@ -3,6 +3,7 @@ use crate::middleware::{
     RequestContext, ResponseContext, header_value,
     plugins::graphql_inspector::GraphQLInspectorMiddleware,
 };
+use crate::security::ADMIN_TOKEN_HEADER;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
@@ -374,8 +375,16 @@ pub struct Exchange {
 /// `max_body_bytes`. The other side still got all of it.
 pub const REQUEST_CUT: &str = "request-cut";
 pub const RESPONSE_CUT: &str = "response-cut";
+/// Tags sessions whose bodies made room for newer ones, as
+/// `max_retained_body_bytes` asks for.
+pub const BODIES_DROPPED: &str = "bodies-dropped";
 
 impl Exchange {
+    /// Whether it has ended. Until then, `response` holds what has arrived so far.
+    pub fn is_finished(&self) -> bool {
+        self.metrics.is_some()
+    }
+
     fn add_tag(&mut self, tag: &str) {
         if !self.tags.iter().any(|known| known == tag) {
             self.tags.push(tag.to_string());
@@ -426,6 +435,14 @@ enum WriteOp {
         id: String,
         request: Box<RequestContext>,
         source: SessionSource,
+    },
+    BeginResponse {
+        id: String,
+        response: Box<ResponseContext>,
+    },
+    AppendResponseBody {
+        id: String,
+        chunk: bytes::Bytes,
     },
     RecordResponse {
         id: String,
@@ -571,6 +588,22 @@ impl SessionManager {
             id,
             request: Box::new(request),
             source,
+        });
+    }
+
+    /// Shows the head of a reply whose body is still arriving.
+    pub fn begin_response(&self, id: &str, response: ResponseContext) {
+        self.enqueue(WriteOp::BeginResponse {
+            id: id.to_string(),
+            response: Box::new(response),
+        });
+    }
+
+    /// Adds to the body of a reply that has begun.
+    pub fn append_response_body(&self, id: &str, chunk: bytes::Bytes) {
+        self.enqueue(WriteOp::AppendResponseBody {
+            id: id.to_string(),
+            chunk,
         });
     }
 
@@ -744,8 +777,14 @@ impl SessionManager {
         request_bytes + response_bytes + ws_bytes + event_bytes
     }
 
-    fn clear_exchange_bodies(exchange: &mut Exchange) {
-        exchange.request.body = bytes::Bytes::new();
+    fn drop_exchange_bodies(exchange: &mut Exchange) {
+        exchange.add_tag(BODIES_DROPPED);
+        exchange.updated_at = Some(Utc::now());
+        let request = &mut exchange.request;
+        if !request.body.is_empty() {
+            request.full_size.get_or_insert(request.body.len());
+            request.body = bytes::Bytes::new();
+        }
         if let Some(response) = &mut exchange.response {
             response.body = bytes::Bytes::new();
         }
@@ -795,6 +834,8 @@ pub trait ExchangeRecorder: Send + Sync {
         request: RequestContext,
         source: SessionSource,
     );
+    fn begin_response(&self, id: &str, response: ResponseContext);
+    fn append_response_body(&self, id: &str, chunk: bytes::Bytes);
     fn record_response(&self, id: String, response: ResponseContext, metrics: InspectionMetrics);
     fn import_sessions(&self, exchanges: Vec<Exchange>);
     fn append_ws_frame(&self, id: &str, frame: WsFrame);
@@ -826,13 +867,28 @@ pub trait ExchangeRecorder: Send + Sync {
         self.get_session(id)
     }
 
+    /// Records a request of a client, unless it has a session or is not to get one.
+    fn begin_exchange(&self, request: &mut RequestContext) {
+        if request.skip_recording || request.session_id.is_some() {
+            return;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        request.session_id = Some(id.clone());
+        let mut recorded = request.clone();
+        recorded.headers.remove(ADMIN_TOKEN_HEADER);
+        recorded.mock_response = None;
+        self.record_request(id, recorded);
+        // The reply is recorded with what happens from here on.
+        let _ = request.take_flow();
+    }
+
     /// Records the reply that ended an exchange, unless it has one already.
     async fn finish_exchange(&self, response: ResponseContext, sizes: BodySizes) {
         let Some(id) = response.session_id.clone() else {
             return;
         };
         let session = self.get_recorded_session(&id).await;
-        let Some(session) = session.filter(|session| session.response.is_none()) else {
+        let Some(session) = session.filter(|session| !session.is_finished()) else {
             return;
         };
         let (content_encoding, encoded_size_bytes) = response.decoded_from.clone().unzip();
@@ -878,6 +934,12 @@ impl ExchangeRecorder for SessionManager {
         source: SessionSource,
     ) {
         self.record_request_with_source(id, request, source)
+    }
+    fn begin_response(&self, id: &str, response: ResponseContext) {
+        self.begin_response(id, response)
+    }
+    fn append_response_body(&self, id: &str, chunk: bytes::Bytes) {
+        self.append_response_body(id, chunk)
     }
     fn record_response(&self, id: String, response: ResponseContext, metrics: InspectionMetrics) {
         self.record_response(id, response, metrics)
@@ -961,17 +1023,28 @@ struct SessionStore<'a> {
     body_bytes: usize,
 }
 
+/// A session that is about to change. Lists ask for what changed since they last did.
+fn changed<'a>(
+    exchanges: &'a mut IndexMap<String, Exchange>,
+    id: &str,
+) -> Option<&'a mut Exchange> {
+    let exchange = exchanges.get_mut(id)?;
+    exchange.updated_at = Some(Utc::now());
+    Some(exchange)
+}
+
 impl SessionStore<'_> {
     fn record_request(&mut self, id: String, request: Box<RequestContext>, source: SessionSource) {
         let mut exchanges = write_lock(self.exchanges);
         self.evict_session_if_full(&mut exchanges, &id);
         self.body_bytes += request.body.len();
         let flow = request.flow.clone();
+        let tags = request.tags.clone();
         exchanges.insert(
             id.clone(),
             Exchange {
                 id,
-                timestamp: Utc::now(),
+                timestamp: request.received_at.unwrap_or_else(Utc::now),
                 updated_at: None,
                 connection_id: request.connection_id.clone(),
                 stream_id: request.stream_id,
@@ -985,11 +1058,38 @@ impl SessionStore<'_> {
                 events: Vec::new(),
                 flow,
                 note: None,
-                tags: Vec::new(),
+                tags,
                 inspector_data: None,
                 paused_at: None,
             },
         );
+        self.enforce_body_budget(&mut exchanges);
+    }
+
+    fn begin_response(&mut self, id: &str, response: ResponseContext) {
+        let mut exchanges = write_lock(self.exchanges);
+        if let Some(exchange) = changed(&mut exchanges, id)
+            && exchange.response.is_none()
+        {
+            self.body_bytes += response.body.len();
+            exchange.response = Some(response);
+        }
+    }
+
+    fn append_response_body(&mut self, id: &str, chunk: &[u8]) {
+        let mut exchanges = write_lock(self.exchanges);
+        if let Some(exchange) = changed(&mut exchanges, id)
+            && !exchange.is_finished()
+            // The rest of a body would look like all of it.
+            && !exchange.tags.iter().any(|tag| tag == BODIES_DROPPED)
+            && let Some(response) = &mut exchange.response
+        {
+            // This copies only if somebody is reading the session right now.
+            let mut body = bytes::BytesMut::from(std::mem::take(&mut response.body));
+            body.extend_from_slice(chunk);
+            response.body = body.freeze();
+            self.body_bytes += chunk.len();
+        }
         self.enforce_body_budget(&mut exchanges);
     }
 
@@ -999,12 +1099,14 @@ impl SessionStore<'_> {
         mut response: ResponseContext,
         mut metrics: InspectionMetrics,
     ) {
-        let added = response.body.len();
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = exchanges.get_mut(id) {
-            if exchange.response.is_some() {
+        if let Some(exchange) = changed(&mut exchanges, id) {
+            if exchange.is_finished() {
                 return;
             }
+            let begun = exchange.response.as_ref().map_or(0, |r| r.body.len());
+            self.body_bytes += response.body.len();
+            self.body_bytes -= begun;
             for tag in std::mem::take(&mut response.tags) {
                 exchange.add_tag(&tag);
             }
@@ -1014,8 +1116,6 @@ impl SessionStore<'_> {
             }
             exchange.response = Some(response);
             exchange.metrics = Some(metrics);
-            exchange.updated_at = Some(Utc::now());
-            self.body_bytes += added;
         }
         self.enforce_body_budget(&mut exchanges);
     }
@@ -1025,7 +1125,7 @@ impl SessionStore<'_> {
             + frame.payload_hex.as_ref().map_or(0, String::len))
         .saturating_mul(2);
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = exchanges.get_mut(id) {
+        if let Some(exchange) = changed(&mut exchanges, id) {
             exchange.events.push(SessionEvent::WsFrame {
                 frame: frame.clone(),
             });
@@ -1037,8 +1137,7 @@ impl SessionStore<'_> {
 
     fn with_grpc(&self, id: &str, update: impl FnOnce(&mut GrpcInfo)) -> bool {
         let mut exchanges = write_lock(self.exchanges);
-        let grpc = exchanges
-            .get_mut(id)
+        let grpc = changed(&mut exchanges, id)
             .and_then(|exchange| exchange.inspector_data.as_mut()?.grpc.as_mut());
         grpc.map(update).is_some()
     }
@@ -1052,15 +1151,16 @@ impl SessionStore<'_> {
 
     fn record_request_body(&mut self, id: &str, body: bytes::Bytes, size: usize) {
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = exchanges.get_mut(id) {
+        if let Some(exchange) = changed(&mut exchanges, id) {
             self.body_bytes += body.len();
             self.body_bytes -= exchange.request.body.len();
             if let Some(metrics) = &mut exchange.metrics {
                 metrics.request_size_bytes = size;
             }
-            if size > body.len() {
+            let is_cut = size > body.len();
+            exchange.request.full_size = is_cut.then_some(size);
+            if is_cut {
                 exchange.add_tag(REQUEST_CUT);
-                exchange.request.full_size = Some(size);
             } else {
                 exchange.recognise_graphql(&body);
             }
@@ -1070,7 +1170,7 @@ impl SessionStore<'_> {
     }
 
     fn record_changed_request(&mut self, id: &str, request: RequestContext) {
-        if let Some(exchange) = write_lock(self.exchanges).get_mut(id) {
+        if let Some(exchange) = changed(&mut write_lock(self.exchanges), id) {
             exchange.request.method = request.method;
             exchange.request.uri = request.uri;
             exchange.request.host = request.host;
@@ -1083,9 +1183,8 @@ impl SessionStore<'_> {
     fn append_event(&mut self, id: &str, event: SessionEvent) {
         let added = event.retained_body_size();
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = exchanges.get_mut(id) {
+        if let Some(exchange) = changed(&mut exchanges, id) {
             exchange.events.push(event);
-            exchange.updated_at = Some(Utc::now());
             self.body_bytes += added;
         }
         self.enforce_body_budget(&mut exchanges);
@@ -1093,7 +1192,7 @@ impl SessionStore<'_> {
 
     fn annotate(&self, id: &str, note: Option<String>, tags: Option<Vec<String>>) -> bool {
         let mut exchanges = write_lock(self.exchanges);
-        let Some(exchange) = exchanges.get_mut(id) else {
+        let Some(exchange) = changed(&mut exchanges, id) else {
             return false;
         };
         if let Some(note) = note {
@@ -1102,7 +1201,6 @@ impl SessionStore<'_> {
         if let Some(tags) = tags {
             exchange.tags = tags;
         }
-        exchange.updated_at = Some(Utc::now());
         true
     }
 
@@ -1122,15 +1220,14 @@ impl SessionStore<'_> {
     }
 
     fn update_inspector_data(&self, id: &str, data: InspectorData) {
-        if let Some(exchange) = write_lock(self.exchanges).get_mut(id) {
+        if let Some(exchange) = changed(&mut write_lock(self.exchanges), id) {
             exchange.inspector_data = Some(data);
         }
     }
 
     fn set_paused(&self, id: &str, paused: bool) {
-        if let Some(exchange) = write_lock(self.exchanges).get_mut(id) {
+        if let Some(exchange) = changed(&mut write_lock(self.exchanges), id) {
             exchange.paused_at = paused.then(Utc::now);
-            exchange.updated_at = Some(Utc::now());
         }
     }
 
@@ -1182,6 +1279,16 @@ fn process_write_op(
         } => {
             store.record_request(id.clone(), request, source);
             publish_change(change_tx, Some(id), SessionChangeKind::RequestCaptured);
+        }
+
+        WriteOp::BeginResponse { id, response } => {
+            store.begin_response(&id, *response);
+            publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
+        }
+
+        WriteOp::AppendResponseBody { id, chunk } => {
+            store.append_response_body(&id, &chunk);
+            publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
         }
 
         WriteOp::RecordResponse {
@@ -1304,7 +1411,7 @@ fn enforce_budget(
         if freed == 0 {
             continue;
         }
-        SessionManager::clear_exchange_bodies(ex);
+        SessionManager::drop_exchange_bodies(ex);
         *body_bytes = body_bytes.saturating_sub(freed);
     }
 }
@@ -1623,6 +1730,43 @@ mod tests {
         assert_eq!(m.response_size_bytes, 20);
     }
 
+    /// Lists ask only for what changed, so anything else would stay as it was.
+    #[tokio::test]
+    async fn every_change_is_dated() {
+        let sm = SessionManager::new(10_000);
+        let request = RequestContext {
+            method: "WS".to_string(),
+            ..req("/live")
+        };
+        sm.record_request("id1".to_string(), request);
+        let frame = WsFrame {
+            direction: WsDirection::ClientToServer,
+            opcode: 1,
+            payload_len: 2,
+            payload_text: Some("hi".to_string()),
+            payload_hex: None,
+            timestamp: Utc::now(),
+        };
+        let changes: [&dyn Fn(); 7] = [
+            &|| sm.append_ws_frame("id1", frame.clone()),
+            &|| sm.append_event("id1", SessionEvent::TunnelOpened),
+            &|| sm.record_request_body("id1", "body".into(), 4),
+            &|| sm.update_inspector_data("id1", InspectorData::default()),
+            &|| sm.begin_response("id1", res("/live", 200)),
+            &|| sm.append_response_body("id1", "chunk".into()),
+            &|| sm.record_response("id1".to_string(), res("/live", 200), Default::default()),
+        ];
+        let mut last = None;
+        for (index, change) in changes.iter().enumerate() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            change();
+            sm.flush().await;
+            let updated_at = sm.get_session("id1").unwrap().updated_at;
+            assert!(updated_at > last, "change {index}");
+            last = updated_at;
+        }
+    }
+
     #[tokio::test]
     async fn get_session_returns_none_for_missing_id() {
         let sm = SessionManager::new(10_000);
@@ -1726,6 +1870,10 @@ mod tests {
         assert_eq!(old.response.as_ref().unwrap().status, 200);
         assert!(old.request.body.is_empty());
         assert!(old.response.as_ref().unwrap().body.is_empty());
+        // Otherwise it would look as if there had been none.
+        assert_eq!(old.tags, [BODIES_DROPPED]);
+        assert_eq!(old.request.full_size, Some(16));
+        assert!(new.tags.is_empty());
         assert_eq!(new.request.body_text(), "body");
     }
 

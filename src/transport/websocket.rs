@@ -28,7 +28,7 @@ use crate::middleware::plugins::mock::{MockBehavior, WsFrameAction, serve_first}
 use crate::middleware::{HeaderMap, RequestContext, ResponseContext};
 use crate::session::{InspectionMetrics, SessionEvent};
 use crate::transport::TransportContext;
-use crate::transport::http::DownstreamConn;
+use crate::transport::http::{ArrivedThrough, DownstreamConn};
 use crate::transport::lifecycle::{wait_for_shutdown, within};
 
 /// A client's connection after the upgrade.
@@ -71,8 +71,10 @@ impl Handshake {
         let connection_id = connection.map(|connection| connection.id.clone());
         // Counts up, so it must be read once per request.
         let stream_id = connection.map(DownstreamConn::next_stream);
+        let arrived_through = req.extensions().get::<ArrivedThrough>();
         let request = RequestContext {
             method: "WS".to_string(),
+            tags: arrived_through.map_or_else(Vec::new, |through| through.tags()),
             uri: format!("{origin}{path}"),
             host: authority.to_string(),
             headers,

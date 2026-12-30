@@ -1,12 +1,16 @@
-use crate::core::{decompression::SentBody, engine::end_of_response, forward::BodyHint};
+use crate::core::{
+    decompression::SentBody,
+    engine::{end_of_response, is_live_stream},
+    forward::BodyHint,
+};
 use crate::middleware::{
     BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext, StreamEnd,
+    header_value,
 };
-use crate::security::ADMIN_TOKEN_HEADER;
 use crate::session::{BodySizes, RESPONSE_CUT, SharedSessionManager};
 use async_trait::async_trait;
 use bytes::Bytes;
-use uuid::Uuid;
+use std::time::Instant;
 
 pub struct InspectionMiddleware {
     session_manager: SharedSessionManager,
@@ -58,42 +62,18 @@ impl Middleware for InspectionMiddleware {
             session_id,
             request: Some(Copy::new(body_limit)),
             request_size: None,
-            head: None,
+            reply: None,
             response: Copy::new(body_limit),
         }))
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
-        if let Some(id) = &ctx.session_id {
-            // Already recorded, by Compose or when a breakpoint held it.
-            if !ctx.inspector.is_empty() {
-                let inspector = std::mem::take(&mut ctx.inspector);
-                self.session_manager.update_inspector_data(id, inspector);
-            }
-            return MiddlewareAction::Continue;
-        }
-
-        // CaptureFilterMiddleware signals "don't record this host" via a typed flag.
-        if ctx.skip_recording {
-            return MiddlewareAction::Continue;
-        }
-
-        // Inspector data is populated by the upstream inspector middlewares into the
-        // typed `ctx.inspector` side-channel.
         let inspector = std::mem::take(&mut ctx.inspector);
-
-        let id = Uuid::new_v4().to_string();
-        ctx.session_id = Some(id.clone());
-
-        let mut recorded = ctx.clone();
-        recorded.headers.remove(ADMIN_TOKEN_HEADER);
-        self.session_manager.record_request(id.clone(), recorded);
-        let _ = ctx.take_flow();
-
-        if !inspector.is_empty() {
-            self.session_manager.update_inspector_data(&id, inspector);
+        // Compose, or a breakpoint that held it, may have recorded it already.
+        self.session_manager.begin_exchange(ctx);
+        if let Some(id) = ctx.session_id.as_ref().filter(|_| !inspector.is_empty()) {
+            self.session_manager.update_inspector_data(id, inspector);
         }
-
         MiddlewareAction::Continue
     }
 
@@ -128,10 +108,13 @@ impl Copy {
         }
     }
 
-    fn add(&mut self, chunk: &[u8]) {
+    /// Returns how much of the chunk is kept.
+    fn add(&mut self, chunk: &[u8]) -> usize {
         let room = self.limit.saturating_sub(self.kept.len());
-        self.kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let kept = chunk.len().min(room);
+        self.kept.extend_from_slice(&chunk[..kept]);
         self.size += chunk.len();
+        kept
     }
 
     fn is_cut(&self) -> bool {
@@ -146,9 +129,17 @@ struct InspectionObserver {
     /// Until it is recorded.
     request: Option<Copy>,
     request_size: Option<usize>,
-    /// The head of the reply, and when the exchange started.
-    head: Option<(ResponseContext, std::time::Instant)>,
+    reply: Option<Reply>,
     response: Copy,
+}
+
+/// A reply whose body is arriving.
+struct Reply {
+    head: ResponseContext,
+    exchange_started_at: Instant,
+    body_started_at: Instant,
+    /// Whether people read the body while it arrives, because it may never end.
+    is_live: bool,
 }
 
 impl InspectionObserver {
@@ -181,23 +172,36 @@ impl BodyObserver for InspectionObserver {
         self.record_request();
     }
 
-    async fn on_response_head(&mut self, res: &ResponseContext, start: std::time::Instant) {
-        self.head = Some((res.clone(), start));
+    async fn on_response_head(&mut self, res: &ResponseContext, start: Instant) {
+        self.session_manager
+            .begin_response(&self.session_id, res.clone());
+        let mime = header_value(&res.headers, "content-type").unwrap_or_default();
+        self.reply = Some(Reply {
+            head: res.clone(),
+            exchange_started_at: start,
+            body_started_at: Instant::now(),
+            is_live: is_live_stream(&mime) && !res.headers.contains_key("content-encoding"),
+        });
     }
 
     async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
-        self.response.add(&chunk);
+        let kept = self.response.add(&chunk);
+        if kept > 0 && self.reply.as_ref().is_some_and(|reply| reply.is_live) {
+            self.session_manager
+                .append_response_body(&self.session_id, chunk.slice(..kept));
+        }
         Some(chunk)
     }
 
     async fn finish(mut self: Box<Self>, end: &StreamEnd<'_>) {
-        let Some((mut response, start)) = self.head.take() else {
+        let Some(reply) = self.reply.take() else {
             return;
         };
         self.record_request();
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-        response.body_ms = elapsed_ms.saturating_sub(response.ttfb_ms);
-        response.push_flow(end_of_response(&end.error, response.status, start));
+        let mut response = reply.head;
+        response.body_ms = reply.body_started_at.elapsed().as_millis() as u64;
+        let outcome = end_of_response(&end.error, response.status, reply.exchange_started_at);
+        response.push_flow(outcome);
         let mut size = self.response.size;
         let is_cut = self.response.is_cut();
         response.body = std::mem::take(&mut self.response.kept).into();
@@ -220,6 +224,7 @@ impl BodyObserver for InspectionObserver {
 mod tests {
     use super::*;
     use crate::middleware::{Middleware, MiddlewareAction, RequestContext, ResponseContext};
+    use crate::security::ADMIN_TOKEN_HEADER;
     use crate::session::SessionManager;
     use std::sync::Arc;
 

@@ -34,6 +34,8 @@ pub(crate) struct TerminalSessionGuard {
     /// What is known of the reply so far.
     pub(super) response: ResponseContext,
     started_at: Instant,
+    /// Set while the body of the reply arrives.
+    pub(super) body_started_at: Option<Instant>,
     message: &'static str,
 }
 
@@ -77,6 +79,7 @@ impl TerminalSessionGuard {
                 ..Default::default()
             },
             started_at,
+            body_started_at: None,
             message,
         })
     }
@@ -96,11 +99,17 @@ impl TerminalSessionGuard {
         let mut response = std::mem::take(&mut self.response);
         let id = response.session_id.clone().unwrap_or_default();
         let session = sessions.get_session(&id);
-        if session.as_ref().is_some_and(|s| s.response.is_some()) {
+        if session.as_ref().is_some_and(|s| s.is_finished()) {
             return;
         }
         response.status = status.as_u16();
-        response.body = Bytes::copy_from_slice(message.as_bytes());
+        let arrived = session.as_ref().and_then(|s| s.response.as_ref());
+        if let Some(arrived) = arrived.filter(|reply| !reply.body.is_empty()) {
+            response.headers = arrived.headers.clone();
+            response.body = arrived.body.clone();
+        } else {
+            response.body = Bytes::copy_from_slice(message.as_bytes());
+        }
         response.push_flow(RequestFlowEvent::Failed {
             stage,
             message: message.to_string(),
@@ -111,6 +120,7 @@ impl TerminalSessionGuard {
             response_size_bytes: response.body.len(),
             status_code: response.status,
             ttfb_ms: response.ttfb_ms,
+            body_ms: (self.body_started_at).map_or(0, |start| start.elapsed().as_millis() as u64),
             protocol: response.protocol.clone(),
             ..Default::default()
         };

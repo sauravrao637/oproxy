@@ -200,6 +200,12 @@ async fn http_in_a_tunnel_goes_through_the_rules() {
             session["request"]["uri"],
             format!("http://127.0.0.1:{port}/a")
         );
+        // Nothing else says how it got here.
+        let tags = match via {
+            Via::Connect => json!([]),
+            Via::Socks5 => json!(["socks5"]),
+        };
+        assert_eq!(session["tags"], tags);
         proxy.forget().await;
     }
     proxy.block("127.0.0.1").await;

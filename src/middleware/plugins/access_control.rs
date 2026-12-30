@@ -3,6 +3,7 @@ use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
     InterceptedResponse, Middleware, MiddlewareAction, RequestContext, hint_for_rules,
 };
+use crate::session::{FlowShortCircuitReason, RequestFlowEvent};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -97,6 +98,12 @@ impl Middleware for AccessControlMiddleware {
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
         if is_blocked(&self.rules.read().await, &MatchTarget::from_request(ctx)) {
             ctx.mock_response = Some(Self::block_response(403));
+            ctx.push_flow(RequestFlowEvent::ShortCircuited {
+                reason: FlowShortCircuitReason::AccessDenied,
+                status: 403,
+                rule_id: None,
+                rule_name: None,
+            });
             return MiddlewareAction::StopAndReturn;
         }
         MiddlewareAction::Continue

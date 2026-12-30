@@ -5,15 +5,17 @@ use tokio::sync::watch;
 
 use crate::core::forward::MAX_HTTP2_HEADER_BYTES;
 use crate::transport::TransportContext;
-use crate::transport::http::{DownstreamPeer, http_server};
+use crate::transport::http::{ArrivedThrough, DownstreamPeer, http_server};
 use crate::transport::lifecycle::{complete_handshake, drive_connection};
 use crate::transport::slots::ConnectionSlot;
+use crate::transport::tunnel::Via;
 use crate::transport::websocket::{handle_websocket, is_websocket_upgrade};
 
 /// The client side of an intercepted connection.
 #[derive(Clone)]
 pub struct InterceptedClient {
     pub transport: TransportContext,
+    pub via: Via,
     pub peer: Option<SocketAddr>,
     /// The place the connection still holds. A `CONNECT` tunnel has given it back.
     pub slot: Option<Arc<ConnectionSlot>>,
@@ -119,6 +121,11 @@ pub async fn serve_intercepted_http<IO>(
     let slot = client.slot.clone();
     let request_slot = client.slot.clone();
 
+    let arrived_through = ArrivedThrough {
+        mitm: origin.starts_with("https:"),
+        socks5: client.via == Via::Socks5,
+    };
+
     let served_origin = origin.clone();
     let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         let origin = served_origin.clone();
@@ -127,6 +134,7 @@ pub async fn serve_intercepted_http<IO>(
             req.extensions_mut().insert(DownstreamPeer(peer));
         }
         req.extensions_mut().insert(conn.clone());
+        req.extensions_mut().insert(arrived_through);
         let slot = request_slot.clone();
         let request = async move {
             let InterceptedClient {

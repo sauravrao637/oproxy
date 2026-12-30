@@ -34,6 +34,7 @@ pub async fn handle_connect(
                 let io = hyper_util::rt::TokioIo::new(upgraded);
                 let client = InterceptedClient {
                     transport: context,
+                    via: Via::Connect,
                     slot: None,
                     peer,
                     shutdown,
