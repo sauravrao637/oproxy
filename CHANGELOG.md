@@ -42,6 +42,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   drops sessions that are gone after a restart.
 - JSON is shown, redacted, beautified and prettified without changing it. Large numbers were
   rounded, `1.0` became `1`, and repeated keys were lost.
+- A body that only claims to be JSON, or is nested deeply, no longer stops the page. Secrets that
+  sit very deep in JSON are redacted too.
+- When a client leaves early, the session keeps the headers and the part of a live stream that
+  arrived. One whose mocked reply was dropped at a breakpoint no longer waits forever.
+- Redacted HAR files say correctly which bodies are incomplete, and such requests still count as
+  incomplete when they are imported.
+- `abort` in a Lua script with a status that does not exist is recorded as the 403 that clients get.
+- An advertised host such as `büro.test` no longer turns HTTPS off.
 - Replays say why they failed. They ask first if oproxy has only part of the request, and
   Compose and copied commands point it out. Binary WebSocket messages are replayed too.
 - Sessions whose bodies made room for newer ones say so, also in HAR files, instead of looking empty.
