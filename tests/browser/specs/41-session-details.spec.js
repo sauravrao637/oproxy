@@ -49,6 +49,25 @@ test.describe('Session details', () => {
     });
   });
 
+  test('a body that only claims to be JSON does not stop the page', async ({ page }) => {
+    for (const [id, text] of [['quote', `"${'a'.repeat(200)}`], ['escapes', `"${'\\"'.repeat(50000)}`]]) {
+      await show(page, sampleSession({ id, responseHeaders: { 'content-type': 'json' }, responseBody: text }));
+      await tab(page, 'Response');
+      await expect(panel(page).locator('.code-body .src')).toHaveText(text, { timeout: 3000 });
+    }
+  });
+
+  test('details that did not load are asked for again', async ({ page, request }) => {
+    const pending = { ...sampleSession({ id: 'late', uri: 'http://a.test/late' }), response: null, metrics: null };
+    await show(page, pending);
+    let refused = 0;
+    await page.route('**/api/sessions/late', route => (refused++ ? route.continue() : route.fulfill({ status: 503 })));
+    await importSession(request, sampleSession({ id: 'late', uri: 'http://a.test/late', responseBody: '{"arrived":true}' }), true);
+    await expect.poll(() => refused).toBeGreaterThan(0);
+    await tab(page, 'Response');
+    await expect(panel(page)).toContainText('arrived');
+  });
+
   test('a failed gRPC call looks failed', async ({ page }) => {
     await show(page, sampleSession({
       uri: 'http://grpc.test/shop.Orders/Get',

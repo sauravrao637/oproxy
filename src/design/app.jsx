@@ -751,7 +751,7 @@ function App() {
   const mainRef = React.useRef(null);
   const [splitSize, setSplitSize] = React.useState({ detailW: 560, detailH: 360 });
   const listTimeRef = React.useRef(null);     // the server's time of the last session list
-  const listQueueRef = React.useRef(Promise.resolve()); // one session list request at a time
+  const listQueueRef = React.useRef({ last: Promise.resolve(), waiting: {} });
   const sessionsRef = React.useRef([]);        // always-current sessions array (no stale closure)
   const selectedIdRef = React.useRef(null);    // always-current selectedId
   const viewRef = React.useRef(null);          // always-current filters
@@ -822,6 +822,18 @@ function App() {
     return data;
   }, []);
 
+  /**
+   * Asks for the session list once at a time. A request that still waits will find
+   * the latest changes, so there is never a second one of its kind behind it.
+   */
+  const queueList = React.useCallback((kind, ask) => {
+    const queue = listQueueRef.current;
+    return queue.waiting[kind] ??= queue.last = queue.last.then(() => {
+      queue.waiting[kind] = null;
+      return ask();
+    });
+  }, []);
+
   const loadSessions = React.useCallback(() => {
     const load = async () => {
       try {
@@ -837,8 +849,8 @@ function App() {
         setSelectedId(null);
       }
     };
-    return listQueueRef.current = listQueueRef.current.then(load);
-  }, [listSessions]);
+    return queueList('load', load);
+  }, [listSessions, queueList]);
 
   const fetchIncremental = React.useCallback(() => {
     const update = async () => {
@@ -861,11 +873,11 @@ function App() {
         : all;
       setSessions(sessionsRef.current);
     };
-    return listQueueRef.current = listQueueRef.current.then(update).catch(err => {
+    return queueList('update', () => update().catch(err => {
       console.warn('Incremental fetch failed, falling back to full reload', err);
       loadSessions();
-    });
-  }, [listSessions, loadSessions]);
+    }));
+  }, [listSessions, loadSessions, queueList]);
 
   // A new filter needs a new list. Only typing is worth waiting for.
   const listKey = sessionListUrl(viewRef.current);
@@ -919,6 +931,7 @@ function App() {
   React.useEffect(() => {
     if (!selectedId) return;
     let cancelled = false;
+    let retryTimer;
     (async () => {
       try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(selectedId)}`);
@@ -934,9 +947,10 @@ function App() {
         }
       } catch (err) {
         console.warn('Failed to load session detail', err);
+        if (!cancelled) retryTimer = setTimeout(() => setDetailVersion(v => v + 1), 3000);
       }
     })();
-    return () => { cancelled = true; };
+    return () => { cancelled = true; clearTimeout(retryTimer); };
   }, [selectedId, detailVersion]);
 
   const pausedCount = sessions.filter(s => s.paused).length;

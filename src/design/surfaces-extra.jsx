@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64, plural, protoShort } = window;
+const { Icon, inOrder, onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64, plural, protoShort } = window;
 /* Additional surfaces: Mock / Lua / Webhooks / Settings / DNS / Capture / Shortcuts modal */
 
 function mockSummary(rule) {
@@ -19,7 +19,7 @@ function MockSurface({ createFrom }) {
   const [rules, setRules] = React.useState(INITIAL_MOCK_RULES);
   const [expanded, setExpanded] = React.useState(null);
   const [mockEdit, setMockEdit] = React.useState(undefined); // undefined=closed, null=new, obj=editing
-  const load = React.useCallback(() => fetchJson('/admin/mock/rules', []).then(setRules), []);
+  const load = React.useMemo(() => inOrder(() => fetchJson('/admin/mock/rules', []), setRules), []);
   React.useEffect(() => {
     load();
     // Requests count as calls.

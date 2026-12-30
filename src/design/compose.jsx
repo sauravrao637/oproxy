@@ -177,6 +177,8 @@ const library = {
 };
 
 window.addEventListener('storage', ({ key }) => {
+  // What this tab could not store is only here.
+  if (!library.isStored) return;
   // It is null if everything was removed.
   if (key === COMPOSE_STORAGE_KEY || key === null) library.show(loadComposeState());
 });

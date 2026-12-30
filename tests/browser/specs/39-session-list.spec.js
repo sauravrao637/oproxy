@@ -221,6 +221,34 @@ test.describe('Session list', () => {
     });
   });
 
+  for (const [what, change] of [
+    ['request', (request, i) => withServer((_, reply) => reply.end('ok'), port =>
+      request.post('/admin/forward', { data: { method: 'GET', url: `http://127.0.0.1:${port}/${i}`, headers: {} } }))],
+    ['import', (request, i) => importSession(request, sampleSession({ id: `s${i}`, uri: `http://a.test/${i}` }), true)],
+  ]) test(`a slow list is not asked for once per ${what}`, async ({ page, request }) => {
+    await page.goto('/');
+    await page.waitForTimeout(500);
+    let asked = 0;
+    let release;
+    const slow = new Promise(resolve => { release = resolve; });
+    await page.route(/api\/sessions\?/, async route => {
+      asked += 1;
+      if (asked === 1) await slow;
+      await route.continue();
+    });
+    for (let i = 0; i < 6; i++) {
+      await change(request, i);
+      // Longer than changes are collected.
+      await page.waitForTimeout(250);
+    }
+    expect(asked).toBe(1);
+    release();
+    await expect(rows(page)).toHaveCount(6);
+    await page.waitForTimeout(500);
+    // The one that waited, and maybe one for what came in the meantime.
+    expect(asked).toBeLessThanOrEqual(3);
+  });
+
   test('sessions that oproxy no longer has leave the list', async ({ page, request }) => {
     await load(request, [{ id: 'a', uri: 'http://a.test/a' }]);
     await page.goto('/');

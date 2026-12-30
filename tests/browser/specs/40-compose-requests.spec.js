@@ -244,6 +244,13 @@ test.describe('Compose requests', () => {
     await open(page, 'http://a.test/second');
     await save(page, 'second');
     await expect(page.locator('.cmp-req')).toHaveText([/kept/, /second/]);
+
+    const other = await page.context().newPage();
+    await gotoRail(other, 'Compose');
+    await open(other, 'http://a.test/other');
+    await save(other, 'other');
+    await expect(other.locator('.cmp-req')).toHaveText([/other/]);
+    await expect(page.locator('.cmp-req')).toHaveText([/kept/, /second/]);
   });
 
   test('says that saving leaves out credentials', async ({ page }) => {

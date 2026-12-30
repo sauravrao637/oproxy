@@ -114,7 +114,7 @@ function redactJsonValue(value, key = '') {
   return value;
 }
 
-/** The same for a value that is still text, which keeps those that may be seen. */
+/** The same for the first token of a value, which stays if the value may be seen. */
 function redactJsonText(text, key) {
   if (isSensitiveKey(key)) return JSON.stringify(REDACTED);
   if (text[0] !== '"') return text;
@@ -129,7 +129,10 @@ function redactBodyText(body, contentType = '') {
   if (contentType.toLowerCase().includes('json') || /^\s*[\[{]/.test(text)) {
     try {
       return formatJson(text, redactJsonText);
-    } catch {}
+    } catch (error) {
+      // A browser that cannot cope with the JSON cannot find its secrets either.
+      if (!(error instanceof SyntaxError)) return REDACTED;
+    }
   }
   return redactText(text);
 }

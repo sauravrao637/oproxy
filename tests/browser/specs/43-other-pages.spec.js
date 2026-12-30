@@ -203,6 +203,28 @@ test.describe('Mocks', () => {
     await request.post('/admin/forward', { data: { method: 'GET', url: 'http://shop.test/items/all', headers: {} } });
     await expect(page.getByText('1 mock responses served')).toBeVisible();
   });
+
+  test('a late answer does not replace a newer one', async ({ page, request }) => {
+    const answers = [];
+    await page.route('**/admin/mock/rules', async route => {
+      const response = await route.fetch();
+      const isFirst = answers.length === 0;
+      await new Promise(resolve => {
+        answers.push(resolve);
+        if (!isFirst) resolve();
+      });
+      await route.fulfill({ response });
+    });
+    await gotoRail(page, 'Mock Server');
+    await expect.poll(() => answers.length).toBeGreaterThan(0);
+    await request.post('/admin/forward', { data: { method: 'GET', url: 'http://shop.test/items/all', headers: {} } });
+    await expect(page.getByText('1 mock responses served')).toBeVisible();
+    const late = page.waitForResponse('**/admin/mock/rules');
+    answers[0]();
+    await late;
+    await page.waitForTimeout(200);
+    await expect(page.getByText('1 mock responses served')).toBeVisible();
+  });
 });
 
 test('the setup guide only offers other devices an address they can reach', async ({ page, request }) => {

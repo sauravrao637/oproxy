@@ -5,6 +5,19 @@ const { Icon, headerEntries, headersFromEntries } = window;
    sessions list/detail split. */
 
 // ─── small primitives ──────────────────────────────────────────────────
+/** Returns a function that shows what `load` answers, unless a later call already did. */
+function inOrder(load, show) {
+  let started = 0;
+  let shown = 0;
+  return async () => {
+    const call = started += 1;
+    const answer = await load();
+    if (call < shown) return;
+    shown = call;
+    show(answer);
+  };
+}
+
 /** Calls `refresh` soon after sessions change. Returns what ends that. */
 function onSessionChanges(refresh) {
   let es, refreshTimer, reconnectTimer;
@@ -230,7 +243,7 @@ function confirmAction(message, confirmLabel = 'Confirm', tone = 'primary') {
   });
 }
 
-Object.assign(window, { onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, Field, LocationEditor, applyTrafficKind });
+Object.assign(window, { inOrder, onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, Field, LocationEditor, applyTrafficKind });
 
 function nonEmpty(v) {
   return v != null && String(v).trim() !== '';
@@ -1668,25 +1681,18 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
     return { name, match: summarizeLocation(loc), action: r.bp_type, meta: `${r.tier || 'body'} · ${loc.mode || 'glob'}`, on: !!r.enabled, raw: r };
   }), []);
 
-  const load = React.useCallback(async () => {
-    const [rules, held, diag] = await Promise.all([
-      fetchJson('/admin/breakpoints', []),
-      fetchJson('/admin/breakpoints/pending', []),
-      fetchJson('/admin/breakpoints/diagnostics', []),
-    ]);
-    setBps(parseBps(rules));
+  const loadPending = React.useMemo(() => inOrder(() => Promise.all([
+    fetchJson('/admin/breakpoints/pending', []),
+    fetchJson('/admin/breakpoints/diagnostics', []),
+  ]), ([held, diag]) => {
     setPending(held || []);
     setDiagnostics((diag || []).slice(-5).reverse());
-  }, [parseBps]);
+  }), []);
 
-  const loadPending = React.useCallback(async () => {
-    const [held, diag] = await Promise.all([
-      fetchJson('/admin/breakpoints/pending', []),
-      fetchJson('/admin/breakpoints/diagnostics', []),
-    ]);
-    setPending(held || []);
-    setDiagnostics((diag || []).slice(-5).reverse());
-  }, []);
+  const load = React.useCallback(async () => {
+    const [rules] = await Promise.all([fetchJson('/admin/breakpoints', []), loadPending()]);
+    setBps(parseBps(rules));
+  }, [parseBps, loadPending]);
 
   // Pre-fill from create-from-session action
   React.useEffect(() => { if (createFrom) setBpEdit(createFrom); }, [createFrom]);
