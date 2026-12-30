@@ -283,7 +283,7 @@ impl ProxyEngine {
     ) -> Result<Response, Ended> {
         let (mut exchange, mut body) = self.receive_request(request, destination).await?;
         self.apply_request_rules(&mut exchange).await?;
-        if !exchange.request.body.is_empty() {
+        if exchange.request.shows_body() {
             // A rule wrote a body of its own, for which it did not need the other.
             body = RequestBody::Held;
             exchange.rules_skipped = false;

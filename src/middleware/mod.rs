@@ -762,6 +762,7 @@ pub trait BodyObserver: Send + 'static {
     /// client leave, before that.
     async fn on_request_end(&mut self) {}
     /// Whether the request may arrive with another length than the client gave it.
+    /// If not, the server is told that length, so it must stay.
     async fn may_resize_request(&mut self) -> bool {
         false
     }

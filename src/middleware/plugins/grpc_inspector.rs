@@ -246,6 +246,7 @@ impl Middleware for GrpcInspectorMiddleware {
             breakpoint_manager: self.breakpoint_manager.clone(),
             session_id,
             request: req.clone(),
+            length_is_fixed: false,
             response_head: None,
             sent: MessageStream::default(),
             received: MessageStream::default(),
@@ -311,6 +312,9 @@ struct GrpcStreamObserver {
     breakpoint_manager: Arc<BreakpointManager>,
     session_id: String,
     request: RequestContext,
+    /// The server knows how long the request is, so a new rule has to wait for the
+    /// next call.
+    length_is_fixed: bool,
     response_head: Option<ResponseContext>,
     sent: MessageStream,
     received: MessageStream,
@@ -323,7 +327,9 @@ impl BodyObserver for GrpcStreamObserver {
     }
 
     async fn may_resize_request(&mut self) -> bool {
-        self.breakpoint_manager.has_frame_rules().await
+        let may_resize = self.breakpoint_manager.has_frame_rules().await;
+        self.length_is_fixed = !may_resize && self.request.headers.contains_key("content-length");
+        may_resize
     }
 
     async fn on_response_head(&mut self, res: &ResponseContext, _start: std::time::Instant) {
@@ -350,7 +356,8 @@ impl BodyObserver for GrpcStreamObserver {
 
 impl GrpcStreamObserver {
     async fn handle_frames(&mut self, direction: &str, chunk: Bytes) -> Option<Bytes> {
-        let hold = self.breakpoint_manager.has_frame_rules().await;
+        let is_fixed = direction == "request" && self.length_is_fixed;
+        let hold = !is_fixed && self.breakpoint_manager.has_frame_rules().await;
         let stream = if direction == "request" {
             &mut self.sent
         } else {

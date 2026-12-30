@@ -564,3 +564,121 @@ async fn sessions_show_how_long_a_held_reply_took() {
     let body_ms = session["metrics"]["body_ms"].as_u64().unwrap();
     assert!(body_ms >= 250, "{body_ms}");
 }
+
+/// An empty body is one too, also in place of a body that scripts cannot see.
+#[tokio::test]
+async fn scripts_can_empty_a_body_that_they_cannot_see() {
+    let origin = origin(|mut stream| async move {
+        let request = Message::read(&mut stream, |_| false).await.unwrap();
+        let body = format!("{:>1$}", request.body.len(), 2 * LIMIT);
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+        stream.write_all((head + &body).as_bytes()).await.unwrap();
+    })
+    .await;
+    let live = "content-type: application/x-ndjson\r\ntransfer-encoding: chunked\r\n";
+    let proxy = Proxy::start().await;
+    proxy.add_script("request.body = ''").await;
+    let mut client = proxy.request("POST /", &origin, live).await;
+    client.write_all(b"3\r\n{}\n\r\n0\r\n\r\n").await.unwrap();
+    let reply = Message::read(&mut client, |_| false).await.unwrap();
+    let received = String::from_utf8(reply.body).unwrap();
+
+    let proxy = Proxy::start().await;
+    proxy
+        .add_script("if response then response.body = '' end")
+        .await;
+    let mut client = proxy.request("GET /", &origin, "").await;
+    let reply = Message::read(&mut client, |_| false).await.unwrap();
+    assert_eq!((received.trim(), reply.body.len()), ("0", 0));
+}
+
+/// Nothing but the body itself says how long it is.
+#[tokio::test]
+async fn a_rule_cannot_miscount_a_request() {
+    let origin = origin(count).await;
+    let mut answers = vec![];
+    for length in ["1", "9"] {
+        let proxy = Proxy::start().await;
+        let miscount = json!({"type": "set_header", "name": "content-length", "value": length});
+        proxy.add_rule("request", everything(), miscount).await;
+        let mut client = proxy
+            .request("POST /", &origin, "content-length: 4\r\n")
+            .await;
+        client.write_all(b"body").await.unwrap();
+        let reply = Message::read(&mut client, |_| false);
+        let reply = timeout(Duration::from_secs(8), reply).await;
+        let body = reply.ok().flatten().map(|reply| reply.body);
+        answers.push(body.map(|body| String::from_utf8(body).unwrap()));
+    }
+    assert_eq!(answers, [Some("4 length".into()), Some("4 length".into())]);
+}
+
+/// The mock is for GraphQL, which the call still is without its `Content-Type`.
+#[tokio::test]
+async fn graphql_is_recognised_if_a_rule_removes_its_type() {
+    let call = json!({"query": "{ pets { name } }"}).to_string();
+    let headers = format!(
+        "content-type: application/json\r\ncontent-length: {}\r\n",
+        call.len()
+    );
+    let mut answers = vec![];
+    for removes in [false, true] {
+        let proxy = Proxy::start().await;
+        if removes {
+            let remove = json!({"type": "remove_header", "name": "content-type"});
+            proxy.add_rule("request", everything(), remove).await;
+        }
+        let mut location = everything();
+        location["application_protocol"] = json!("graphql");
+        let mock = json!({
+            "name": "mock", "enabled": true, "location": location,
+            "responses": [{"status": 299, "headers": {}, "body": "", "delay_ms": 0}],
+        });
+        proxy.post("/admin/mock/rules", &mock).await;
+        let closed = "127.0.0.1:1";
+        let mut client = proxy.request("POST /", closed, &headers).await;
+        client.write_all(call.as_bytes()).await.unwrap();
+        answers.push(skip_head(&mut client).await);
+    }
+    assert!(answers.iter().all(|answer| answer.contains("299")));
+}
+
+/// The server already knows how long the call is.
+#[tokio::test]
+async fn a_new_breakpoint_leaves_alone_a_call_whose_length_is_announced() {
+    let proxy = Proxy::start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap().to_string();
+    let headers = "content-type: application/grpc\r\ncontent-length: 8\r\n";
+    let mut client = proxy
+        .request("POST /service/method", &origin, headers)
+        .await;
+    let accepted = timeout(Duration::from_secs(5), listener.accept()).await;
+    let mut server = BufReader::new(accepted.unwrap().unwrap().0);
+    read_head(&mut server).await;
+    let breakpoint = json!({
+        "location": everything(), "bp_type": "Request", "tier": "frame", "enabled": true,
+    });
+    proxy.post("/admin/breakpoints", &breakpoint).await;
+    client.write_all(b"\0\0\0\0\x03\x0a\x01a").await.unwrap();
+
+    let pending = format!("{}/admin/breakpoints/pending", proxy.app.base);
+    let edit = async {
+        loop {
+            let answer = proxy.app.client.get(&pending).send().await.unwrap();
+            for mut held in answer.json::<Vec<Value>>().await.unwrap() {
+                held["context"]["Request"]["body"] = json!("CgJhYQ==");
+                let id = held["id"].as_str().unwrap();
+                let path = format!("/admin/breakpoints/pending/{id}/resolve");
+                let edited = json!({"action": "modify", "context": held["context"]});
+                proxy.post(&path, &edited).await;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let mut body = [0; 8];
+    let read = timeout(Duration::from_secs(8), server.read_exact(&mut body));
+    let read = tokio::select! { read = read => read, () = edit => unreachable!() };
+    read.unwrap().unwrap();
+    assert_eq!(&body, b"\0\0\0\0\x03\x0a\x01a");
+}

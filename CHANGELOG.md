@@ -42,7 +42,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A shutdown no longer waits for tunnels that are still opening.
 - `Proxy-Authorization` no longer reaches servers, also when an imported session is replayed.
 - A DNS override for an IP address keeps that address in the certificate check.
-- A rule that sets a wrong `Content-Length` no longer breaks the reply.
+- A rule that sets a wrong `Content-Length` no longer breaks the request or the reply.
 - When rules change the reply to a failed request, the client gets what the session shows.
 - A client that rejects oproxy's certificate shows up as a failed session.
 - Requests to `https://` servers over HTTP/3 reach them over TLS.

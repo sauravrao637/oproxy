@@ -100,9 +100,13 @@ impl ProxyEngine {
         }
         self.apply_response_rules(&mut exchange, &mut response)
             .await?;
-        if !response.body.is_empty() {
+        if response.shows_body() {
             // Replaced without needing the original, whose encoding is gone with it.
             response.headers.remove("content-encoding");
+            if response.headers.contains_key("content-length") {
+                let length = response.body.len().to_string();
+                response.headers.insert("content-length", length);
+            }
             response.tags.retain(|tag| tag != BODY_RULES_SKIPPED);
             self.record_reply(&mut exchange, &mut response).await;
             return Ok(self.respond(response));

@@ -43,6 +43,7 @@ impl ProxyEngine {
             let action = chain.execute_request(&mut waiting.exchange.request).await;
             waiting.sessions = None;
             drop(waiting);
+            correct_length(&mut exchange.request, &received);
             if !exchange.request.same_message(&received) {
                 self.record_changed_request(&exchange.request).await;
             }
@@ -146,4 +147,24 @@ impl ProxyEngine {
     pub(super) async fn chain(&self) -> MiddlewareChain {
         self.middleware_chain.read().await.clone()
     }
+}
+
+/// Rules may miscount, but the server reads as much as `Content-Length` says.
+fn correct_length(request: &mut RequestContext, received: &RequestContext) {
+    let length_in = |request: &RequestContext| {
+        let length = request.headers.get("content-length")?;
+        length.trim().parse::<usize>().ok()
+    };
+    let length = if request.shows_body() {
+        Some(request.body.len())
+    } else {
+        length_in(received)
+    };
+    if !request.headers.contains_key("content-length") || length_in(request) == length {
+        return;
+    }
+    match length {
+        Some(length) => request.headers.insert("content-length", length.to_string()),
+        None => request.headers.remove("content-length"),
+    };
 }

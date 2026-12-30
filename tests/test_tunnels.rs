@@ -323,10 +323,14 @@ async fn both_sides_of_a_websocket_see_it_close() {
         let answered = answered.clone();
         async move {
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            if let Some(Ok(tungstenite::Message::Text(_))) = socket.next().await {
+            let mut message = socket.next().await;
+            if let Some(Ok(tungstenite::Message::Text(_))) = message {
                 socket.send(close(4002)).await.unwrap();
+                message = socket.next().await;
             }
-            answered.send(socket.next().await).unwrap();
+            answered.send(message).unwrap();
+            // Sends the answer to a close.
+            let _ = socket.next().await;
         }
     })
     .await;
@@ -337,7 +341,7 @@ async fn both_sides_of_a_websocket_see_it_close() {
     let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
     socket.send(close(4001)).await.unwrap();
     assert_eq!(socket.next().await.unwrap().unwrap(), close(4001));
-    assert!(!matches!(answer.recv().await.unwrap(), Some(Err(_))));
+    assert_eq!(answer.recv().await.unwrap().unwrap().unwrap(), close(4001));
 
     let stream = proxy.tunnel(Via::Connect, port).await.unwrap();
     let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();

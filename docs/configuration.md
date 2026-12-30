@@ -142,7 +142,8 @@ replies, and replies that break off. They pass unchanged, and their session has 
 `request-rules-skipped` or `body-rules-skipped`. Changes to headers and the status still apply.
 Scripts find that such a `body` is `nil`: they can set another one, but adding to it fails.
 A live upload that announces its length counts as an ordinary one. To change gRPC messages, use
-a breakpoint for messages.
+a breakpoint for messages. If you add one during a call that announced its length, it holds the
+messages of the next call.
 Raise `max_body_bytes` to change larger bodies. A compressed reply counts by its unpacked size.
 
 Breakpoints hold only the head of requests that are chunked or larger than

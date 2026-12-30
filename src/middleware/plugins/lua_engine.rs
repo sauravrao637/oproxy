@@ -580,6 +580,7 @@ impl Middleware for LuaEngineMiddleware {
             return MiddlewareAction::StopAndReturn;
         }
 
+        ctx.body_passes &= outcome.body.is_none();
         ctx.apply_edits(RequestContext {
             method: outcome.method,
             uri: outcome.uri,
@@ -625,6 +626,7 @@ impl Middleware for LuaEngineMiddleware {
             ctx.push_flow(failure.into());
         }
         ctx.status = outcome.status;
+        ctx.response_body_observer_pending &= outcome.body.is_none();
         let headers = with_repeated_values(outcome.headers, &ctx.headers);
         let body = outcome.body.map_or_else(Bytes::new, Bytes::from);
         apply_message_edits(&mut ctx.headers, &mut ctx.body, headers, body);
