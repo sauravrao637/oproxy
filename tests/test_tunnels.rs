@@ -78,7 +78,7 @@ impl Proxy {
         tunnels::open(via, ("127.0.0.1", entry), ("127.0.0.1", port)).await
     }
 
-    /// Waits until the only session has a reply.
+    /// Waits until the only session is finished.
     async fn session(&self) -> Value {
         for _ in 0..100 {
             let sessions = self
@@ -90,7 +90,7 @@ impl Proxy {
                 .await;
             let sessions = sessions["sessions"].as_array().unwrap().clone();
             if let [session] = &sessions[..]
-                && session["response"]["status"].is_u64()
+                && session["metrics"].is_object()
             {
                 return session.clone();
             }

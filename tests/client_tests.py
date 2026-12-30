@@ -112,7 +112,7 @@ def recorded(proxy, url):
                                   params={"include_bodies": "true"}, timeout=5).json()
         for session in answer["sessions"]:
             request = session["request"]
-            if (request["uri"], request["method"]) == (url, "POST") and session["response"]:
+            if (request["uri"], request["method"]) == (url, "POST") and session["metrics"]:
                 return request["body"], session["response"]["body"]
         time.sleep(0.05)
     raise AssertionError("no complete session")

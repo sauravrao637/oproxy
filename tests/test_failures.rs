@@ -196,7 +196,7 @@ impl Proxy {
             let answer = self.app.client.get(&url).send().await.unwrap();
             let mut answer: Value = answer.json().await.unwrap();
             let session = &mut answer["sessions"][0];
-            if session["response"].is_object() {
+            if session["metrics"].is_object() {
                 return session["flow"].as_array().unwrap().last().unwrap().clone();
             }
             assert!(Instant::now() < deadline, "{answer:#}");

@@ -453,7 +453,7 @@ impl Proxy {
         loop {
             let mut answer = self.admin(Method::GET, list, Value::Null).await;
             let sessions = answer["sessions"].as_array_mut().unwrap();
-            if sessions.len() == count && sessions.iter().all(|s| s["response"].is_object()) {
+            if sessions.len() == count && sessions.iter().all(|s| s["metrics"].is_object()) {
                 return std::mem::take(sessions);
             }
             assert!(tokio::time::Instant::now() < deadline, "{answer:#}");
