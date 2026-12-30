@@ -1136,6 +1136,14 @@ mod tests {
         assert_eq!(entry.timings.ssl, Some(25.0));
     }
 
+    /// HAR has -1 for what is not known.
+    #[test]
+    fn har_does_not_claim_to_know_the_size_of_headers() {
+        let entry = exchange_to_har_entry(&make_exchange("GET", "https://a.test/", 200, "", ""));
+        let sizes = [entry.request.headers_size, entry.response.headers_size];
+        assert_eq!(sizes, [-1, -1]);
+    }
+
     #[test]
     fn har_entry_preserves_oproxy_id() {
         let ex = make_exchange("GET", "https://example.com/", 200, "ok", "");

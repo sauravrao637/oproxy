@@ -320,36 +320,82 @@ mod tests {
         assert_eq!(decoded.secret.as_deref(), Some("s3cr3t"));
     }
 
-    #[test]
-    fn disabled_webhook_skipped_in_events() {
-        let hook = WebhookConfig {
-            id: "x".to_string(),
-            name: None,
-            url: "http://example.com".to_string(),
-            events: vec![WebhookEvent::ResponseCaptured],
-            enabled: false,
-            secret: None,
-            last_delivery: None,
-        };
-        // disabled hook should be filtered out
-        let hooks = [hook];
-        let active: Vec<_> = hooks.iter().filter(|h| h.enabled).collect();
-        assert!(active.is_empty());
-    }
+    #[tokio::test]
+    async fn webhooks_hear_of_the_events_they_asked_for() {
+        use axum::http::{HeaderMap, Uri};
+        let (heard, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let receiver = axum::Router::new().fallback(
+            async move |uri: Uri, headers: HeaderMap, body: String| {
+                let signature = headers.get("x-oproxy-signature");
+                let signature = signature.map(|value| value.to_str().unwrap().to_string());
+                heard
+                    .send((uri.path().to_string(), signature, body))
+                    .unwrap();
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, receiver).await });
 
-    #[test]
-    fn event_not_in_webhook_events_skipped() {
-        let hook = WebhookConfig {
-            id: "x".to_string(),
-            name: None,
-            url: "http://example.com".to_string(),
-            events: vec![WebhookEvent::RequestCaptured],
-            enabled: true,
-            secret: None,
-            last_delivery: None,
+        let hook = |path: &str, event: &str, enabled: bool, secret: Option<&str>| {
+            serde_json::from_value(serde_json::json!({
+                "id": path, "url": format!("http://{address}{path}"), "events": [event],
+                "enabled": enabled, "secret": secret,
+            }))
+            .unwrap()
         };
-        assert!(!hook.events.contains(&WebhookEvent::ResponseCaptured));
-        assert!(hook.events.contains(&WebhookEvent::RequestCaptured));
+        let hooks: SharedWebhooks = Arc::new(RwLock::new(vec![
+            hook("/off", "response_captured", false, None),
+            hook("/replies", "response_captured", true, Some("key")),
+            hook("/requests", "request_captured", true, None),
+        ]));
+        let policy = crate::security::AdminEgressPolicy::new(false, false);
+        let sessions = Arc::new(SessionManager::new(10));
+        WebhookDispatcher::new(hooks.clone(), policy)
+            .unwrap()
+            .spawn(sessions.subscribe(), sessions.clone());
+
+        sessions.record_request("a".into(), Default::default());
+        let reply = crate::middleware::ResponseContext {
+            status: 404,
+            ..Default::default()
+        };
+        sessions.record_response("a".into(), reply, Default::default());
+
+        let limit = Duration::from_secs(5);
+        let both = async { [calls.recv().await.unwrap(), calls.recv().await.unwrap()] };
+        let mut heard =
+            (tokio::time::timeout(limit, both).await).expect("a webhook was not called");
+        heard.sort();
+        let [
+            (replies, signature, reply),
+            (requests, no_signature, request),
+        ] = heard;
+        assert_eq!([&*replies, &*requests], ["/replies", "/requests"]);
+        assert_eq!(signature, Some(hmac_sha256_hex("key", &reply)));
+        assert_eq!(no_signature, None);
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["event"], "response_captured");
+        assert_eq!(reply["session_id"], "a");
+        assert_eq!(reply["request"]["status"], 404);
+        assert!(request.contains("request_captured"), "{request}");
+        let more = tokio::time::timeout(Duration::from_millis(200), calls.recv()).await;
+        assert!(more.is_err(), "{more:?}");
+
+        let delivered = async {
+            loop {
+                let outcomes: Vec<_> = (hooks.read().await.iter())
+                    .map(|hook| hook.last_delivery.as_ref().map(|last| last.outcome.clone()))
+                    .collect();
+                if outcomes.iter().flatten().count() == 2 {
+                    break outcomes;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let outcomes = (tokio::time::timeout(limit, delivered).await).expect("no outcome was kept");
+        let answered = Some(DeliveryOutcome::Status(200));
+        assert_eq!(outcomes, [None, answered.clone(), answered]);
     }
 
     #[test]

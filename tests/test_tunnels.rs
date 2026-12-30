@@ -295,16 +295,20 @@ async fn websockets_in_a_tunnel_show_their_messages() {
     .await;
     let proxy = Proxy::start(true).await;
 
-    let stream = proxy.tunnel(Via::Connect, plain).await.unwrap();
     let url = format!("ws://127.0.0.1:{plain}/live");
-    let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
-    let hello = socket.next().await.unwrap().unwrap();
-    assert_eq!(hello.into_text().unwrap(), "hello");
-    let session = proxy.session().await;
-    assert_eq!(session["request"]["uri"], url);
-    assert_eq!(session["response"]["status"], 101);
-    drop(socket);
-    proxy.forget().await;
+    for via in [Via::Connect, Via::Socks5] {
+        let stream = proxy.tunnel(via, plain).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
+        let hello = socket.next().await.unwrap().unwrap();
+        assert_eq!(hello.into_text().unwrap(), "hello");
+        let session = proxy.session().await;
+        assert_eq!(session["request"]["uri"], url);
+        assert_eq!(session["response"]["status"], 101);
+        let tags = session["tags"].as_array().unwrap();
+        assert_eq!(tags.contains(&json!("socks5")), via == Via::Socks5);
+        drop(socket);
+        proxy.forget().await;
+    }
 
     // The server's certificate is not one that anybody trusts.
     let request = json!({
