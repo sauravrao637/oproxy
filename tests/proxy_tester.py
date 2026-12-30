@@ -1443,17 +1443,11 @@ def test_websocket_close(proxy_url, target_url, timeout, verbose):
     try:
         with _open_websocket_via_http_proxy(proxy_url, target_url, timeout) as sock:
             _send_ws_frame(sock, struct.pack('!H', 1000), 0x8)
-            try:
-                opcode, payload = _recv_ws_frame(sock, timeout)
-            except RuntimeError as e:
-                if "truncated WebSocket frame header" in str(e):
-                    print("[PASS] WebSocket Close")
-                    return True
-                raise
-            if opcode == 0x8:
+            opcode, payload = _recv_ws_frame(sock, timeout)
+            if opcode == 0x8 and payload[:2] == struct.pack('!H', 1000):
                 print("[PASS] WebSocket Close")
                 return True
-            print(f"[FAIL] WebSocket Close: expected close frame, got opcode={opcode} payload={payload!r}")
+            print(f"[FAIL] WebSocket Close: expected a close frame with code 1000, got opcode={opcode} payload={payload!r}")
             return False
     except Exception as e:
         print(f"[FAIL] WebSocket Close: {e}")
@@ -2081,8 +2075,8 @@ def test_limits_config(proxy_url, timeout, verbose):
 
 
 def test_limits_large_response_streamed(proxy_url, base_url, timeout, verbose):
-    """A response above stream_threshold_bytes must reach the client in full,
-    while the session record shows streamed/capped capture metadata."""
+    """A response above max_body_bytes must reach the client in full, while the
+    session keeps its beginning and says so."""
     url = make_test_url(base_url, '/large')
     expected_len = 1024 * 1024
     large_timeout = max(timeout * 6, 60)
@@ -2110,8 +2104,8 @@ def test_limits_large_response_streamed(proxy_url, base_url, timeout, verbose):
         retained = _recorded_body_bytes(response)
         tags = exchange.get('tags') or []
 
-        if 'streamed' not in tags:
-            print(f"[FAIL] Limits streamed response: missing streamed tag {tags}")
+        if 'response-cut' not in tags:
+            print(f"[FAIL] Limits streamed response: missing response-cut tag {tags}")
             return False
         if metrics.get('response_size_bytes') != expected_len:
             print(f"[FAIL] Limits streamed response: response_size_bytes={metrics.get('response_size_bytes')}")
@@ -2130,8 +2124,8 @@ def test_limits_large_response_streamed(proxy_url, base_url, timeout, verbose):
 
 
 def test_limits_large_upload_streamed(proxy_url, base_url, timeout, verbose):
-    """A request above max_body_bytes must stream through to upstream instead
-    of being rejected, with the session marked as streamed."""
+    """A request above max_body_bytes must reach the server in full, while the
+    session keeps its beginning and says so."""
     url = make_test_url(base_url, '/echo')
     payload = b'B' * (1024 * 1024)
     large_timeout = max(timeout * 6, 60)
@@ -2160,11 +2154,12 @@ def test_limits_large_upload_streamed(proxy_url, base_url, timeout, verbose):
         retained = _recorded_body_bytes(response)
         tags = exchange.get('tags') or []
 
-        if request.get('body') not in ('', None):
-            print("[FAIL] Limits streamed upload: request body was buffered despite exceeding max_body_bytes")
+        kept = _recorded_body_bytes(request)
+        if kept != payload[:max_body_bytes]:
+            print(f"[FAIL] Limits streamed upload: kept {len(kept)} bytes of the request, cap={max_body_bytes}")
             return False
-        if 'streamed' not in tags:
-            print(f"[FAIL] Limits streamed upload: missing streamed tag {tags}")
+        if 'request-cut' not in tags:
+            print(f"[FAIL] Limits streamed upload: missing request-cut tag {tags}")
             return False
         if metrics.get('response_size_bytes') != len(payload):
             print(f"[FAIL] Limits streamed upload: response_size_bytes={metrics.get('response_size_bytes')}")
@@ -2235,34 +2230,23 @@ def test_sse_streaming(proxy_url, base_url, timeout, verbose):
         return False
 
 
-def test_internal_headers_stripped(proxy_url, base_url, timeout, verbose):
-    """SECURITY: a client must not be able to spoof the proxy's internal
-    `x-oproxy-*` side-channel headers. They must be stripped before forwarding,
-    while ordinary custom headers pass through unchanged."""
+def test_admin_token_stays_here(proxy_url, base_url, timeout, verbose):
+    """SECURITY: the admin token must not reach a server. All other headers do,
+    whatever their name."""
     url = make_test_url(base_url, '/headers')
-    spoofed = {
-        'x-oproxy-destination': 'http://evil.example.com',
-        'x-oproxy-mock-response': '{"status":200}',
-        'X-Custom-Header': 'keep-me',
-    }
+    sent = {'x-oproxy-destination': 'http://elsewhere.example', 'X-Custom-Header': 'keep-me'}
     try:
-        r = requests.get(url, headers=spoofed,
+        r = requests.get(url, headers={**sent, 'x-oproxy-admin-token': 'secret'},
                          proxies={'http': proxy_url, 'https': proxy_url}, timeout=timeout)
-        if r.status_code != 200:
-            print(f"[FAIL] Internal Header Stripping: status={r.status_code}")
+        received = {name.lower(): value for name, value in r.json().items()}
+        lost = [name for name, value in sent.items() if received.get(name.lower()) != value]
+        if r.status_code != 200 or lost or 'x-oproxy-admin-token' in received:
+            print(f"[FAIL] Admin Token: status={r.status_code}, lost={lost}, received={received}")
             return False
-        received = r.json()
-        leaked = [k for k in received if k.lower().startswith('x-oproxy-')]
-        if leaked:
-            print(f"[FAIL] Internal Header Stripping: client spoofed headers reached upstream: {leaked}")
-            return False
-        if received.get('x-custom-header') != 'keep-me':
-            print(f"[FAIL] Internal Header Stripping: custom header not forwarded: {received.get('x-custom-header')!r}")
-            return False
-        print("[PASS] Internal Header Stripping (x-oproxy-* spoofing blocked)")
+        print("[PASS] Admin Token (not sent on, other headers are)")
         return True
     except Exception as e:
-        print(f"[FAIL] Internal Header Stripping: {e}")
+        print(f"[FAIL] Admin Token: {e}")
         if verbose:
             traceback.print_exc()
         return False
@@ -3228,7 +3212,7 @@ def run_tests():
         http_add("HTTP/1.1 Methods", test_http1_methods(http_proxy, http1_base_url, timeout, verbose))
         http_add("HTTP/1.1 Large Upload", test_large_request_upload(http_proxy, http1_base_url, timeout, verbose))
         http_add("HTTP/1.1 SSE Streaming", test_sse_streaming(http_proxy, http1_base_url, timeout, verbose))
-        http_add("Internal Header Stripping", test_internal_headers_stripped(http_proxy, http1_base_url, timeout, verbose))
+        http_add("Admin Token Stays Here", test_admin_token_stays_here(http_proxy, http1_base_url, timeout, verbose))
         http_add("Concurrent Requests", test_concurrent_requests(http_proxy, http1_base_url, timeout, verbose))
 
         # Manipulation features (admin API → behavior). Mock/Access/Rewrite run

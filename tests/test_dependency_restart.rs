@@ -283,7 +283,8 @@ async fn restart_case(encoding: &'static str, margin: isize, mime: Option<&'stat
         exchange.response.as_ref().unwrap().body,
         expected[..cap.min(expected.len())]
     );
-    assert!(exchange.tags.iter().any(|tag| tag == "streamed"));
+    let is_cut = exchange.tags.iter().any(|tag| tag == "response-cut");
+    assert_eq!(is_cut, cap < expected.len());
     assert_eq!(
         exchange.metrics.as_ref().unwrap().response_size_bytes,
         expected.len()

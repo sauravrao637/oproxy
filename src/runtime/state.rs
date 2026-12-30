@@ -149,6 +149,7 @@ fn prepare_storage(storage_path: &std::path::Path) {
 
 async fn build_proxy_engine(
     config: &crate::config::Config,
+    bind_ports: Vec<u16>,
     storage_path: &std::path::Path,
     middleware_chain: Arc<RwLock<MiddlewareChain>>,
     ca: Arc<crate::certs::CertificateAuthority>,
@@ -162,7 +163,7 @@ async fn build_proxy_engine(
         middleware_chain,
         ca: Some(ca),
         mitm_enabled: config.mitm.enabled,
-        bind_port: config.port,
+        bind_ports,
         bind_host: config.bind_host.clone(),
         timeout_secs: config.timeout_secs,
         max_body_bytes,
@@ -217,6 +218,7 @@ fn lua_limits(config: &crate::config::Config) -> LuaLimits {
 
 pub(super) async fn build_runtime_services(
     config: &crate::config::Config,
+    bind_ports: Vec<u16>,
 ) -> Result<RuntimeServices, StartupError> {
     let session_manager = Arc::new(crate::session::SessionManager::with_body_budget(
         config.max_sessions,
@@ -242,6 +244,7 @@ pub(super) async fn build_runtime_services(
 
     let proxy_engine = build_proxy_engine(
         config,
+        bind_ports,
         &storage_path,
         middleware_chain.clone(),
         ca.clone(),
@@ -318,4 +321,18 @@ pub(super) async fn build_runtime_services(
     });
 
     Ok(RuntimeServices { state, ca })
+}
+
+#[cfg(test)]
+impl AppState {
+    /// The state of a whole program that stores its files in `directory`.
+    pub(crate) async fn for_tests(directory: &std::path::Path) -> Arc<Self> {
+        let mut config = crate::config::Config {
+            storage_path: directory.join("storage"),
+            ..Default::default()
+        };
+        config.mitm.root_ca_path = directory.join("certs");
+        let services = build_runtime_services(&config, Vec::new()).await;
+        services.unwrap_or_else(|error| panic!("{error}")).state
+    }
 }

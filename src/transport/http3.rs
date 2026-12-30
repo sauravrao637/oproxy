@@ -6,18 +6,22 @@
 /// response back. Alt-Svc is injected at the engine level.
 #[cfg(feature = "http3")]
 mod inner {
-    use std::{net::SocketAddr, sync::Arc};
+    use std::{net::SocketAddr, pin::Pin, sync::Arc};
 
     use axum::body::Body;
     use axum::http::Request;
-    use bytes::Bytes;
-    use h3::server::RequestStream;
-    use http_body_util::BodyExt as _;
+    use bytes::{Buf, Bytes};
+    use futures_util::Stream;
+    use h3::{error::StreamError, server::RequestStream};
+    use http_body::Frame;
+    use http_body_util::{BodyExt as _, StreamBody};
     use tokio::sync::watch;
 
     use crate::{core::engine::ProxyEngine, transport::lifecycle::wait_for_shutdown};
 
     type H3RequestStream = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+    type H3Upload = RequestStream<h3_quinn::RecvStream, Bytes>;
+    type H3Reply = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
     // ── TLS / QUIC cert resolver ────────────────────────────────────────────
 
@@ -190,26 +194,21 @@ mod inner {
 
     async fn handle_h3_request(
         req: Request<()>,
-        mut stream: H3RequestStream,
+        stream: H3RequestStream,
         engine: Arc<ProxyEngine>,
         conn_identity: crate::transport::http::DownstreamConn,
     ) {
-        let (parts, _) = req.into_parts();
-        let Some(body_bytes) = read_request_body(&mut stream, engine.max_body_bytes()).await else {
+        let (parts, ()) = req.into_parts();
+        let (mut reply, upload) = stream.split();
+        let body = request_body(&parts, upload).await;
+        let Some(mut axum_req) = build_axum_request(parts, body) else {
+            let refusal = axum::http::Response::builder()
+                .status(400)
+                .body(())
+                .expect("static 400 response is always valid");
+            let _ = reply.send_response(refusal).await;
+            let _ = reply.finish().await;
             return;
-        };
-
-        let mut axum_req = match build_axum_request(parts, body_bytes) {
-            Some(r) => r,
-            None => {
-                let resp = axum::http::Response::builder()
-                    .status(400)
-                    .body(())
-                    .expect("static 400 response is always valid");
-                let _ = stream.send_response(resp).await;
-                let _ = stream.finish().await;
-                return;
-            }
         };
         // Attach the per-connection identity so the engine records connection_id /
         // stream_id for this h3 stream.
@@ -217,34 +216,47 @@ mod inner {
 
         let response = engine.handle_request_with_destination(axum_req, None).await;
 
-        send_h3_response(&mut stream, response).await;
+        send_h3_response(&mut reply, response).await;
     }
 
-    async fn read_request_body(
-        stream: &mut H3RequestStream,
-        max_body_bytes: usize,
-    ) -> Option<Bytes> {
-        let mut body = Vec::new();
-        while let Ok(Some(chunk)) = stream.recv_data().await {
-            use bytes::Buf;
-            let mut chunk = chunk;
-            let chunk = chunk.copy_to_bytes(chunk.remaining());
-            if body.len().saturating_add(chunk.len()) > max_body_bytes {
-                tracing::warn!(max_body_bytes, "h3 request body exceeded limit");
-                let response = axum::http::Response::builder()
-                    .status(413)
-                    .body(())
-                    .expect("static 413 response is always valid");
-                let _ = stream.send_response(response).await;
-                let _ = stream.finish().await;
-                return None;
+    /// The body of a request, passed on as it arrives.
+    async fn request_body(parts: &axum::http::request::Parts, mut upload: H3Upload) -> Body {
+        // HTTP/3 does not say whether a body follows. These rarely have one, so it is
+        // worth finding out: an empty body would reach the server as chunks.
+        let mut first = None;
+        if parts.method.is_safe() && !parts.headers.contains_key("content-length") {
+            match upload.recv_data().await {
+                Ok(None) => return Body::empty(),
+                chunk => first = Some(chunk.map(|chunk| chunk.map(whole))),
             }
-            body.extend_from_slice(&chunk);
         }
-        Some(Bytes::from(body))
+        let frames = async_stream::try_stream! {
+            if let Some(Some(chunk)) = first.transpose()? {
+                yield Frame::data(chunk);
+            }
+            while let Some(chunk) = upload.recv_data().await? {
+                yield Frame::data(whole(chunk));
+            }
+            if let Some(trailers) = upload.recv_trailers().await? {
+                yield Frame::trailers(trailers);
+            }
+        };
+        Body::new(StreamBody::new(boxed(frames)))
     }
 
-    async fn send_h3_response(stream: &mut H3RequestStream, response: axum::response::Response) {
+    type Frames = Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, StreamError>> + Send>>;
+
+    fn boxed(
+        frames: impl Stream<Item = Result<Frame<Bytes>, StreamError>> + Send + 'static,
+    ) -> Frames {
+        Box::pin(frames)
+    }
+
+    fn whole(mut chunk: impl Buf) -> Bytes {
+        chunk.copy_to_bytes(chunk.remaining())
+    }
+
+    async fn send_h3_response(stream: &mut H3Reply, response: axum::response::Response) {
         let (resp_parts, resp_body) = response.into_parts();
         let mut h3_resp_builder = axum::http::Response::builder().status(resp_parts.status);
         for (k, v) in &resp_parts.headers {
@@ -293,7 +305,7 @@ mod inner {
 
     fn build_axum_request(
         parts: axum::http::request::Parts,
-        body: Bytes,
+        body: Body,
     ) -> Option<axum::http::Request<Body>> {
         let mut builder = axum::http::Request::builder()
             .method(parts.method.as_str())
@@ -307,7 +319,7 @@ mod inner {
             builder = builder.header(k, v);
         }
 
-        builder.body(Body::from(body)).ok()
+        builder.body(body).ok()
     }
 }
 

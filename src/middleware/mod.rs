@@ -389,6 +389,10 @@ pub struct RequestContext {
     /// `"rewrite"` from this flag so the recorded exchange is tagged even
     /// when the rewrite only touched the request side. In-memory only.
     pub rewritten: bool,
+    /// Whether the body passes on as it arrives, so that rules cannot see it.
+    pub body_passes: bool,
+    /// How large the body was, if only its beginning is kept.
+    pub full_size: Option<usize>,
     /// Concise decision trace accumulated during request handling and persisted
     /// by inspection/session recording. In-memory only until the session record
     /// is written.
@@ -397,6 +401,12 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    /// Whether `body` is what will be sent. Otherwise it is empty because the body
+    /// passes on as it arrives, and no rule has written another one.
+    pub(crate) fn shows_body(&self) -> bool {
+        !self.body_passes || !self.body.is_empty()
+    }
+
     /// Lossy UTF-8 view of the body for text-oriented inspection/modification.
     pub fn body_text(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.body)
@@ -529,6 +539,12 @@ pub struct ResponseContext {
 }
 
 impl ResponseContext {
+    /// Whether `body` is what will be sent. Otherwise it is empty because the body
+    /// passes on as it arrives, and no rule has written another one.
+    pub(crate) fn shows_body(&self) -> bool {
+        !self.response_body_observer_pending || !self.body.is_empty()
+    }
+
     /// Lossy UTF-8 view of the body for text-oriented inspection/modification.
     pub fn body_text(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.body)
@@ -722,11 +738,11 @@ pub enum MiddlewareAction {
 
 /// Per-stream observer created by a plugin to inspect a streamed exchange
 /// without buffering. Created by [`Middleware::stream_observer`] and driven by
-/// `forward_stream` in the engine in four stages:
+/// the engine in stages:
 ///
 /// 1. [`on_request_chunk`] — zero or more calls as request body bytes are
 ///    forwarded upstream (before the upstream response arrives). Observers may
-///    pass through, replace, or drop a chunk.
+///    pass through, replace, or drop a chunk. [`on_request_end`] follows the last.
 /// 2. [`on_response_head`] — once, after the upstream response head arrives
 ///    and the response middleware chain has run.
 /// 3. [`on_chunk`] — zero or more calls as response body bytes arrive.
@@ -742,6 +758,14 @@ pub trait BodyObserver: Send + 'static {
     async fn on_request_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
         Some(chunk)
     }
+    /// Called once the whole request body has arrived. A server may reply, or a
+    /// client leave, before that.
+    async fn on_request_end(&mut self) {}
+    /// Whether the request may arrive with another length than the client gave it.
+    /// If not, the server is told that length, so it must stay.
+    async fn may_resize_request(&mut self) -> bool {
+        false
+    }
     /// Called once after the upstream response head is received and the
     /// response middleware chain has run. Lets observers capture response
     /// metadata (status, headers, protocol, timing) before body chunks arrive.
@@ -753,7 +777,7 @@ pub trait BodyObserver: Send + 'static {
     /// Called once after the last chunk. The observer is responsible for any
     /// deferred recording or side-effects (e.g. persisting metrics). A client
     /// that hangs up drops the observer without this call.
-    async fn finish(self: Box<Self>, end: &StreamEnd<'_>);
+    async fn finish(self: Box<Self>, _end: &StreamEnd<'_>) {}
 }
 
 /// How a streamed response ended.
@@ -763,22 +787,26 @@ pub struct StreamEnd<'a> {
     pub error: Option<String>,
 }
 
-/// The body hint of a plugin that can change bodies.
+/// The body hint of a plugin that has `rules` for certain locations, given with
+/// whether they read or change the body.
 ///
-/// A gRPC call may be a conversation in which the server answers one message
-/// before the client sends the next, so waiting for its whole body can hang it.
-/// Do that only if a rule `needs` the body of this request.
-pub(crate) fn full_body_if(
+/// Waiting for a body hides from the server and the client what the other does
+/// meanwhile, and hangs those that take turns. So this asks for it only if one of
+/// the rules needs it.
+pub(crate) fn hint_for_rules<'a>(
     head: &RequestContext,
-    needs: impl FnOnce(&matcher::MatchTarget) -> bool,
+    rules: impl IntoIterator<Item = (&'a matcher::Location, bool)>,
 ) -> crate::core::forward::BodyHint {
-    use crate::core::forward::{BodyHint, Granularity};
-    if is_grpc(&head.headers) && !needs(&matcher::MatchTarget::from_request(head)) {
-        BodyHint::StreamingInspect {
-            granularity: Granularity::Messages,
-        }
-    } else {
+    use crate::core::forward::{ApplicationProtocol, BodyHint};
+    let target = matcher::MatchTarget::from_request(head);
+    let is_json = ApplicationProtocol::of_body(&head.headers) == ApplicationProtocol::Json;
+    let mut rules = rules.into_iter();
+    if rules.any(|(location, reads_body)| {
+        (reads_body && location.matches(&target)) || (is_json && location.awaits_body(&target))
+    }) {
         BodyHint::FullBody
+    } else {
+        BodyHint::PASSING
     }
 }
 
@@ -842,6 +870,11 @@ pub trait Middleware: Send + Sync {
     fn body_hint(&self, _head: &RequestContext) -> crate::core::forward::BodyHint {
         crate::core::forward::BodyHint::FullBody
     }
+
+    /// Changes this head as [`on_request`](Self::on_request) will, as far as that is
+    /// known before the body arrives. Plugins further down the chain then declare
+    /// their [`body_hint`](Self::body_hint) for the request that they will see.
+    fn preview(&self, _head: &mut RequestContext) {}
 
     /// Whether [`on_response`](Self::on_response) wants to read or change the
     /// body of this reply, of which only the head has arrived.
@@ -1002,6 +1035,23 @@ mod header_tests {
 
         headers.insert("x-latin", "thé");
         assert_eq!(headers.to_http()["x-latin"].as_bytes(), "thé".as_bytes());
+    }
+
+    #[test]
+    fn every_part_of_a_request_counts_as_a_change() {
+        let sent = RequestContext::default();
+        assert!(sent.same_message(&sent.clone()));
+        let changes: [fn(&mut RequestContext); 4] = [
+            |request| request.method = "PUT".into(),
+            |request| request.uri = "/new".into(),
+            |request| request.headers.append("x-new", "1"),
+            |request| request.body = "new".into(),
+        ];
+        for (part, change) in changes.iter().enumerate() {
+            let mut changed = sent.clone();
+            change(&mut changed);
+            assert!(!sent.same_message(&changed), "part {part}");
+        }
     }
 
     #[test]

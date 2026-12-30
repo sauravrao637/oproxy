@@ -1,4 +1,8 @@
-use crate::middleware::{RequestContext, ResponseContext, header_value};
+use crate::core::forward::ApplicationProtocol;
+use crate::middleware::{
+    RequestContext, ResponseContext, header_value,
+    plugins::graphql_inspector::GraphQLInspectorMiddleware,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
@@ -366,6 +370,36 @@ pub struct Exchange {
     pub protocol_context: Option<crate::core::forward::ProtocolContext>,
 }
 
+/// Tag sessions that keep only the beginning of a body, because it is larger than
+/// `max_body_bytes`. The other side still got all of it.
+pub const REQUEST_CUT: &str = "request-cut";
+pub const RESPONSE_CUT: &str = "response-cut";
+
+impl Exchange {
+    fn add_tag(&mut self, tag: &str) {
+        if !self.tags.iter().any(|known| known == tag) {
+            self.tags.push(tag.to_string());
+        }
+    }
+
+    /// Most GraphQL calls look like any other JSON until their body is known.
+    fn recognise_graphql(&mut self, body: &[u8]) {
+        let Some(call) = GraphQLInspectorMiddleware::inspect(&self.request.headers, body) else {
+            return;
+        };
+        self.inspector_data
+            .get_or_insert_with(InspectorData::default)
+            .graphql = Some(call);
+        let protocols = [
+            &mut self.protocol_context,
+            &mut self.request.protocol_context,
+        ];
+        for protocol in protocols.into_iter().flatten() {
+            protocol.application = ApplicationProtocol::Graphql;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionChangeKind {
@@ -418,6 +452,7 @@ enum WriteOp {
     RecordRequestBody {
         id: String,
         body: bytes::Bytes,
+        size: usize,
     },
     RecordChangedRequest {
         id: String,
@@ -587,11 +622,13 @@ impl SessionManager {
         });
     }
 
-    /// Fills in the body of a request that was recorded before it arrived.
-    pub fn record_request_body(&self, id: &str, body: bytes::Bytes) {
+    /// Fills in the body of a request that was recorded before it arrived. `size`
+    /// is larger than what is recorded if the body was too large to keep.
+    pub fn record_request_body(&self, id: &str, body: bytes::Bytes, size: usize) {
         self.enqueue(WriteOp::RecordRequestBody {
             id: id.to_string(),
             body,
+            size,
         });
     }
 
@@ -764,7 +801,7 @@ pub trait ExchangeRecorder: Send + Sync {
     fn append_event(&self, id: &str, event: SessionEvent);
     fn append_grpc_message(&self, id: &str, message: GrpcMessage);
     fn record_grpc_status(&self, id: &str, headers: &crate::middleware::HeaderMap);
-    fn record_request_body(&self, id: &str, body: bytes::Bytes);
+    fn record_request_body(&self, id: &str, body: bytes::Bytes, size: usize);
     fn record_changed_request(&self, id: &str, request: RequestContext);
     fn clear_sessions(&self);
     fn update_inspector_data(&self, id: &str, data: InspectorData);
@@ -790,12 +827,12 @@ pub trait ExchangeRecorder: Send + Sync {
     }
 
     /// Records the reply that ended an exchange, unless it has one already.
-    async fn finish_exchange(&self, mut response: ResponseContext, sizes: BodySizes) {
+    async fn finish_exchange(&self, response: ResponseContext, sizes: BodySizes) {
         let Some(id) = response.session_id.clone() else {
             return;
         };
         let session = self.get_recorded_session(&id).await;
-        let Some(mut session) = session.filter(|session| session.response.is_none()) else {
+        let Some(session) = session.filter(|session| session.response.is_none()) else {
             return;
         };
         let (content_encoding, encoded_size_bytes) = response.decoded_from.clone().unzip();
@@ -805,6 +842,7 @@ pub trait ExchangeRecorder: Send + Sync {
             latency_ms: (Utc::now() - session.timestamp).num_milliseconds().max(0) as u64,
             request_size_bytes: sizes
                 .request
+                .or(session.request.full_size)
                 .unwrap_or_else(|| body_size(&session.request.headers, &session.request.body)),
             response_size_bytes: sizes.response.unwrap_or_else(|| match bodiless {
                 true => 0,
@@ -818,22 +856,13 @@ pub trait ExchangeRecorder: Send + Sync {
             encoded_size_bytes,
             ..Default::default()
         };
-        let tags = std::mem::take(&mut response.tags);
         #[cfg(feature = "otel")]
         crate::telemetry::export_exchange(&Exchange {
             response: Some(response.clone()),
             metrics: Some(metrics.clone()),
             ..session.clone()
         });
-        self.record_response(id.clone(), response, metrics);
-        if !tags.is_empty() {
-            for tag in tags {
-                if !session.tags.contains(&tag) {
-                    session.tags.push(tag);
-                }
-            }
-            self.annotate(&id, None, Some(session.tags)).await;
-        }
+        self.record_response(id, response, metrics);
     }
 }
 
@@ -874,8 +903,8 @@ impl ExchangeRecorder for SessionManager {
     fn record_grpc_status(&self, id: &str, headers: &crate::middleware::HeaderMap) {
         self.record_grpc_status(id, headers)
     }
-    fn record_request_body(&self, id: &str, body: bytes::Bytes) {
-        self.record_request_body(id, body)
+    fn record_request_body(&self, id: &str, body: bytes::Bytes, size: usize) {
+        self.record_request_body(id, body, size)
     }
     fn record_changed_request(&self, id: &str, request: RequestContext) {
         self.record_changed_request(id, request)
@@ -970,14 +999,25 @@ impl SessionStore<'_> {
         self.enforce_body_budget(&mut exchanges);
     }
 
-    fn record_response(&mut self, id: &str, response: ResponseContext, metrics: InspectionMetrics) {
+    fn record_response(
+        &mut self,
+        id: &str,
+        mut response: ResponseContext,
+        mut metrics: InspectionMetrics,
+    ) {
         let added = response.body.len();
         let mut exchanges = write_lock(self.exchanges);
         if let Some(exchange) = exchanges.get_mut(id) {
             if exchange.response.is_some() {
                 return;
             }
+            for tag in std::mem::take(&mut response.tags) {
+                exchange.add_tag(&tag);
+            }
             exchange.flow.extend(response.flow.clone());
+            if let Some(size) = exchange.request.full_size {
+                metrics.request_size_bytes = size;
+            }
             exchange.response = Some(response);
             exchange.metrics = Some(metrics);
             exchange.updated_at = Some(Utc::now());
@@ -1016,13 +1056,19 @@ impl SessionStore<'_> {
         }
     }
 
-    fn record_request_body(&mut self, id: &str, body: bytes::Bytes) {
+    fn record_request_body(&mut self, id: &str, body: bytes::Bytes, size: usize) {
         let mut exchanges = write_lock(self.exchanges);
         if let Some(exchange) = exchanges.get_mut(id) {
             self.body_bytes += body.len();
             self.body_bytes -= exchange.request.body.len();
             if let Some(metrics) = &mut exchange.metrics {
-                metrics.request_size_bytes = body.len();
+                metrics.request_size_bytes = size;
+            }
+            if size > body.len() {
+                exchange.add_tag(REQUEST_CUT);
+                exchange.request.full_size = Some(size);
+            } else {
+                exchange.recognise_graphql(&body);
             }
             exchange.request.body = body;
         }
@@ -1036,7 +1082,8 @@ impl SessionStore<'_> {
             exchange.request.host = request.host;
             exchange.request.headers = request.headers;
         }
-        self.record_request_body(id, request.body);
+        let size = request.body.len();
+        self.record_request_body(id, request.body, size);
     }
 
     fn append_event(&mut self, id: &str, event: SessionEvent) {
@@ -1204,8 +1251,8 @@ fn process_write_op(
             publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
         }
 
-        WriteOp::RecordRequestBody { id, body } => {
-            store.record_request_body(&id, body);
+        WriteOp::RecordRequestBody { id, body, size } => {
+            store.record_request_body(&id, body, size);
             publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
         }
 
@@ -1686,6 +1733,34 @@ mod tests {
         assert!(old.request.body.is_empty());
         assert!(old.response.as_ref().unwrap().body.is_empty());
         assert_eq!(new.request.body_text(), "body");
+    }
+
+    /// They count twice: once as a frame and once as an event.
+    #[tokio::test]
+    async fn web_socket_messages_count_towards_the_body_budget() {
+        let sm = SessionManager::with_body_budget(10, 30);
+        for id in ["old", "new"] {
+            sm.record_request(id.to_string(), RequestContext::default());
+        }
+        let text = |id| {
+            let frames = sm.get_session(id).unwrap().ws_frames;
+            frames.into_iter().map(|frame| frame.payload_text).collect()
+        };
+        let frame = WsFrame {
+            timestamp: Utc::now(),
+            direction: WsDirection::ClientToServer,
+            opcode: 1,
+            payload_len: 10,
+            payload_text: Some("ten bytes!".into()),
+            payload_hex: None,
+        };
+        sm.append_ws_frame("old", frame.clone());
+        sm.append_ws_frame("old", frame.clone());
+        sm.append_ws_frame("new", frame);
+        sm.flush().await;
+        let (old, new): (Vec<_>, Vec<_>) = (text("old"), text("new"));
+        assert_eq!(old, [None, None]);
+        assert_eq!(new, [Some("ten bytes!".into())]);
     }
 
     #[tokio::test]

@@ -8,14 +8,6 @@ fn default_timeout_secs() -> u64 {
     30
 }
 
-fn default_connect_timeout_secs() -> u64 {
-    10
-}
-
-fn default_handshake_timeout_secs() -> u64 {
-    10
-}
-
 fn default_shutdown_grace_secs() -> u64 {
     10
 }
@@ -138,14 +130,16 @@ pub struct Config {
     /// Path to the storage directory.
     #[serde(default = "default_storage_path")]
     pub storage_path: PathBuf,
-    /// Upstream request timeout in seconds.
+    /// Limit in seconds for requests that oproxy makes itself. 0 waits forever.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
-    /// TCP connect timeout for CONNECT, SOCKS5, and WebSocket upstream dials.
-    #[serde(default = "default_connect_timeout_secs")]
+    /// Limit in seconds for connecting a tunnel to its server. 0, the default,
+    /// leaves it to the operating system.
+    #[serde(default)]
     pub connect_timeout_secs: u64,
-    /// Timeout for client-side SOCKS5 and TLS handshake phases.
-    #[serde(default = "default_handshake_timeout_secs")]
+    /// Limit in seconds for the SOCKS5 and TLS handshakes of clients. 0, the
+    /// default, waits until the place of the connection is needed.
+    #[serde(default)]
     pub handshake_timeout_secs: u64,
     /// Close a client connection after this long without a byte in either
     /// direction (seconds). 0, the default, never does.
@@ -154,15 +148,12 @@ pub struct Config {
     /// Time to wait for listener tasks and accepted connections after shutdown signal.
     #[serde(default = "default_shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
-    /// Maximum request/response body buffered in memory (bytes). Default 10 MB.
+    /// How much of a body sessions keep, and how much is held for a rule that needs
+    /// it. Larger bodies still pass. Default 10 MB.
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
-    /// Responses at or below this size are buffered (so inspection/rewrite
-    /// middleware can see the full body); larger ones - and any chunked/SSE
-    /// response regardless of size - are streamed straight through instead.
-    /// Default 512 KB. Raising this lets more responses be captured/rewritten
-    /// at the cost of buffering more per exchange; see "max_body_bytes and
-    /// large request/response bodies" in docs/configuration.md.
+    /// Requests with a larger body count as streams for rules: they match the body
+    /// mode `stream_bytes`, and breakpoints hold only their head. Default 512 KB.
     #[serde(default = "default_stream_threshold_bytes")]
     pub stream_threshold_bytes: u64,
     /// Max idle connections kept per upstream host.
@@ -272,8 +263,8 @@ impl Default for Config {
             mitm: default_mitm_config(),
             storage_path: default_storage_path(),
             timeout_secs: default_timeout_secs(),
-            connect_timeout_secs: default_connect_timeout_secs(),
-            handshake_timeout_secs: default_handshake_timeout_secs(),
+            connect_timeout_secs: 0,
+            handshake_timeout_secs: 0,
             idle_timeout_secs: 0,
             shutdown_grace_secs: default_shutdown_grace_secs(),
             max_body_bytes: default_max_body_bytes(),
@@ -536,31 +527,16 @@ impl Config {
         if self.timeout_secs == 0 {
             warnings.push("timeout_secs is 0 - upstream requests will never time out".to_string());
         }
-        if self.connect_timeout_secs == 0 {
-            warnings.push(
-                "connect_timeout_secs is 0 - TCP connect attempts time out immediately".to_string(),
-            );
-        }
-        if self.handshake_timeout_secs == 0 {
-            warnings.push(
-                "handshake_timeout_secs is 0 - protocol handshakes time out immediately"
-                    .to_string(),
-            );
-        }
         if self.shutdown_grace_secs == 0 {
             warnings
                 .push("shutdown_grace_secs is 0 - active connections are not drained".to_string());
         }
         if self.max_body_bytes == 0 {
-            warnings.push(
-                "max_body_bytes is 0 - request/response bodies will not be buffered".to_string(),
-            );
+            warnings.push("max_body_bytes is 0 - bodies are neither shown nor changed".to_string());
         }
         if self.stream_threshold_bytes == 0 {
             warnings.push(
-                "stream_threshold_bytes is 0 - every non-empty response will be streamed, so \
-                 response-mutating middleware (rewrite/mock/lua replace_body) will have no \
-                 effect on any response"
+                "stream_threshold_bytes is 0 - breakpoints cannot hold a request with its body"
                     .to_string(),
             );
         }
@@ -798,8 +774,8 @@ mod tests {
         assert_eq!(cfg.mitm.root_ca_path, PathBuf::from("./certs"));
         assert_eq!(cfg.storage_path, PathBuf::from("./storage"));
         assert_eq!(cfg.timeout_secs, 30);
-        assert_eq!(cfg.connect_timeout_secs, 10);
-        assert_eq!(cfg.handshake_timeout_secs, 10);
+        assert_eq!(cfg.connect_timeout_secs, 0);
+        assert_eq!(cfg.handshake_timeout_secs, 0);
         assert_eq!(cfg.shutdown_grace_secs, 10);
         assert_eq!(cfg.max_body_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.max_retained_body_bytes, 64 * 1024 * 1024);
@@ -984,6 +960,13 @@ mod tests {
     }
 
     #[test]
+    fn ports_can_be_turned_off() {
+        for (value, expected) in [("", None), (" 0 ", None), ("1080", Some(1080))] {
+            assert_eq!(parse_optional_port("PORT", value), expected, "{value}");
+        }
+    }
+
+    #[test]
     fn oproxy_bind_host_env_var() {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
@@ -1079,17 +1062,31 @@ mod tests {
     }
 
     #[test]
-    fn stream_threshold_bytes_zero_warns() {
-        let cfg = Config {
-            stream_threshold_bytes: 0,
-            ..Config::default()
-        };
-        assert!(
-            cfg.validate()
-                .iter()
-                .any(|w| w.contains("stream_threshold_bytes")),
-            "a 0 threshold silently streams every response and should warn"
-        );
+    fn limits_of_zero_warn() {
+        fn warnings(config: &Config) -> Vec<String> {
+            let mut warnings = Vec::new();
+            config.validate_limits(&mut warnings);
+            warnings
+        }
+        assert_eq!(warnings(&Config::default()), [""; 0]);
+        type Clear = fn(&mut Config);
+        let limits: [(&str, Clear); 8] = [
+            ("port", |c| c.port = 0),
+            ("timeout_secs", |c| c.timeout_secs = 0),
+            ("shutdown_grace_secs", |c| c.shutdown_grace_secs = 0),
+            ("max_body_bytes", |c| c.max_body_bytes = 0),
+            ("stream_threshold_bytes", |c| c.stream_threshold_bytes = 0),
+            ("lua_timeout_ms", |c| c.lua_timeout_ms = 0),
+            ("lua_memory_limit_mb", |c| c.lua_memory_limit_mb = 0),
+            ("max_connections", |c| c.max_connections = 0),
+        ];
+        for (name, clear) in limits {
+            let mut config = Config::default();
+            clear(&mut config);
+            let warnings = warnings(&config);
+            assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+            assert!(warnings[0].starts_with(name), "{warnings:?}");
+        }
     }
 
     #[test]
@@ -1167,8 +1164,8 @@ mod tests {
         assert_eq!(cfg.mitm.root_ca_path, PathBuf::from("./certs"));
         assert_eq!(cfg.storage_path, PathBuf::from("./storage"));
         assert_eq!(cfg.timeout_secs, 30);
-        assert_eq!(cfg.connect_timeout_secs, 10);
-        assert_eq!(cfg.handshake_timeout_secs, 10);
+        assert_eq!(cfg.connect_timeout_secs, 0);
+        assert_eq!(cfg.handshake_timeout_secs, 0);
         assert_eq!(cfg.shutdown_grace_secs, 10);
         assert_eq!(cfg.max_body_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.stream_threshold_bytes, 512 * 1024);

@@ -5,26 +5,30 @@
 mod application;
 #[path = "common/tls.rs"]
 mod tls;
+#[path = "common/tunnels.rs"]
+mod tunnels;
 
 use application::Application;
 use futures_util::{SinkExt, StreamExt};
+use hyper::{Request, Response, body::Incoming};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto,
+};
 use reqwest::Method;
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use tokio_tungstenite::tungstenite;
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::tungstenite::{self, protocol::WebSocketConfig};
+use tunnels::Via;
 
 /// What SOCKS5 calls "connection not allowed".
 const NOT_ALLOWED: u16 = 0x02;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Via {
-    Connect,
-    Socks5,
-}
 
 struct Proxy {
     app: Application,
@@ -66,38 +70,12 @@ impl Proxy {
 
     /// Opens a tunnel, or says how it was refused.
     async fn tunnel(&self, via: Via, port: u16) -> Result<TcpStream, u16> {
-        match via {
-            Via::Connect => {
-                let proxy = self.app.base.trim_start_matches("http://");
-                let mut stream = TcpStream::connect(proxy).await.unwrap();
-                let request = format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n");
-                stream.write_all(request.as_bytes()).await.unwrap();
-                let mut answer = Vec::new();
-                while !answer.ends_with(b"\r\n\r\n") {
-                    answer.push(stream.read_u8().await.unwrap());
-                }
-                let answer = String::from_utf8(answer).unwrap();
-                match answer.split(' ').nth(1).unwrap().parse().unwrap() {
-                    200 => Ok(stream),
-                    status => Err(status),
-                }
-            }
-            Via::Socks5 => {
-                let mut stream = TcpStream::connect(("127.0.0.1", self.socks5_port)).await;
-                let stream_ref = stream.as_mut().unwrap();
-                stream_ref.write_all(&[5, 1, 0]).await.unwrap();
-                stream_ref.read_exact(&mut [0; 2]).await.unwrap();
-                let [high, low] = port.to_be_bytes();
-                let request = [5, 1, 0, 1, 127, 0, 0, 1, high, low];
-                stream_ref.write_all(&request).await.unwrap();
-                let mut answer = [0; 10];
-                stream_ref.read_exact(&mut answer).await.unwrap();
-                match answer[1] {
-                    0 => Ok(stream.unwrap()),
-                    code => Err(code.into()),
-                }
-            }
-        }
+        let main_port = self.app.base.rsplit(':').next().unwrap();
+        let entry = match via {
+            Via::Connect => main_port.parse().unwrap(),
+            Via::Socks5 => self.socks5_port,
+        };
+        tunnels::open(via, ("127.0.0.1", entry), ("127.0.0.1", port)).await
     }
 
     /// Waits until the only session has a reply.
@@ -333,6 +311,68 @@ async fn websockets_in_a_tunnel_show_their_messages() {
     assert_eq!(reply["frames"][0]["payload"], "hello", "{reply:#}");
 }
 
+/// Whoever closes first waits for an answer. Browsers call the end unclean without it.
+#[tokio::test]
+async fn both_sides_of_a_websocket_see_it_close() {
+    let close = |code: u16| {
+        let (code, reason) = (code.into(), "done".into());
+        tungstenite::Message::Close(Some(tungstenite::protocol::CloseFrame { code, reason }))
+    };
+    let (answered, mut answer) = tokio::sync::mpsc::unbounded_channel();
+    let port = server(move |stream| {
+        let answered = answered.clone();
+        async move {
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut message = socket.next().await;
+            if let Some(Ok(tungstenite::Message::Text(_))) = message {
+                socket.send(close(4002)).await.unwrap();
+                message = socket.next().await;
+            }
+            answered.send(message).unwrap();
+            // Sends the answer to a close.
+            let _ = socket.next().await;
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let url = format!("ws://127.0.0.1:{port}/");
+
+    let stream = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
+    socket.send(close(4001)).await.unwrap();
+    assert_eq!(socket.next().await.unwrap().unwrap(), close(4001));
+    assert_eq!(answer.recv().await.unwrap().unwrap().unwrap(), close(4001));
+
+    let stream = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
+    socket.send("close, please".into()).await.unwrap();
+    assert_eq!(socket.next().await.unwrap().unwrap(), close(4002));
+    assert_eq!(answer.recv().await.unwrap().unwrap().unwrap(), close(4002));
+}
+
+/// Larger than the WebSocket library takes by default.
+#[tokio::test]
+async fn websocket_messages_may_be_large() {
+    let unlimited = || Some(WebSocketConfig::default().max_frame_size(None));
+    let port = server(move |stream| async move {
+        let accepting = tokio_tungstenite::accept_async_with_config(stream, unlimited());
+        let mut socket = accepting.await.unwrap();
+        while let Some(Ok(message)) = socket.next().await {
+            let _ = socket.send(message).await;
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let stream = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let url = format!("ws://127.0.0.1:{port}/");
+    let opening = tokio_tungstenite::client_async_with_config(&url, stream, unlimited());
+    let (mut socket, _) = opening.await.unwrap();
+    let message = tungstenite::Message::binary(vec![7; 20 << 20]);
+    socket.send(message.clone()).await.unwrap();
+    // Not `assert_eq!`, which would print all of it.
+    assert!(socket.next().await.unwrap().unwrap() == message);
+}
+
 #[tokio::test]
 async fn websockets_that_do_not_open_are_recorded() {
     let refusing = server(|mut stream| async move {
@@ -341,9 +381,7 @@ async fn websockets_that_do_not_open_are_recorded() {
         let _ = stream.write_all(reply).await;
     })
     .await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let (_closed, closed_port) = application::closed_port();
     let proxy = Proxy::start(true).await;
     let address = proxy.app.base.trim_start_matches("http://").to_string();
     let open = async |port: u16| {
@@ -397,6 +435,101 @@ async fn https_without_a_tunnel_stays_https() {
     assert_eq!(uri, &format!("https://127.0.0.1:{port}/a"));
 }
 
+/// HTTP/2 cannot say that a request to one server is for another, so it takes HTTP/1.
+#[tokio::test]
+async fn servers_hear_the_name_that_http2_clients_call_them() {
+    let acceptor = with_http2(tls::self_signed());
+    let port = server(move |stream| {
+        let acceptor = acceptor.clone();
+        async move {
+            let stream = TokioIo::new(acceptor.accept(stream).await.unwrap());
+            let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+                let named = request
+                    .headers()
+                    .get("host")
+                    .map(|host| host.to_str().unwrap());
+                let name = request.uri().authority().map(|name| name.as_str());
+                assert!(name.is_none() || named.is_none(), "{request:?}");
+                let version = request.version();
+                let told = format!("{version:?} {}", name.or(named).unwrap());
+                Ok::<_, std::convert::Infallible>(Response::new(told))
+            });
+            let server = auto::Builder::new(TokioExecutor::new());
+            let _ = server.serve_connection(stream, service).await;
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let server = format!("127.0.0.1:{port}");
+    for (name, version) in [(&server[..], "HTTP/2.0"), ("elsewhere.example", "HTTP/1.1")] {
+        let mut client = http2_client(&proxy, port).await;
+        let request = Request::get(format!("https://{name}/")).body(()).unwrap();
+        let (reply, _) = client.send_request(request, true).unwrap();
+        let mut body = reply.await.unwrap().into_body();
+        let told = body.data().await.unwrap().unwrap();
+        assert_eq!(told, format!("{version} {name}"));
+    }
+}
+
+/// Cookies and tokens get larger than the 16 KB that HTTP libraries take.
+#[tokio::test]
+async fn http2_headers_may_be_large() {
+    let acceptor = with_http2(tls::self_signed());
+    let port = server(move |stream| {
+        let acceptor = acceptor.clone();
+        async move {
+            let stream = TokioIo::new(acceptor.accept(stream).await.unwrap());
+            let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+                let cookie = request.headers()["cookie"].clone();
+                let reply = Response::builder().header("set-cookie", cookie);
+                reply.body(String::new())
+            });
+            let mut server = auto::Builder::new(TokioExecutor::new());
+            server.http2().max_header_list_size(1 << 20);
+            let _ = server.serve_connection(stream, service).await;
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let mut client = http2_client(&proxy, port).await;
+    let cookie = "c".repeat(100_000);
+    let request = Request::get(format!("https://127.0.0.1:{port}/")).header("cookie", &cookie);
+    let (reply, _) = client
+        .send_request(request.body(()).unwrap(), true)
+        .unwrap();
+    let reply = reply.await.unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(reply.headers()["set-cookie"], cookie);
+}
+
+/// A client that speaks HTTP/2 through an intercepted tunnel to this port.
+async fn http2_client(proxy: &Proxy, port: u16) -> h2::client::SendRequest<bytes::Bytes> {
+    let mut roots = rustls::RootCertStore::empty();
+    let root = CertificateDer::from_pem_file(proxy.directory.join("certs/root.crt")).unwrap();
+    roots.add(root).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+
+    let tunnel = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let server_name = ServerName::try_from("127.0.0.1").unwrap();
+    let stream = connector.connect(server_name, tunnel).await.unwrap();
+    let (client, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(connection);
+    client
+}
+
+fn with_http2(acceptor: TlsAcceptor) -> TlsAcceptor {
+    let mut config = (**acceptor.config()).clone();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(config))
+}
+
 #[tokio::test]
 async fn a_client_that_does_not_trust_oproxy_is_shown() {
     let proxy = Proxy::start(true).await;
@@ -422,9 +555,7 @@ async fn a_client_that_does_not_trust_oproxy_is_shown() {
 #[tokio::test]
 async fn silent_clients_hear_when_the_server_is_gone() {
     let leaving = server(|stream| async move { drop(stream) }).await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let (_closed, closed_port) = application::closed_port();
     let proxy = Proxy::start(true).await;
     for via in [Via::Connect, Via::Socks5] {
         for (port, status) in [(leaving, 200), (closed_port, 502)] {
@@ -461,9 +592,7 @@ const UNTIL_REFUSED: Duration = Duration::from_millis(2600);
 
 #[tokio::test]
 async fn slow_clients_get_mocks_of_servers_that_are_gone() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let (_closed, port) = application::closed_port();
     let proxy = Proxy::start(true).await;
     let mock = json!({
         "name": "stand-in", "enabled": true, "location": {"host": "127.0.0.1", "path": "/a"},
@@ -554,4 +683,41 @@ async fn websocket_replies_lose_what_was_for_one_connection() {
     assert!(!headers.contains_key("x-internal"), "{headers:?}");
     assert!(!headers.contains_key("keep-alive"), "{headers:?}");
     assert_eq!(headers["set-cookie"], "a=1");
+}
+
+#[tokio::test]
+async fn oproxy_does_not_forward_to_any_of_its_ports() {
+    let proxy = Proxy::start(true).await;
+    let through = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&proxy.app.base).unwrap())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let main_port = proxy.app.base.rsplit(':').next().unwrap();
+    for port in [main_port, &proxy.socks5_port.to_string()] {
+        let url = format!("http://localhost.:{port}/");
+        let reply = through.get(&url).send().await.unwrap();
+        assert_eq!(reply.status(), 404, "{url}");
+    }
+}
+
+/// oproxy starts without the listeners whose ports are taken.
+#[tokio::test]
+async fn ports_that_others_have_taken_are_not_its_own() {
+    let port = server(|mut stream| async move {
+        let _ = stream.read(&mut [0; 1024]).await;
+        let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let _ = stream.write_all(reply).await;
+    })
+    .await;
+    let settings = json!({"https_port": port, "socks5_port": port});
+    let (app, directory) = Application::with_settings(settings).await;
+    let through = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&app.base).unwrap())
+        .build()
+        .unwrap();
+    let reply = through.get(format!("http://127.0.0.1:{port}/")).send();
+    assert_eq!(reply.await.unwrap().status(), 200);
+    drop(app);
+    let _ = std::fs::remove_dir_all(directory);
 }

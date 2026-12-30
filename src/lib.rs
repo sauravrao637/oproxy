@@ -16,15 +16,15 @@
 //!   capture, persistence, and traffic export.
 //! - [`config`], [`certs`], [`security`], [`redaction`], [`setup`],
 //!   [`telemetry`] — startup configuration and cross-cutting concerns.
-//! - [`api`] — REST handlers shared with the binary's control plane.
+//! - [`api`] — REST handlers of the control plane.
 //!
-//! Note: the `oproxy` **binary** additionally compiles `control_plane` and
-//! `runtime` modules (web UI, REST router, process supervision) that are not
-//! part of this library's public API; they live only in the binary target.
+//! The program is [`run`]: it adds the web UI, the REST router and process
+//! supervision, whose modules are private.
 
 pub mod api;
 pub mod certs;
 pub mod config;
+mod control_plane;
 pub mod core;
 pub mod curl;
 pub mod diff;
@@ -33,6 +33,7 @@ pub mod export;
 pub mod har;
 pub mod middleware;
 pub mod redaction;
+mod runtime;
 pub mod security;
 pub mod session;
 pub mod setup;
@@ -40,3 +41,6 @@ pub mod storage;
 pub mod telemetry;
 pub mod transport;
 pub mod webhooks;
+
+pub(crate) use runtime::AppState;
+pub use runtime::{StartupError, run};

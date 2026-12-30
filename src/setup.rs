@@ -47,25 +47,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_lan_ip_for_setup_returns_valid_address_or_none() {
-        if let Some(ip) = public_lan_ip_for_setup() {
-            assert!(
-                ip.parse::<std::net::IpAddr>().is_ok(),
-                "must return a valid IP address, got: {ip}"
-            );
-        }
-        // None is acceptable in isolated CI environments with no network.
-    }
-
-    #[test]
-    fn public_lan_ip_for_setup_is_not_loopback_when_present() {
-        if let Some(ip) = public_lan_ip_for_setup() {
-            assert!(
-                !ip.starts_with("127."),
-                "LAN IP must not be loopback, got: {ip}"
-            );
-            assert!(ip != "::1", "LAN IP must not be IPv6 loopback");
-        }
+    fn the_lan_address_can_be_reached_by_others() {
+        let ip = public_lan_ip_for_setup().expect("this test needs a network");
+        let ip: std::net::IpAddr = ip.parse().unwrap();
+        assert!(!ip.is_loopback() && !ip.is_unspecified(), "{ip}");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::Incoming;
 use hyper::{Request, Response};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio_tungstenite::{
     WebSocketStream,
@@ -18,7 +19,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::core::engine::{NotOpened, UpstreamWebSocket, protocol_label};
+use crate::core::engine::{NotOpened, UpstreamWebSocket, new_websocket, protocol_label};
 use crate::core::forward::ProtocolContext;
 use crate::middleware::matcher::MatchTarget;
 use crate::middleware::plugins::access_control::is_blocked;
@@ -28,7 +29,7 @@ use crate::middleware::{HeaderMap, RequestContext, ResponseContext};
 use crate::session::{InspectionMetrics, SessionEvent};
 use crate::transport::TransportContext;
 use crate::transport::http::DownstreamConn;
-use crate::transport::lifecycle::wait_for_shutdown;
+use crate::transport::lifecycle::{wait_for_shutdown, within};
 
 /// A client's connection after the upgrade.
 type ClientWebSocket = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
@@ -160,17 +161,18 @@ impl Handshake {
     async fn connect(&self) -> Result<(UpstreamWebSocket, HeaderMap), Box<Response<Body>>> {
         let RequestContext { uri, headers, .. } = &self.request;
         let opening = self.context.engine.open_websocket(uri, headers);
-        let limit = self.context.connect_timeout + self.context.handshake_timeout;
-        match tokio::time::timeout(limit, opening).await {
-            Ok(Ok(opened)) => Ok(opened),
-            Ok(Err(NotOpened::Declined(status, headers, body))) => {
+        // The HTTP client does both in one step.
+        let limits = (self.context.connect_timeout).zip(self.context.handshake_timeout);
+        match within(limits.map(|(connect, reply)| connect + reply), opening).await {
+            Some(Ok(opened)) => Ok(opened),
+            Some(Err(NotOpened::Declined(status, headers, body))) => {
                 Err(self.answer(status, headers, body).into())
             }
-            Ok(Err(NotOpened::Failed(reason))) => {
+            Some(Err(NotOpened::Failed(reason))) => {
                 let message = format!("The WebSocket could not be opened: {reason}");
                 Err(self.refuse(StatusCode::BAD_GATEWAY, &message).into())
             }
-            Err(_) => {
+            None => {
                 let message = "The server did not open the WebSocket in time";
                 Err(self.refuse(StatusCode::GATEWAY_TIMEOUT, message).into())
             }
@@ -298,7 +300,7 @@ fn upgrade<S: Future<Output = ()> + Send>(
         match upgraded {
             Ok(upgraded) => {
                 let io = hyper_util::rt::TokioIo::new(upgraded);
-                let client = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+                let client = new_websocket(io, Role::Server).await;
                 serve(client, shutdown).await;
             }
             Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
@@ -434,8 +436,15 @@ async fn relay_ws(
             }
         }
     }
-    let _ = client.close(None).await;
-    let _ = upstream.close(None).await;
+    end(client).await;
+    end(upstream).await;
+}
+
+/// Closes a WebSocket, or answers its peer, which may have closed it first.
+async fn end<S: AsyncRead + AsyncWrite + Unpin>(mut socket: WebSocketStream<S>) {
+    if socket.close(None).await.is_err() {
+        let _ = socket.flush().await;
+    }
 }
 
 async fn maybe_pause_frame(

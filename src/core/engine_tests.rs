@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use crate::core::engine::{ProxyEngine, ProxyEngineConfig, TunnelSession};
+    use crate::core::engine::{
+        InFlight, NotOpened, Patience, ProxyEngine, ProxyEngineConfig, TunnelSession,
+    };
     use crate::middleware::chain::MiddlewareChain;
     use crate::middleware::matcher::Location;
     use crate::middleware::plugins::inspection::InspectionMiddleware;
@@ -161,36 +163,6 @@ mod tests {
         );
     }
 
-    /// After the engine strips internal headers, x-oproxy-destination and
-    /// x-oproxy-session-id must not reach the upstream target.
-    /// We verify this by inspecting the built header map directly.
-    #[tokio::test]
-    async fn engine_strips_internal_headers_before_forward() {
-        let mut headers: HashMap<String, String> = HashMap::new();
-        headers.insert(
-            "x-oproxy-destination".to_string(),
-            "http://10.0.0.1".to_string(),
-        );
-        headers.insert("x-oproxy-session-id".to_string(), "some-uuid".to_string());
-        headers.insert("accept".to_string(), "text/html".to_string());
-
-        headers.remove("x-oproxy-destination");
-        headers.remove("x-oproxy-session-id");
-
-        assert!(
-            !headers.contains_key("x-oproxy-destination"),
-            "destination header must be stripped"
-        );
-        assert!(
-            !headers.contains_key("x-oproxy-session-id"),
-            "session ID header must be stripped"
-        );
-        assert!(
-            headers.contains_key("accept"),
-            "legitimate headers must be preserved"
-        );
-    }
-
     /// Hop-by-hop headers are illegal in HTTP/2 and must be stripped before forwarding.
     #[tokio::test]
     async fn engine_strips_hop_by_hop_headers() {
@@ -325,23 +297,65 @@ mod tests {
             middleware_chain: Arc::new(RwLock::new(MiddlewareChain::new())),
             mitm_enabled: false,
             bind_host: "0.0.0.0".to_string(),
+            bind_ports: vec![8080, 1080],
             ..Default::default()
         }));
 
-        // Target: http://0.0.0.0:8080/
-        let req = Request::builder()
-            .method("GET")
-            .uri("http://0.0.0.0:8080/")
-            .header("host", "0.0.0.0:8080")
-            .body(Body::empty())
-            .unwrap();
+        for host in [
+            "0.0.0.0:8080",
+            "127.0.0.1:8080",
+            "127.0.0.2:8080",
+            "localhost:8080",
+            "localhost.:8080",
+            "LOCALHOST:1080",
+            "[::ffff:127.0.0.1]:8080",
+        ] {
+            let req = Request::builder()
+                .uri(format!("http://{host}/"))
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            let res = engine.clone().handle_request(req).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{host}");
+            let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("This is oproxy itself"), "{host}: {text}");
 
-        let res = engine.handle_request(req).await;
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
-        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("This is oproxy itself"));
+            let url = format!("ws://{host}/");
+            let opened = engine.open_websocket(&url, &Default::default()).await;
+            let Err(NotOpened::Failed(reason)) = opened else {
+                panic!("a WebSocket to {host} must fail");
+            };
+            assert!(reason.contains("leads back"), "{host}: {reason}");
+
+            // As rules such as Map Remote send it.
+            let req = Request::get("http://shop.test/")
+                .body(Body::empty())
+                .unwrap();
+            let to = Some(format!("http://{host}"));
+            let res = engine
+                .clone()
+                .handle_request_with_destination(req, to)
+                .await;
+            assert_eq!(res.status(), StatusCode::BAD_GATEWAY, "{host}");
+            let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("loop detected"), "{host}: {text}");
+        }
+    }
+
+    /// To tell whether they lead back, oproxy looks up names with one of its ports.
+    #[tokio::test]
+    async fn its_own_requests_do_not_wait_for_dns_forever() {
+        let engine = ProxyEngine::new(ProxyEngineConfig::default());
+        let now = tokio::time::Instant::now();
+        for (patience, gives_up) in [(Patience::Unlimited, false), (Patience::Until(now), true)] {
+            let request = req("http://unknown.invalid:8080/", "unknown.invalid:8080");
+            let mut exchange = InFlight::new(request, std::time::Instant::now());
+            let prepared = engine.prepare_upstream(&mut exchange, patience).await;
+            assert_eq!(prepared.is_err(), gives_up);
+        }
     }
 }

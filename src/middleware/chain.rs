@@ -37,10 +37,16 @@ impl MiddlewareChain {
         head: &RequestContext,
         protocol: &crate::core::forward::ProtocolContext,
     ) -> crate::core::forward::CapabilityPlan {
-        crate::core::forward::plan_execution(
-            protocol,
-            self.middlewares.iter().map(|m| m.body_hint(head)),
-        )
+        let received = head;
+        let mut head = received.clone();
+        let hints = self.middlewares.iter().map(|middleware| {
+            let hint = middleware.body_hint(&head);
+            middleware.preview(&mut head);
+            // The body stays what the client called it.
+            head.headers.clone_from(&received.headers);
+            hint
+        });
+        crate::core::forward::plan_execution(protocol, hints)
     }
 
     #[instrument(skip(self, ctx))]

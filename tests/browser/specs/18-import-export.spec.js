@@ -92,7 +92,7 @@ test.describe('Import / Export flows', () => {
           'content-type': 'application/json',
           host: 'snippet.example.com',
           'proxy-connection': 'keep-alive',
-          'x-oproxy-session-id': 'internal',
+          'x-oproxy-admin-token': 'internal',
         },
         body: '{"token":"secret-token","name":"dev"}',
         host: 'snippet.example.com',
@@ -117,26 +117,30 @@ test.describe('Import / Export flows', () => {
     await page.evaluate(code => { new Function(code); }, fetchCode);
     expect(fetchCode).toContain('[redacted]');
     expect(fetchCode).not.toContain('secret-token');
-    expect(fetchCode).not.toContain('x-oproxy-session-id');
+    expect(fetchCode).not.toContain('x-oproxy-admin-token');
     expect(fetchCode).not.toContain('proxy-connection');
     expect(fetchCode).not.toContain('host:');
 
     const rawFetchCode = await (await request.get('/api/sessions/snippet-export-sess/export?format=fetch&raw=true')).text();
     await page.evaluate(code => { new Function(code); }, rawFetchCode);
     expect(rawFetchCode).toContain('secret-token');
-    expect(rawFetchCode).not.toContain('x-oproxy-session-id');
+    expect(rawFetchCode).not.toContain('x-oproxy-admin-token');
 
     const pythonCode = await (await request.get('/api/sessions/snippet-export-sess/export?format=python')).text();
     expect(pythonCode).toContain('requests.request("POST"');
     expect(pythonCode).toContain('[redacted]');
     expect(pythonCode).not.toContain('secret-token');
-    expect(pythonCode).not.toContain('x-oproxy-session-id');
+    expect(pythonCode).not.toContain('x-oproxy-admin-token');
+
+    const rawPythonCode = await (await request.get('/api/sessions/snippet-export-sess/export?format=python&raw=true')).text();
+    expect(rawPythonCode).toContain('requests.request("POST"');
+    expect(rawPythonCode).toContain('secret-token');
 
     const curlCode = await (await request.get('/api/sessions/snippet-export-sess/export')).text();
     expect(curlCode).toContain("curl -X 'POST'");
     expect(curlCode).toContain('[redacted]');
     expect(curlCode).not.toContain('secret-token');
-    expect(curlCode).not.toContain('x-oproxy-session-id');
+    expect(curlCode).not.toContain('x-oproxy-admin-token');
 
   });
 
@@ -220,13 +224,13 @@ test.describe('Import / Export flows', () => {
         authorization: 'Bearer secret-token',
         cookie: 'sid=secret-cookie',
         'proxy-connection': 'keep-alive',
-        'x-oproxy-session-id': 'internal',
+        'x-oproxy-admin-token': 'internal',
       },
       requestBody: '{"password":"secret-password","name":"dev"}',
       responseHeaders: {
         'content-type': 'application/json',
         'set-cookie': 'sid=secret-cookie; Path=/',
-        'x-oproxy-trace': 'internal',
+        'x-oproxy-admin-token': 'internal',
       },
       responseBody: '{"echo":"secret-password","status":"ok"}',
     }), false);
@@ -237,7 +241,7 @@ test.describe('Import / Export flows', () => {
     expect(redactedText).not.toContain('secret-token');
     expect(redactedText).not.toContain('secret-cookie');
     expect(redactedText).not.toContain('secret-password');
-    expect(redactedText).not.toContain('x-oproxy-session-id');
+    expect(redactedText).not.toContain('x-oproxy-admin-token');
     expect(redactedText).not.toContain('proxy-connection');
 
     const rawHar = await (await request.get(`/admin/sessions/export/har?raw=true&ids=${id}`)).json();
@@ -245,8 +249,7 @@ test.describe('Import / Export flows', () => {
     expect(rawText).toContain('secret-token');
     expect(rawText).toContain('secret-cookie');
     expect(rawText).toContain('secret-password');
-    expect(rawText).not.toContain('x-oproxy-session-id');
-    expect(rawText).not.toContain('x-oproxy-trace');
+    expect(rawText).not.toContain('x-oproxy-admin-token');
     expect(rawText).not.toContain('proxy-connection');
   });
 
@@ -261,7 +264,7 @@ test.describe('Import / Export flows', () => {
         'content-type': 'application/json',
         authorization: 'Bearer curl-secret',
         'x-custom': 'visible',
-        'x-oproxy-session-id': 'internal',
+        'x-oproxy-admin-token': 'internal',
       },
       requestBody: '{"token":"curl-secret","name":"Dev User"}',
     }), false);
@@ -269,11 +272,11 @@ test.describe('Import / Export flows', () => {
     const redactedCurl = await (await request.get(`/api/sessions/${id}/export?format=curl`)).text();
     expect(redactedCurl).toContain('[redacted]');
     expect(redactedCurl).not.toContain('curl-secret');
-    expect(redactedCurl).not.toContain('x-oproxy-session-id');
+    expect(redactedCurl).not.toContain('x-oproxy-admin-token');
 
     const rawCurl = await (await request.get(`/api/sessions/${id}/export?format=curl&raw=true`)).text();
     expect(rawCurl).toContain('curl-secret');
-    expect(rawCurl).not.toContain('x-oproxy-session-id');
+    expect(rawCurl).not.toContain('x-oproxy-admin-token');
 
     const importRes = await request.post('/api/import/curl', { data: { curl: rawCurl } });
     expect(importRes.ok()).toBeTruthy();

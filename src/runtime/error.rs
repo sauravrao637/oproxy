@@ -1,5 +1,5 @@
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum StartupError {
+pub enum StartupError {
     #[error("Invalid bind address '{addr}': {source}")]
     InvalidAddr {
         addr: String,

@@ -1,13 +1,12 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::watch;
-use tokio::time::timeout;
 
+use crate::core::forward::MAX_HTTP2_HEADER_BYTES;
 use crate::transport::TransportContext;
-use crate::transport::http::DownstreamPeer;
-use crate::transport::lifecycle::drive_connection;
+use crate::transport::http::{DownstreamPeer, http_server};
+use crate::transport::lifecycle::{complete_handshake, drive_connection};
 use crate::transport::slots::ConnectionSlot;
 use crate::transport::websocket::{handle_websocket, is_websocket_upgrade};
 
@@ -68,8 +67,7 @@ pub async fn mitm_intercept<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let handshake_timeout = client.transport.handshake_timeout;
-    let tls_stream = accept_mitm_tls(io, &hostname, &ca, handshake_timeout).await?;
+    let tls_stream = accept_mitm_tls(io, &hostname, &ca, &client).await?;
     let http2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
     tracing::debug!(host = %hostname, http2, "MITM TLS established");
     serve_intercepted_http(tls_stream, format!("https://{authority}"), http2, client).await;
@@ -80,7 +78,7 @@ async fn accept_mitm_tls<IO>(
     io: IO,
     hostname: &str,
     ca: &crate::certs::CertificateAuthority,
-    handshake_timeout: Duration,
+    client: &InterceptedClient,
 ) -> Result<tokio_rustls::server::TlsStream<IO>, String>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -92,12 +90,15 @@ where
     let server_config = build_mitm_server_config(cert_der, key_der)
         .map_err(|error| format!("The certificate for {hostname} cannot be used: {error}"))?;
     let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
-    match timeout(handshake_timeout, acceptor.accept(io)).await {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(error)) => Err(format!(
+    let limit = client.transport.handshake_timeout;
+    let mut shutdown = client.shutdown.clone();
+    let handshake = acceptor.accept(io);
+    match complete_handshake(handshake, limit, client.slot.as_deref(), &mut shutdown).await {
+        Some(Ok(stream)) => Ok(stream),
+        Some(Err(error)) => Err(format!(
             "The client ended the TLS handshake ({error}). It may not trust the oproxy CA certificate."
         )),
-        Err(_) => Err("The client did not complete the TLS handshake in time.".to_string()),
+        None => Err("The client did not complete the TLS handshake in time.".to_string()),
     }
 }
 
@@ -160,11 +161,13 @@ pub async fn serve_intercepted_http<IO>(
     // know from ALPN that h2 was negotiated, use the h2-specific builder directly
     // so those clients get a proper h2 connection. Fall back to auto (with upgrade
     // support for WebSocket) for http/1.1 and unknown.
-    let executor = hyper_util::rt::TokioExecutor::new();
     let connection = async {
         let result = if http2 {
+            let executor = hyper_util::rt::TokioExecutor::new();
+            let mut server = hyper::server::conn::http2::Builder::new(executor);
+            server.max_header_list_size(MAX_HTTP2_HEADER_BYTES);
             drive_connection(
-                hyper::server::conn::http2::Builder::new(executor).serve_connection(io, svc),
+                server.serve_connection(io, svc),
                 |connection| connection.graceful_shutdown(),
                 connection_shutdown,
             )
@@ -172,8 +175,7 @@ pub async fn serve_intercepted_http<IO>(
             .map_err(Into::into)
         } else {
             drive_connection(
-                hyper_util::server::conn::auto::Builder::new(executor)
-                    .serve_connection_with_upgrades(io, svc),
+                http_server().serve_connection_with_upgrades(io, svc),
                 |connection| connection.graceful_shutdown(),
                 connection_shutdown,
             )
@@ -184,7 +186,9 @@ pub async fn serve_intercepted_http<IO>(
         }
     };
     match slot {
-        Some(slot) => slot.serve(connection).await,
+        Some(slot) => {
+            slot.serve(connection).await;
+        }
         None => connection.await,
     }
 }

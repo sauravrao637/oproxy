@@ -8,10 +8,11 @@
 //! in Vec order. If a `Block` or `Redirect` action fires it short-circuits the
 //! rest of the chain for that request.
 
+use crate::core::forward::BodyHint;
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
     HeaderMap, InterceptedResponse, Middleware, MiddlewareAction, RequestContext, ResponseContext,
-    append_header, full_body_if, header_value, path_of, remove_header, remove_query_param,
+    append_header, header_value, hint_for_rules, path_of, remove_header, remove_query_param,
     set_header, set_query_param, split_origin,
 };
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
@@ -241,14 +242,25 @@ impl Middleware for UnifiedRewriteMiddleware {
         "UnifiedRewriteMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
-        full_body_if(head, |target| match self.rules.try_read() {
-            Ok(rules) => rules
-                .iter()
-                .any(|rule| rule.enabled && rule.location.matches(target) && rule.changes_body()),
-            // They are being edited right now, so assume that one applies.
-            Err(_) => true,
-        })
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
+        // They are being edited right now, so assume that one applies.
+        let Ok(rules) = self.rules.try_read() else {
+            return BodyHint::FullBody;
+        };
+        let enabled = rules.iter().filter(|rule| rule.enabled);
+        hint_for_rules(
+            head,
+            enabled.map(|rule| {
+                let changes_request = rule.applies_to != AppliesTo::Response;
+                (&rule.location, changes_request && rule.changes_body())
+            }),
+        )
+    }
+
+    fn preview(&self, head: &mut RequestContext) {
+        if let Ok(rules) = self.rules.try_read() {
+            apply_to_request(&rules, head);
+        }
     }
 
     async fn wants_response_body(&self, head: &ResponseContext) -> bool {
@@ -262,21 +274,7 @@ impl Middleware for UnifiedRewriteMiddleware {
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
-        let rules = self.rules.read().await;
-        let target = MatchTarget::from_request(ctx);
-        for rule in rules.iter().filter(|r| r.enabled) {
-            if !matches!(rule.applies_to, AppliesTo::Response) && rule.location.matches(&target) {
-                ctx.push_flow(RequestFlowEvent::RuleMatched {
-                    rule_kind: FlowRuleKind::Rewrite,
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                });
-                if let Some(action) = apply_request_actions(rule, ctx) {
-                    return action;
-                }
-            }
-        }
-        MiddlewareAction::Continue
+        apply_to_request(&self.rules.read().await, ctx)
     }
 
     async fn on_response(&self, ctx: &mut ResponseContext) -> MiddlewareAction {
@@ -297,6 +295,23 @@ impl Middleware for UnifiedRewriteMiddleware {
 }
 
 // ── Request action application ────────────────────────────────────────────────
+
+fn apply_to_request(rules: &[RewriteRuleSet], ctx: &mut RequestContext) -> MiddlewareAction {
+    let target = MatchTarget::from_request(ctx);
+    for rule in rules.iter().filter(|r| r.enabled) {
+        if !matches!(rule.applies_to, AppliesTo::Response) && rule.location.matches(&target) {
+            ctx.push_flow(RequestFlowEvent::RuleMatched {
+                rule_kind: FlowRuleKind::Rewrite,
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+            });
+            if let Some(action) = apply_request_actions(rule, ctx) {
+                return action;
+            }
+        }
+    }
+    MiddlewareAction::Continue
+}
 
 /// Apply all actions in a rule to the request context.
 /// Returns `Some(StopAndReturn)` if a short-circuit action fires; otherwise `None`.
@@ -354,8 +369,9 @@ fn apply_request_actions(
                 pattern,
                 replacement,
             } => {
-                if let Some(new_body) =
-                    pattern.replace_in_body(&ctx.body, &ctx.headers, replacement)
+                if ctx.shows_body()
+                    && let Some(new_body) =
+                        pattern.replace_in_body(&ctx.body, &ctx.headers, replacement)
                 {
                     ctx.body = new_body;
                     remove_header(&mut ctx.headers, "content-length");
@@ -451,8 +467,9 @@ fn apply_response_actions(rule: &RewriteRuleSet, ctx: &mut ResponseContext) {
                 pattern,
                 replacement,
             } => {
-                if let Some(new_body) =
-                    pattern.replace_in_body(&ctx.body, &ctx.headers, replacement)
+                if ctx.shows_body()
+                    && let Some(new_body) =
+                        pattern.replace_in_body(&ctx.body, &ctx.headers, replacement)
                 {
                     ctx.body = new_body;
                     remove_header(&mut ctx.headers, "content-length");
@@ -785,6 +802,22 @@ mod tests {
         mw.on_request(&mut ctx).await;
         assert_eq!(ctx.body_text(), "my REDACTED data");
         assert!(!ctx.headers.contains_key("content-length"));
+    }
+
+    #[tokio::test]
+    async fn replace_body_leaves_the_other_bytes_alone() {
+        let mw = UnifiedRewriteMiddleware::new(vec![rule_set(
+            Location::default(),
+            AppliesTo::Request,
+            vec![RewriteAction::ReplaceBody {
+                pattern: "old".into(),
+                replacement: "new".into(),
+            }],
+        )]);
+        let mut ctx = req("POST", "h", "/", "");
+        ctx.body = Bytes::from_static(b"\x00\xff\xfeold\x80\r\n\x00");
+        mw.on_request(&mut ctx).await;
+        assert_eq!(&ctx.body[..], b"\x00\xff\xfenew\x80\r\n\x00");
     }
 
     // ── Request rewrite tagging ───────────────────────────────────────────

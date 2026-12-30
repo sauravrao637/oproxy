@@ -1,5 +1,8 @@
+use crate::core::forward::BodyHint;
 use crate::middleware::matcher::{Location, MatchTarget};
-use crate::middleware::{InterceptedResponse, Middleware, MiddlewareAction, RequestContext};
+use crate::middleware::{
+    InterceptedResponse, Middleware, MiddlewareAction, RequestContext, hint_for_rules,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -82,13 +85,13 @@ impl Middleware for AccessControlMiddleware {
         "AccessControlMiddleware"
     }
 
-    fn body_hint(
-        &self,
-        _head: &crate::middleware::RequestContext,
-    ) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
+        // They are being edited right now, so assume that one applies.
+        let Ok(rules) = self.rules.try_read() else {
+            return BodyHint::FullBody;
+        };
+        let enabled = rules.iter().filter(|rule| rule.enabled);
+        hint_for_rules(head, enabled.map(|rule| (&rule.location, false)))
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

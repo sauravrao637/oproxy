@@ -641,18 +641,18 @@ function ActionRow({ action, onChange, onRemove }) {
       </select>
       {(action.type === 'set_header' || action.type === 'append_header') && <>
         <div style={{ flex: 1, minWidth: 60, position: 'relative' }}>
-          {inp({ value: action.name || '', onChange: e => set('name', e.target.value), placeholder: 'header-name', style: { width: '100%', boxSizing: 'border-box', ...(((action.name || '').toLowerCase().startsWith('x-oproxy-')) ? { borderColor: 'var(--c-warn, #f5a623)' } : {}) } })}
-          {((action.name || '').toLowerCase().startsWith('x-oproxy-')) && (
-            <span title="x-oproxy-* headers are reserved for internal use and will be stripped from requests and recordings." style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', color: 'var(--c-warn, #f5a623)', fontSize: 13, pointerEvents: 'none', userSelect: 'none' }}>⚠</span>
+          {inp({ value: action.name || '', onChange: e => set('name', e.target.value), placeholder: 'header-name', style: { width: '100%', boxSizing: 'border-box', ...(((action.name || '').toLowerCase() === 'x-oproxy-admin-token') ? { borderColor: 'var(--c-warn, #f5a623)' } : {}) } })}
+          {((action.name || '').toLowerCase() === 'x-oproxy-admin-token') && (
+            <span title="This header carries the admin token of oproxy, so it is never sent on or recorded." style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', color: 'var(--c-warn, #f5a623)', fontSize: 13, pointerEvents: 'none', userSelect: 'none' }}>⚠</span>
           )}
         </div>
         {inp({ value: action.value || '', onChange: e => set('value', e.target.value), placeholder: 'value' })}
       </>}
       {action.type === 'remove_header' && <>
         <div style={{ flex: 1, minWidth: 60, position: 'relative' }}>
-          {inp({ value: action.name || '', onChange: e => set('name', e.target.value), placeholder: 'header-name', style: { width: '100%', boxSizing: 'border-box', ...(((action.name || '').toLowerCase().startsWith('x-oproxy-')) ? { borderColor: 'var(--c-warn, #f5a623)' } : {}) } })}
-          {((action.name || '').toLowerCase().startsWith('x-oproxy-')) && (
-            <span title="x-oproxy-* headers are reserved for internal use and will be stripped from requests and recordings." style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', color: 'var(--c-warn, #f5a623)', fontSize: 13, pointerEvents: 'none', userSelect: 'none' }}>⚠</span>
+          {inp({ value: action.name || '', onChange: e => set('name', e.target.value), placeholder: 'header-name', style: { width: '100%', boxSizing: 'border-box', ...(((action.name || '').toLowerCase() === 'x-oproxy-admin-token') ? { borderColor: 'var(--c-warn, #f5a623)' } : {}) } })}
+          {((action.name || '').toLowerCase() === 'x-oproxy-admin-token') && (
+            <span title="This header carries the admin token of oproxy, so it is never sent on or recorded." style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', color: 'var(--c-warn, #f5a623)', fontSize: 13, pointerEvents: 'none', userSelect: 'none' }}>⚠</span>
           )}
         </div>
       </>}
@@ -1182,7 +1182,7 @@ function MapLocalTab({ rules, onReload, editTarget, setEditTarget, showDisabled 
     } catch (e) { notifyError(e.message || e); }
   };
 
-  const fields = [{ key: 'file_path', label: 'Local path', type: 'file', placeholder: 'users.json or /absolute/path/or/dir', hint: 'Upload or paste to store a fixture in storage/map-local/, or type any path. A file is returned for every matching request; a directory maps the request path to a file inside it.' }];
+  const fields = [{ key: 'file_path', label: 'Local path', type: 'file', placeholder: 'users.json or /absolute/path/or/dir', hint: 'Upload or paste to store a fixture in storage/map-local/, or type any path. A file is returned for every matching request; a directory maps the whole request path to a file inside it, and answers 502 if there is none.' }];
 
   return (
     <>

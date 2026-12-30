@@ -189,6 +189,10 @@ mod tests {
         }
         assert!(Search::parse("(", true).is_err());
 
+        ex.note = Some("Ask Mia".into());
+        assert!(finds(&ex, "mia", false));
+        assert!(!finds(&ex, "tom", false));
+
         ex.response = None;
         assert!(finds(&ex, "status:pending", false));
         assert!(!finds(&ex, "status:4xx", false));

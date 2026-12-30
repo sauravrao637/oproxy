@@ -38,7 +38,9 @@ If CA material changes, remove the old CA from trust stores and install the new 
 
 Default built-in bind host is `127.0.0.1`, and `allow_remote_admin` defaults to `false`.
 
-Binding to `0.0.0.0` exposes the proxy listener to the network. With `allow_remote_admin=false`, ordinary LAN Host headers are treated as proxy traffic rather than management traffic.
+Binding to `0.0.0.0` exposes the proxy listener to the network. With `allow_remote_admin=false`, ordinary LAN Host headers are treated as proxy traffic rather than management traffic. Tunnels do not get around this: `CONNECT` and SOCKS5 clients on other machines are refused when the connection would reach oproxy as a local one.
+
+Everyone who can reach the listener can still use the proxy, also to reach other services on this machine. Set a token as well: it protects the admin API whatever the network looks like.
 
 If you intentionally enable remote admin:
 
@@ -103,7 +105,7 @@ For each message, a script may run for 500 ms and use 64 MB of memory, plus room
 
 `log(...)` and `print(...)` write to the output below the script in the UI, where its errors show up with their line. It keeps the last 200 lines of each script, in memory only. `GET /admin/scripts/{id}/output` returns them.
 
-Bodies reach scripts as Lua strings holding the exact bytes, so binary traffic is safe to inspect and passes through unchanged.
+Bodies reach scripts as Lua strings holding the exact bytes, so binary traffic is safe to inspect and passes through unchanged. A body that is too large to hold, or a live stream, is `nil`.
 
 ## Webhooks
 

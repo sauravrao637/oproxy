@@ -11,7 +11,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use crate::core::forward::encode_grpc_frame;
+use crate::core::forward::{BodyHint, encode_grpc_frame};
 use crate::middleware::plugins::breakpoints::{
     BreakpointContext, BreakpointManager, BreakpointResolution, BreakpointTier,
 };
@@ -222,13 +222,13 @@ impl Middleware for GrpcInspectorMiddleware {
         "GrpcInspectorMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
         if Self::is_grpc(head) {
-            crate::core::forward::BodyHint::StreamingInspect {
+            BodyHint::StreamingInspect {
                 granularity: crate::core::forward::Granularity::Messages,
             }
         } else {
-            crate::core::forward::BodyHint::FullBody
+            BodyHint::PASSING
         }
     }
 
@@ -246,6 +246,7 @@ impl Middleware for GrpcInspectorMiddleware {
             breakpoint_manager: self.breakpoint_manager.clone(),
             session_id,
             request: req.clone(),
+            length_is_fixed: false,
             response_head: None,
             sent: MessageStream::default(),
             received: MessageStream::default(),
@@ -311,6 +312,9 @@ struct GrpcStreamObserver {
     breakpoint_manager: Arc<BreakpointManager>,
     session_id: String,
     request: RequestContext,
+    /// The server knows how long the request is, so a new rule has to wait for the
+    /// next call.
+    length_is_fixed: bool,
     response_head: Option<ResponseContext>,
     sent: MessageStream,
     received: MessageStream,
@@ -322,11 +326,22 @@ impl BodyObserver for GrpcStreamObserver {
         self.handle_frames("request", chunk).await
     }
 
+    async fn may_resize_request(&mut self) -> bool {
+        let may_resize = self.breakpoint_manager.has_frame_rules().await;
+        self.length_is_fixed = !may_resize && self.request.headers.contains_key("content-length");
+        may_resize
+    }
+
     async fn on_response_head(&mut self, res: &ResponseContext, _start: std::time::Instant) {
         self.response_head = Some(res.clone());
     }
 
     async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
+        // A gateway may answer a call with an error page, which has no messages.
+        let head = self.response_head.as_ref();
+        if head.is_some_and(|head| !is_grpc(&head.headers)) {
+            return Some(chunk);
+        }
         self.handle_frames("response", chunk).await
     }
 
@@ -341,7 +356,8 @@ impl BodyObserver for GrpcStreamObserver {
 
 impl GrpcStreamObserver {
     async fn handle_frames(&mut self, direction: &str, chunk: Bytes) -> Option<Bytes> {
-        let hold = self.breakpoint_manager.has_frame_rules().await;
+        let is_fixed = direction == "request" && self.length_is_fixed;
+        let hold = !is_fixed && self.breakpoint_manager.has_frame_rules().await;
         let stream = if direction == "request" {
             &mut self.sent
         } else {
@@ -817,6 +833,7 @@ mod tests {
     fn empty_res() -> crate::middleware::ResponseContext {
         crate::middleware::ResponseContext {
             status: 200,
+            headers: grpc_ctx("/").headers,
             ..Default::default()
         }
     }
@@ -1038,7 +1055,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn body_hint_is_streaming_for_grpc_non_grpc_stays_full() {
+    async fn only_grpc_is_watched_by_message() {
         use crate::core::forward::{BodyHint, Granularity};
         let sm = make_sm();
         let mw = make_mw(sm.clone());
@@ -1050,6 +1067,6 @@ mod tests {
             }
         );
         let non_grpc = make_ctx("application/json", "/api");
-        assert_eq!(mw.body_hint(&non_grpc), BodyHint::FullBody);
+        assert_eq!(mw.body_hint(&non_grpc), BodyHint::PASSING);
     }
 }

@@ -1,7 +1,7 @@
-use crate::core::forward::BodyMode;
+use crate::core::forward::{BodyHint, BodyMode};
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
-    Middleware, MiddlewareAction, RequestContext, ResponseContext, full_body_if,
+    Middleware, MiddlewareAction, RequestContext, ResponseContext, hint_for_rules,
 };
 use crate::session::{
     FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent, SessionEvent, SharedSessionManager,
@@ -413,9 +413,22 @@ impl Middleware for BreakpointMiddleware {
         "BreakpointMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
-        // Calls are held message by message, or by their headers alone.
-        full_body_if(head, |_| false)
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
+        // They are being edited right now, so assume that one applies.
+        let Ok(rules) = self.manager.rules.try_read() else {
+            return BodyHint::FullBody;
+        };
+        // Other tiers hold a head, or one message at a time.
+        let body = BreakpointTier::Body;
+        let has_body = body.is_compatible_with_target(&MatchTarget::from_request(head));
+        let enabled = rules.iter().filter(|rule| rule.enabled);
+        hint_for_rules(
+            head,
+            enabled.map(|rule| {
+                let holds_request = rule.bp_type == BreakpointType::Request && rule.tier == body;
+                (&rule.location, holds_request && has_body)
+            }),
+        )
     }
 
     async fn wants_response_body(&self, head: &ResponseContext) -> bool {
@@ -1051,13 +1064,16 @@ mod tests {
     async fn pending_queue_contains_context_until_resolved() {
         let manager = Arc::new(BreakpointManager::new());
         manager.add_rule(req_rule(r"/hold", true)).await;
-        let mw = BreakpointMiddleware::new(manager.clone(), session_manager_for_tests());
+        let sessions = session_manager_for_tests();
+        let mw = BreakpointMiddleware::new(manager.clone(), sessions.clone());
         let mut ctx = req("/hold", "payload");
 
         let task = tokio::spawn(async move { mw.on_request(&mut ctx).await });
 
         let (pending_id, held) = manager.next_held().await;
         assert!(matches!(held, BreakpointContext::Request(request) if request.uri == "/hold"));
+        sessions.flush().await;
+        assert!(sessions.get_all_sessions()[0].paused_at.is_some());
 
         manager
             .resolve_breakpoint(&pending_id, BreakpointResolution::Continue)

@@ -1,6 +1,6 @@
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -171,6 +171,9 @@ impl CertificateAuthority {
         let mut params = CertificateParams::new(vec![domain.to_string()])?;
         // Strict clients, such as Python 3.13+, need this and the root's key usage.
         params.use_authority_key_identifier_extension = true;
+        // Apple's systems refuse servers without the second one.
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.distinguished_name = DistinguishedName::new();
         params.distinguished_name.push(DnType::CommonName, domain);
 
@@ -302,15 +305,19 @@ mod tests {
 
     #[tokio::test]
     async fn certificates_have_what_strict_clients_require() {
-        /// The DER encodings of object identifiers 2.5.29.35 and 2.5.29.15.
+        /// The DER encodings of object identifiers 2.5.29.35, 2.5.29.15 and
+        /// 1.3.6.1.5.5.7.3.1.
         const AUTHORITY_KEY_IDENTIFIER: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x23];
         const KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0f];
-        let has = |der: &[u8], extension: &[u8]| der.windows(5).any(|part| part == extension);
+        const SERVER_AUTH: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+        let has = |der: &[u8], id: &[u8]| der.windows(id.len()).any(|part| part == id);
 
         let dir = temp_ca_dir();
         let ca = CertificateAuthority::new(&dir).await.unwrap();
         let (leaf, _) = ca.get_certificate_for_domain("strict.test").await.unwrap();
-        assert!(has(&leaf, AUTHORITY_KEY_IDENTIFIER));
+        for id in [AUTHORITY_KEY_IDENTIFIER, KEY_USAGE, SERVER_AUTH] {
+            assert!(has(&leaf, id), "{id:02x?}");
+        }
         let root = CertificateAuthority::root_params()
             .self_signed(&ca.root_key)
             .unwrap();

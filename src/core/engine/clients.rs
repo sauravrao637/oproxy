@@ -1,6 +1,7 @@
 //! The HTTP clients that connect to upstream servers.
 
 use super::{certified_for, insecure_upstream_enabled};
+use crate::core::forward::{MAX_HTTP1_HEADERS, MAX_HTTP2_HEADER_BYTES};
 use reqwest::{Client, ClientBuilder, redirect::Policy};
 use std::{borrow::Cow, collections::HashMap, net::IpAddr, time::Duration};
 
@@ -11,13 +12,13 @@ pub(crate) struct ClientSet {
     /// Waits as long as the client does. For proxied requests, such as large
     /// downloads and event streams.
     pub(crate) streaming: Client,
-    /// Speaks HTTP/1.1 alone, which WebSockets start with.
-    pub(crate) upgrading: Client,
+    /// Speaks HTTP/1.1 alone, and waits as long. WebSockets start with it.
+    pub(crate) http1: Client,
 }
 
 /// Settings that stay the same while oproxy runs.
 pub(super) struct ClientSettings {
-    pub(super) timeout: Duration,
+    pub(super) timeout: Option<Duration>,
     pub(super) max_idle_per_host: usize,
     pub(super) idle_timeout: Duration,
 }
@@ -45,6 +46,10 @@ impl UpstreamClients {
     pub(super) fn set_upstream_proxy(&mut self, upstream_proxy: Option<String>) {
         self.has_upstream_proxy = upstream_proxy.is_some();
         self.default = build(&self.settings, Route::Usual { upstream_proxy });
+    }
+
+    pub(super) fn timeout(&self) -> Option<Duration> {
+        self.settings.timeout
     }
 
     pub(super) fn uses_upstream_proxy(&self) -> bool {
@@ -88,11 +93,16 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
             .pool_max_idle_per_host(settings.max_idle_per_host)
             .pool_idle_timeout(settings.idle_timeout)
             .redirect(Policy::none())
+            .http1_max_headers(MAX_HTTP1_HEADERS)
+            .http2_max_header_list_size(MAX_HTTP2_HEADER_BYTES)
             .danger_accept_invalid_certs(insecure)
             .no_gzip()
             .no_deflate()
             .no_brotli()
             .no_zstd();
+        // Else a server may leave a connection or an upload unread for 30 seconds only.
+        #[cfg(target_os = "linux")]
+        let builder = builder.tcp_user_timeout(None);
         match &route {
             Route::Usual { upstream_proxy } => {
                 let Some(proxy) = upstream_proxy else {
@@ -128,10 +138,14 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
             }
         }
     };
+    let mut timed = builder(&["h2", "http/1.1"]);
+    if let Some(limit) = settings.timeout {
+        timed = timed.timeout(limit);
+    }
     ClientSet {
-        timed: finish(builder(&["h2", "http/1.1"]).timeout(settings.timeout)),
+        timed: finish(timed),
         streaming: finish(builder(&["h2", "http/1.1"])),
-        upgrading: finish(builder(&["http/1.1"]).http1_only()),
+        http1: finish(builder(&["http/1.1"]).http1_only()),
     }
 }
 

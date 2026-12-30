@@ -23,10 +23,10 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
-use tokio::time::timeout;
 use tracing::debug;
 
 use crate::transport::TransportContext;
+use crate::transport::lifecycle::complete_handshake;
 use crate::transport::slots::ConnectionSlot;
 use crate::transport::tls::InterceptedClient;
 use crate::transport::tunnel::{ClientStream, Tunnel, TunnelTarget, Via};
@@ -51,7 +51,9 @@ impl ProxySocks5Service {
         slot: ConnectionSlot,
         shutdown: watch::Receiver<bool>,
     ) {
-        let Some(target) = self.accept_target(&mut stream).await else {
+        let mut stopped = shutdown.clone();
+        let accepted = self.accept_target(&mut stream, &slot, &mut stopped);
+        let Some(target) = accepted.await else {
             return;
         };
         let opened = Tunnel::open(self.context.clone(), target, peer, shutdown.clone()).await;
@@ -63,8 +65,10 @@ impl ProxySocks5Service {
                 _ => REFUSED,
             },
         };
-        let replied = timeout(self.context.handshake_timeout, reply(&mut stream, code)).await;
-        let (Ok(tunnel), Ok(Ok(()))) = (opened, replied) else {
+        let limit = self.context.handshake_timeout;
+        let replying = reply(&mut stream, code);
+        let replied = complete_handshake(replying, limit, Some(&slot), &mut stopped).await;
+        let (Ok(tunnel), Some(Ok(()))) = (opened, replied) else {
             return;
         };
         let client = InterceptedClient {
@@ -76,15 +80,21 @@ impl ProxySocks5Service {
         tunnel.serve(stream, client).await;
     }
 
-    async fn accept_target(&self, stream: &mut impl ClientStream) -> Option<TunnelTarget> {
-        match timeout(self.context.handshake_timeout, handshake(stream)).await {
-            Ok(Ok(target)) => Some(target),
-            Ok(Err(e)) => {
+    async fn accept_target(
+        &self,
+        stream: &mut impl ClientStream,
+        slot: &ConnectionSlot,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Option<TunnelTarget> {
+        let limit = self.context.handshake_timeout;
+        match complete_handshake(handshake(stream), limit, Some(slot), shutdown).await {
+            Some(Ok(target)) => Some(target),
+            Some(Err(e)) => {
                 tracing::debug!(error=%e, "SOCKS5 handshake failed");
                 None
             }
-            Err(_) => {
-                tracing::debug!("SOCKS5 handshake timed out");
+            None => {
+                tracing::debug!("SOCKS5 handshake not completed");
                 None
             }
         }
@@ -221,6 +231,17 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    async fn assert_no_target(service: &ProxySocks5Service, stream: &mut TcpStream) {
+        let slot = crate::transport::slots::ConnectionSlots::new(1)
+            .take()
+            .await
+            .unwrap();
+        let (_running, mut shutdown) = watch::channel(false);
+        let accepted = service.accept_target(stream, &slot, &mut shutdown);
+        assert!(accepted.await.is_none());
+    }
 
     fn test_service() -> ProxySocks5Service {
         ProxySocks5Service {
@@ -403,7 +424,7 @@ mod tests {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let service = test_service();
                     let server = tokio::spawn(async move {
-                        assert!(service.accept_target(&mut stream).await.is_none());
+                        assert_no_target(&service, &mut stream).await;
                     });
                     let mut partial = packet[..split].to_vec();
                     if partial.len() > 4 {
@@ -433,10 +454,10 @@ mod tests {
                 .unwrap();
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut service = test_service();
-            service.context.handshake_timeout = Duration::from_millis(150);
+            service.context.handshake_timeout = Some(Duration::from_millis(150));
             let started = tokio::time::Instant::now();
             let mut server = tokio::spawn(async move {
-                assert!(service.accept_target(&mut stream).await.is_none());
+                assert_no_target(&service, &mut stream).await;
             });
             // An incomplete maximum-length domain keeps every fragment valid.
             client.write_all(&[5, 1, 0, 5, 3, 0, 3, 255]).await.unwrap();

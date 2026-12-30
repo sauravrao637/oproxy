@@ -168,7 +168,7 @@ fn should_skip_replay_header(header: &str) -> bool {
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
-    ) || header.starts_with("x-oproxy-")
+    ) || header == crate::security::ADMIN_TOKEN_HEADER
 }
 
 fn js_string(value: &str) -> String {
@@ -278,7 +278,7 @@ mod tests {
             vec![
                 ("host", "example.com"),
                 ("proxy-connection", "Keep-Alive"),
-                ("x-oproxy-session-id", "sid"),
+                ("x-oproxy-admin-token", "secret"),
                 ("connection", "close"),
                 ("x-custom", "yes"),
             ],
@@ -287,7 +287,7 @@ mod tests {
         let out = export_as_curl(&ex);
         assert!(!out.contains("host:"));
         assert!(!out.contains("proxy-connection"));
-        assert!(!out.contains("x-oproxy-session-id"));
+        assert!(!out.contains("x-oproxy-admin-token"));
         assert!(!out.contains("connection:"));
         assert!(out.contains("x-custom"));
     }

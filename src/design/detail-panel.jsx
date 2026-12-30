@@ -73,10 +73,14 @@ function syntaxJson(value, indent = 0) {
   return <span>{String(value)}</span>;
 }
 
+// Browsers paint nothing of a line that is a few million characters long.
+const LONGEST_LINE = 1_000_000;
+
 function CodeBlock({ title, lang, content }) {
   const isObj = content && typeof content === 'object';
   const text = isObj ? JSON.stringify(content, null, 2) : (content || '');
   const lines = text.split('\n');
+  const wraps = !isObj && lines.some(line => line.length > LONGEST_LINE);
   const copy = () => copyText(text);
   const download = () => downloadText(text, `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'body'}.txt`, lang || 'text/plain');
   return (
@@ -92,10 +96,12 @@ function CodeBlock({ title, lang, content }) {
           <button className="copy-btn" onClick={download} aria-label={`Download ${title}`}><Icon name="download" size={11} stroke={1.8} /></button>
         </div>
       </div>
-      <div className="code-body">
-        <div className="ln">
-          {lines.map((_, i) => <div key={i}>{i + 1}</div>)}
-        </div>
+      <div className={wraps ? 'code-body wraps' : 'code-body'}>
+        {!wraps && (
+          <div className="ln">
+            {lines.map((_, i) => <div key={i}>{i + 1}</div>)}
+          </div>
+        )}
         <div className="src">
           {isObj ? syntaxJson(content) : text}
         </div>
@@ -369,14 +375,26 @@ function HeadersTab({ s, raw, view }) {
   );
 }
 
-// Streamed exchanges may contain only a capped body copy. Use the `streamed`
-// tag to distinguish incomplete capture from a genuinely empty body.
-function NotCapturedNotice({ sizeBytes }) {
+// `side` is "request" or "response".
+function BodyNotice({ s, side }) {
+  const cut = s.tags.includes(`${side}-cut`);
+  const skipped = s.tags.includes(side === 'request' ? 'request-rules-skipped' : 'body-rules-skipped');
+  const size = side === 'request' ? s.reqSize : s.resSize;
+  if (!cut && !skipped) return null;
   return (
-    <span className="mute">
-      body not captured (streamed past the proxy{sizeBytes ? ` — ${fmtBytes(sizeBytes)} transferred` : ''})
-    </span>
+    <div className="mute" style={{ padding: '6px 14px 0' }}>
+      {cut && <div>only the beginning is shown: all {fmtBytes(size)} were passed on, but max_body_bytes limits what is kept</div>}
+      {skipped && (
+        <div style={{ color: 'var(--c-4xx)' }}>
+          rules, scripts and breakpoints could not change this body: it is a live stream, larger than max_body_bytes, or broke off
+        </div>
+      )}
+    </div>
   );
+}
+
+function NoBody({ size, children }) {
+  return <span className="mute">{size ? `body not saved with this session (${fmtBytes(size)} reported)` : children}</span>;
 }
 
 function DownloadBody({ capture }) {
@@ -387,12 +405,16 @@ function DownloadBody({ capture }) {
   );
 }
 
-function BinaryBody({ label, size, capture, raw, streamed }) {
+function BinaryBody({ s, side, raw }) {
+  const isRequest = side === 'request';
+  const label = isRequest ? 'Request Body' : 'Response Body';
+  const size = isRequest ? s.reqSize : s.resSize;
+  const capture = isRequest ? s.reqCapture : s.resCapture;
   return (
     <div className="section">
       <h4>{label} <span className="meta">{fmtBytes(size)} &middot; binary/base64</span></h4>
       <div className="sec-body">
-        {streamed && <p className="mute">streamed past the proxy &mdash; body shown may be truncated at the configured capture limit, not the full transfer</p>}
+        <BodyNotice s={s} side={side} />
         {raw ? (
           <>
             <p><DownloadBody capture={capture} /></p>
@@ -412,18 +434,16 @@ function bodyMime(headers) {
 
 function RequestTab({ s, raw, view }) {
   if (s.reqBodyEncoding) {
-    return <BinaryBody label="Request Body" size={s.reqSize} capture={s.reqCapture} raw={raw} streamed={s.tags.includes('streamed')} />;
+    return <BinaryBody s={s} side="request" raw={raw} />;
   }
   const body = raw ? (s.reqBodyRaw || s.reqBody) : s.reqBody;
   if (!body) {
-    if (s.tags.includes('streamed') && (s.reqSize > 0 || !['GET', 'HEAD'].includes(s.method))) {
-      return <div style={{ padding: 14 }}><NotCapturedNotice sizeBytes={s.reqSize} /></div>;
-    }
-    return <div className="mute" style={{ padding: 14 }}>(no request body)</div>;
+    return <div style={{ padding: 14 }}><NoBody size={s.reqSize}>(no request body)</NoBody></div>;
   }
   const lang = bodyMime(s.reqHeadersRaw);
   return (
     <>
+      <BodyNotice s={s} side="request" />
       {view !== 'redacted' && s.reqCapture?.body_encoding && <p style={{ padding: '0 14px' }}><DownloadBody capture={s.reqCapture} /></p>}
       <CodeBlock title={view ? `Request Body (${view})` : 'Request Body'} lang={lang} content={body} />
     </>
@@ -433,35 +453,22 @@ function RequestTab({ s, raw, view }) {
 function ResponseTab({ s, raw, view }) {
   const body = raw ? (s.resBodyRaw || s.resBody) : s.resBody;
   if (s.resBodyEncoding) {
-    return <BinaryBody label="Response Body" size={s.resSize} capture={s.resCapture} raw={raw} streamed={s.tags.includes('streamed')} />;
+    return <BinaryBody s={s} side="response" raw={raw} />;
   }
   if (s.resSize === 0 || !body) {
-    const streamed = s.tags.includes('streamed');
     return (
       <div className="section">
         <h4>Response Body <span className="meta">{fmtBytes(s.resSize)}</span></h4>
         <div className="sec-body">
-          {streamed ? <NotCapturedNotice sizeBytes={s.resSize} /> : <span className="mute">
-            {s.resSize ? `body not saved with this session (${fmtBytes(s.resSize)} reported)` : '(empty body)'}
-          </span>}
+          <NoBody size={s.resSize}>(empty body)</NoBody>
         </div>
       </div>
     );
   }
   const lang = bodyMime(s.resHeadersRaw);
-  const streamedNotice = s.tags.includes('streamed') && (
-    <div className="mute" style={{ padding: '6px 14px 0' }}>
-      streamed past the proxy — body shown may be truncated at the configured capture limit, not the full transfer
-      {s.tags.includes('body-rules-skipped') && (
-        <div style={{ color: 'var(--c-4xx)' }}>
-          rules, scripts and breakpoints could not change this body: it is a live stream or larger than max_body_bytes
-        </div>
-      )}
-    </div>
-  );
   return (
     <>
-      {streamedNotice}
+      <BodyNotice s={s} side="response" />
       <CodeBlock title={view ? `Response Body (${view})` : 'Response Body'} lang={lang} content={body} />
     </>
   );

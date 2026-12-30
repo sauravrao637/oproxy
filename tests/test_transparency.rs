@@ -40,13 +40,13 @@ use tokio_rustls::TlsConnector;
 /// Requests and replies list this in `Connection`, so a proxy must drop it.
 const NAMED_BY_CONNECTION: &str = "x-this-hop";
 
-/// oproxy passes larger replies on as they arrive, without holding them.
-const STREAMED_ABOVE: usize = 1_000;
-/// oproxy does not hold larger bodies at all.
-const HELD_AT_MOST: usize = 20_000;
+/// oproxy keeps this much of a body to show it.
+const KEPT_AT_MOST: usize = 20_000;
 
 #[derive(Clone, Debug)]
 struct Exchange {
+    /// Names another server than the one that the request goes to.
+    host: Option<String>,
     request: Message,
     request_framing: Framing,
     reply: Message,
@@ -56,7 +56,7 @@ struct Exchange {
 /// The message as a proxy may pass it on. Everything else must stay the same.
 fn as_forwarded(mut message: Message) -> Message {
     // Some headers are about one connection, not about the message.
-    const PER_CONNECTION: [&str; 3] = ["connection", "proxy-connection", "transfer-encoding"];
+    const PER_CONNECTION: [&str; 2] = ["connection", "proxy-connection"];
     for (name, _) in &mut message.headers {
         name.make_ascii_lowercase();
     }
@@ -74,18 +74,11 @@ fn as_forwarded(mut message: Message) -> Message {
 
 /// Removes what oproxy may add to a message that did not have it.
 fn without_additions(mut proxied: Message, direct: &Message) -> Message {
-    let additions: [(&str, Option<&[u8]>); 2] = [
-        // oproxy knows how long a body is once it holds all of it.
-        ("content-length", None),
-        // A fault: reqwest cannot send a request without this header.
-        ("accept", Some(b"*/*")),
-    ];
-    for (name, expected) in additions {
-        if direct.header(name).is_none() {
-            proxied.headers.retain(|(known, value)| {
-                known != name || expected.is_some_and(|expected| value != expected)
-            });
-        }
+    // A fault: reqwest cannot send a request without this header.
+    if direct.header("accept").is_none() {
+        proxied
+            .headers
+            .retain(|(name, value)| name != "accept" || value != b"*/*");
     }
     proxied
 }
@@ -107,13 +100,21 @@ fn headers() -> impl Strategy<Value = Vec<(String, Vec<u8>)>> {
         "Vary",
         "Via",
         "X-Forwarded-For",
+        "X-Oproxy-Destination",
     ]);
     let name = prop_oneof![known.prop_map(str::to_string), "x-[a-zA-Z0-9_.!~-]{1,12}"];
     // Printable text, and the bytes above it that old servers send.
     let byte = prop_oneof![9 => 0x20..=0x7e_u8, 1 => 0x80..=0xff_u8];
-    let value = vec(byte, 0..40).prop_map(|value| value.trim_ascii().to_vec());
+    let value = |size| vec(byte.clone(), size).prop_map(|value| value.trim_ascii().to_vec());
+    let header = (
+        name,
+        prop_oneof![9 => value(0..40), 1 => value(1_000..9_000)],
+    );
+    let short = (header.0.clone(), value(0..40));
+    // HTTP libraries take 100 by default, and servers send more.
+    let headers = prop_oneof![9 => vec(header, 0..8), 1 => vec(short, 90..900)];
     let connection = option::weighted(0.2, Just(()));
-    (vec((name, value), 0..8), connection).prop_map(|(mut headers, connection)| {
+    (headers, connection).prop_map(|(mut headers, connection)| {
         if connection.is_some() {
             headers.extend([
                 ("Connection".into(), b"keep-alive, X-This-Hop".to_vec()),
@@ -128,9 +129,9 @@ fn headers() -> impl Strategy<Value = Vec<(String, Vec<u8>)>> {
 fn body() -> impl Strategy<Value = (Framing, Vec<u8>)> {
     let size = prop_oneof![
         Just(0),
-        1..STREAMED_ABOVE,
-        STREAMED_ABOVE..HELD_AT_MOST,
-        HELD_AT_MOST..3 * HELD_AT_MOST,
+        1..1_000_usize,
+        1_000..KEPT_AT_MOST,
+        KEPT_AT_MOST..3 * KEPT_AT_MOST,
     ];
     let content = (size, any::<u8>()).prop_map(|(size, seed)| {
         let bytes = (0..size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed));
@@ -153,20 +154,24 @@ fn request() -> impl Strategy<Value = (Message, Framing)> {
     // A fault: reqwest changes some targets, so these have no `'` in the query
     // and no part of the path that consists of dots.
     let target = r"(/([a-zA-Z0-9_~!$&'()*+,;=:@|-]([a-zA-Z0-9._~!$&'()*+,;=:@|-]|%[0-9A-F]{2}){0,8})?){1,4}(\?([a-zA-Z0-9._~!$&()*+,;=:@/?|-]|%[0-9A-F]{2}){0,20})?";
-    (method, target, headers(), body())
-        .prop_filter(
-            "oproxy answers 413 to a body without a length that it cannot hold",
-            |(.., (framing, body))| *framing == Framing::Length || body.len() <= HELD_AT_MOST,
-        )
-        .prop_map(|(method, target, headers, (framing, body))| {
+    let trailer = option::weighted(0.2, "[a-z0-9]{1,20}");
+    (method, target, headers(), body(), trailer).prop_map(
+        |(method, target, mut headers, (framing, body), trailer)| {
+            let mut trailers = Vec::new();
+            if let (Framing::Chunked(_), Some(value)) = (framing, trailer) {
+                headers.push(("Trailer".into(), b"X-Checksum".into()));
+                trailers.push(("x-checksum".into(), value.into()));
+            }
             let start = format!("{method} {target} HTTP/1.1");
             let message = Message {
                 start,
                 headers,
                 body,
+                trailers,
             };
             (message, framing)
-        })
+        },
+    )
 }
 
 fn reply() -> impl Strategy<Value = (Message, Framing)> {
@@ -185,15 +190,24 @@ fn reply() -> impl Strategy<Value = (Message, Framing)> {
         "text/event-stream",
         "text/html; charset=latin1",
     ]);
+    // Servers also send bodies that are not what the header says.
+    let encoding = select(vec![
+        ("gzip", true),
+        ("gzip", false),
+        ("br", false),
+        ("deflate, gzip", false),
+        ("unknown", false),
+    ]);
     (
         status,
         headers(),
         option::of(mime),
-        option::weighted(0.3, Just(())),
+        option::weighted(0.4, encoding),
+        option::weighted(0.1, Just(Framing::UntilClose)),
         body(),
     )
         .prop_map(
-            |(status, mut headers, mime, gzip, (mut framing, mut body))| {
+            |(status, mut headers, mime, encoding, until_close, (mut framing, mut body))| {
                 headers.push(("Date".into(), b"Tue, 29 Dec 2026 00:00:00 GMT".into()));
                 headers.extend(mime.map(|mime| ("Content-Type".into(), mime.into())));
                 if status.starts_with("204") || status.starts_with("304") {
@@ -201,26 +215,42 @@ fn reply() -> impl Strategy<Value = (Message, Framing)> {
                 } else if framing == Framing::None {
                     framing = Framing::Length;
                 }
-                if gzip.is_some() && !body.is_empty() {
-                    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-                    encoder.write_all(&body).unwrap();
-                    body = encoder.finish().unwrap();
-                    headers.push(("Content-Encoding".into(), b"gzip".into()));
+                if framing != Framing::None {
+                    framing = until_close.unwrap_or(framing);
                 }
-                let start = format!("HTTP/1.1 {status}");
+                if let Some((encoding, is_true)) = encoding
+                    && !body.is_empty()
+                {
+                    if is_true {
+                        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                        encoder.write_all(&body).unwrap();
+                        body = encoder.finish().unwrap();
+                    }
+                    headers.push(("Content-Encoding".into(), encoding.into()));
+                }
+                let version = if framing == Framing::UntilClose {
+                    "1.0"
+                } else {
+                    "1.1"
+                };
+                let start = format!("HTTP/{version} {status}");
                 let message = Message {
                     start,
                     headers,
                     body,
+                    trailers: Vec::new(),
                 };
                 (message, framing)
             },
         )
 }
 
-fn exchange() -> impl Strategy<Value = Exchange> {
-    (request(), reply()).prop_map(
-        |((request, request_framing), (reply, reply_framing))| Exchange {
+fn exchange(oproxy: &str) -> impl Strategy<Value = Exchange> {
+    let others = ["elsewhere.example", "elsewhere.example:81", oproxy].map(str::to_string);
+    let host = option::weighted(0.3, select(others.to_vec()));
+    (host, request(), reply()).prop_map(
+        |(host, (request, request_framing), (reply, reply_framing))| Exchange {
+            host,
             request,
             request_framing,
             reply,
@@ -273,12 +303,17 @@ impl Origin {
         while let Some(request) = Message::read(&mut stream, |_| false).await {
             let is_head = request.start.starts_with("HEAD ");
             let mut reply = reply.lock().unwrap().clone();
+            let is_last = reply.starts_with(b"HTTP/1.0 ");
             if is_head {
                 let end = reply.windows(4).position(|four| four == b"\r\n\r\n");
                 reply.truncate(end.unwrap() + 4);
             }
             *received.lock().unwrap() = Some(request);
             if stream.write_all(&reply).await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+            if is_last {
+                let _ = stream.shutdown().await;
                 return;
             }
         }
@@ -318,7 +353,8 @@ impl Client {
 
     async fn send(&self, exchange: &Exchange, route: &Route, server: &str) -> Message {
         let mut request = exchange.request.clone();
-        let host = ("Host".to_string(), server.as_bytes().to_vec());
+        let host = exchange.host.as_deref().unwrap_or(server);
+        let host = ("Host".to_string(), host.as_bytes().to_vec());
         request.headers.insert(0, host);
         let Route::Proxy(proxy) = route else {
             let stream = TcpStream::connect(server).await.unwrap();
@@ -375,7 +411,7 @@ fn assert_transparent(tls: bool) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (app, directory, plain, origin) = runtime.block_on(async {
         let settings = json!({
-            "max_body_bytes": HELD_AT_MOST, "stream_threshold_bytes": STREAMED_ABOVE,
+            "max_body_bytes": KEPT_AT_MOST,
         });
         let (app, directory) = Application::with_settings(settings).await;
         let origin = Origin::start(tls).await;
@@ -383,20 +419,21 @@ fn assert_transparent(tls: bool) {
     });
     let root = directory.join("certs/root.crt");
     let client = Client::new(tls.then_some(root.as_path()));
-    let route = Route::Proxy(app.base.trim_start_matches("http://").to_string());
+    let oproxy = app.base.trim_start_matches("http://");
+    let route = Route::Proxy(oproxy.to_string());
 
     let config = Config {
         failure_persistence: None,
         ..Config::default()
     };
-    let result = TestRunner::new(config).run(&exchange(), |exchange| {
+    let result = TestRunner::new(config).run(&exchange(oproxy), |exchange| {
         runtime.block_on(async {
             let direct = observe(&exchange, &client, &Route::Direct, &plain).await;
             let proxied = observe(&exchange, &client, &route, &origin).await;
             // The two servers differ only in their address.
             let direct = direct.map(|mut message| {
                 for (name, value) in &mut message.headers {
-                    if name == "host" {
+                    if name == "host" && exchange.host.is_none() {
                         *value = origin.address.as_bytes().to_vec();
                     }
                 }
@@ -406,11 +443,20 @@ fn assert_transparent(tls: bool) {
                     .retain(|(name, _)| !["keep-alive", NAMED_BY_CONNECTION].contains(&&name[..]));
                 message
             });
-            for (side, [direct, proxied]) in ["request", "reply"]
+            for (side, [mut direct, proxied]) in ["request", "reply"]
                 .into_iter()
                 .zip(std::iter::zip(direct, proxied).map(|(a, b)| [a, b]))
             {
-                let proxied = without_additions(proxied, &direct);
+                let mut proxied = without_additions(proxied, &direct);
+                let name = "transfer-encoding";
+                // Instead of hanging up, oproxy ends such a body with a last chunk.
+                let ends_by_chunk = exchange.reply_framing == Framing::UntilClose;
+                // Without a body, the header is optional.
+                let is_head = exchange.request.start.starts_with("HEAD ");
+                if side == "reply" && (ends_by_chunk || is_head) {
+                    direct.headers.retain(|(known, _)| known != name);
+                    proxied.headers.retain(|(known, _)| known != name);
+                }
                 prop_assert!(
                     direct == proxied,
                     "oproxy changed the {side}\n\ndirect: {direct:?}\n\nproxied: {proxied:?}"

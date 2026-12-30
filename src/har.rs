@@ -694,7 +694,7 @@ fn should_skip_har_header(header: &str) -> bool {
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
-    ) || header.starts_with("x-oproxy-")
+    ) || header == crate::security::ADMIN_TOKEN_HEADER
 }
 
 fn parse_query_string(uri: &str) -> Vec<HarNameValue> {
@@ -762,24 +762,9 @@ fn parse_cookies(s: &str) -> Vec<HarCookie> {
 }
 
 fn http_status_text(status: u16) -> String {
-    match status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        301 => "Moved Permanently",
-        302 => "Found",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        _ => "",
-    }
-    .to_string()
+    let status = axum::http::StatusCode::from_u16(status).ok();
+    let reason = status.and_then(|status| status.canonical_reason());
+    reason.unwrap_or_default().to_string()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1019,11 +1004,7 @@ mod tests {
         let mut ex = make_exchange("GET", "https://example.com/", 200, "ok", "");
         ex.request
             .headers
-            .insert("x-oproxy-session-id".to_string(), "sid".to_string());
-        ex.request.headers.insert(
-            "x-oproxy-destination".to_string(),
-            "https://example.com".to_string(),
-        );
+            .insert("x-oproxy-admin-token".to_string(), "secret".to_string());
         ex.request
             .headers
             .insert("proxy-connection".to_string(), "Keep-Alive".to_string());
@@ -1036,8 +1017,7 @@ mod tests {
         let har = exchanges_to_har(&map);
         let json = serde_json::to_string(&har).unwrap();
 
-        assert!(!json.contains("x-oproxy-session-id"));
-        assert!(!json.contains("x-oproxy-destination"));
+        assert!(!json.contains("x-oproxy-admin-token"));
         assert!(!json.contains("proxy-connection"));
         assert!(json.contains("x-custom"));
     }
@@ -1347,6 +1327,8 @@ mod tests {
         let error = serde_json::json!({"_error": "net::ERR_BLOCKED_BY_CLIENT"});
         let blocked = entry("https://ads.test/", 0, error);
         assert!(blocked.response.is_none());
+        // It took time, so there is something to show.
+        assert_eq!(blocked.metrics.unwrap().latency_ms, 5);
         let note = blocked.note.unwrap();
         assert!(note.contains("ERR_BLOCKED_BY_CLIENT"), "{note}");
     }

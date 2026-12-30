@@ -1,18 +1,25 @@
 //! Decides which server gets a request, and how to reach it.
 
 use super::{
-    Ended, InFlight, ProxyEngine,
+    Ended, InFlight, Patience, ProxyEngine,
     clients::ClientSet,
-    wire::{sanitize_forwarded_request_headers, target_url, upstream_headers, upstream_path},
+    wire::{
+        destination_origin, host_header, sanitize_forwarded_request_headers,
+        unknown_transfer_coding, upstream_headers, upstream_path,
+    },
 };
-use crate::middleware::{HeaderMap, RequestContext, plugins::dns_override::overridden};
+use crate::middleware::{
+    HeaderMap, RequestContext, plugins::dns_override::overridden, split_origin,
+};
 use crate::redaction::loggable_url;
 use crate::session::{FlowStage, FlowTargetSource, RequestFlowEvent};
 use axum::http::StatusCode;
 use std::net::IpAddr;
+use tokio::time::timeout_at;
 
 pub(crate) struct PreparedUpstream {
     pub(crate) url: String,
+    /// See [`needs_http1`](Self::needs_http1) about their `Host`.
     pub(crate) headers: reqwest::header::HeaderMap,
     pub(crate) method: reqwest::Method,
     pub(crate) instead: Option<Override>,
@@ -27,23 +34,27 @@ pub(crate) struct Override {
 
 impl PreparedUpstream {
     /// Sends the request to the server in its URL, whatever the settings say.
-    #[allow(
-        dead_code,
-        reason = "only the control plane, in the binary, sends these"
-    )]
     pub(crate) fn as_given(request: &RequestContext) -> Result<Self, Ended> {
         let method = parse_method(&request.method)
             .map_err(|(status, message)| Ended::with(status, message))?;
         let mut headers = request.headers.clone();
         sanitize_forwarded_request_headers(&mut headers);
-        headers.remove("content-length");
         headers.remove("proxy-authorization");
+        let headers = upstream_headers(&headers, &request.uri);
         Ok(Self {
             url: request.uri.clone(),
-            headers: headers.to_http(),
+            headers,
             method,
             instead: None,
         })
+    }
+
+    /// Whether only HTTP/1 can carry the `Host` of this request.
+    ///
+    /// HTTP/2 names the server once, in a field that the HTTP library fills from the
+    /// URL. Servers refuse a `Host` that says something else.
+    pub(super) fn needs_http1(&self) -> bool {
+        self.headers.contains_key(reqwest::header::HOST)
     }
 }
 
@@ -52,8 +63,18 @@ impl ProxyEngine {
     pub(crate) async fn prepare_upstream(
         &self,
         exchange: &mut InFlight,
+        patience: Patience,
     ) -> Result<PreparedUpstream, Ended> {
-        let resolved = self.resolve(&mut exchange.request).await;
+        let resolving = self.resolve(&mut exchange.request);
+        let resolved = match patience {
+            Patience::Unlimited => resolving.await,
+            Patience::Until(deadline) => {
+                timeout_at(deadline, resolving).await.unwrap_or_else(|_| {
+                    let message = "Proxy error: looking up the server took too long";
+                    Err((StatusCode::BAD_GATEWAY, message.into()))
+                })
+            }
+        };
         if let Some(guard) = &mut exchange.guard {
             guard.follow(&exchange.request);
         }
@@ -76,18 +97,30 @@ impl ProxyEngine {
         &self,
         request: &mut RequestContext,
     ) -> Result<PreparedUpstream, (StatusCode, String)> {
+        if let Some(coding) = unknown_transfer_coding(&request.headers) {
+            let message = format!("Bodies with the transfer coding {coding} are not supported");
+            return Err((StatusCode::NOT_IMPLEMENTED, message));
+        }
         let destination = request.destination.take();
         sanitize_forwarded_request_headers(&mut request.headers);
         let path = upstream_path(&request.uri);
-        let mut url = target_url(
-            destination.as_deref(),
-            &request.host,
-            &path,
-            &mut request.headers,
-        );
+        let (asked_for, _) = split_origin(&request.uri);
+        let origin = match destination.as_deref() {
+            Some(destination) => destination_origin(destination),
+            None => format!("http://{}", request.host),
+        };
+        // Clients may call a server by another name. One that a rule chose is called
+        // by its own.
+        let is_rerouted = destination.is_some() && origin != asked_for;
+        if is_rerouted && let Some(host) = host_header(&origin) {
+            request.headers.insert("host", host);
+        } else if !request.headers.contains_key("host") {
+            request.headers.insert("host", request.host.clone());
+        }
+        let mut url = format!("{origin}{path}");
         self.keep_proxy_credentials_private(&url, &mut request.headers)
             .await;
-        let mut headers = upstream_headers(&request.headers);
+        let mut headers = upstream_headers(&request.headers, &url);
         let bad_gateway = |message| (StatusCode::BAD_GATEWAY, message);
         let instead = self
             .apply_dns_override(&mut url, &mut headers)
@@ -107,7 +140,7 @@ impl ProxyEngine {
                 rule_name: None,
             });
         }
-        if self.is_self_proxy(&url, address) {
+        if self.leads_back(&url, address).await {
             if destination.is_none() && address.is_none() {
                 return Err((
                     StatusCode::NOT_FOUND,
@@ -154,8 +187,8 @@ impl ProxyEngine {
         if let Ok(mut parsed) = reqwest::Url::parse(url)
             && parsed.domain().is_none()
         {
-            if let Ok(host) = parsed.authority().parse() {
-                headers.insert(reqwest::header::HOST, host);
+            if let Some(Ok(host)) = host_header(url).map(|host| host.parse()) {
+                headers.entry(reqwest::header::HOST).or_insert(host);
             }
             if parsed.set_ip_host(address).is_ok() {
                 *url = parsed.into();
@@ -193,51 +226,21 @@ impl ProxyEngine {
         }
     }
 
-    /// Whether a URL leads back to oproxy.
-    pub(crate) fn is_self_proxy(&self, target_url: &str, address: Option<IpAddr>) -> bool {
-        let Ok(url) = reqwest::Url::parse(target_url) else {
+    /// Whether a URL leads back to oproxy, at `address` if an override gives one.
+    pub(crate) async fn leads_back(&self, url: &str, address: Option<IpAddr>) -> bool {
+        let port = reqwest::Url::parse(url).ok();
+        let port = port.and_then(|url| url.port_or_known_default());
+        let (Some(host), Some(port)) = (host_of(url), port) else {
             return false;
         };
-        let Some(host) = url.host_str() else {
-            return false;
-        };
-        let host_clean = address.map_or_else(|| host.to_ascii_lowercase(), |ip| ip.to_string());
-
-        let target_port = url
-            .port()
-            .unwrap_or_else(|| if url.scheme() == "https" { 443 } else { 80 });
-
-        if target_port != self.bind_port {
+        if !self.own_address.uses_port(port) {
             return false;
         }
-
-        // 1. Loopback and wildcard hosts
-        if matches!(
-            host_clean.as_str(),
-            "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "[::]"
-        ) {
-            return true;
-        }
-
-        // 2. Direct match with configured bind_host
-        let bind_host_clean = self
-            .bind_host
-            .split(':')
-            .next()
-            .unwrap_or(&self.bind_host)
-            .trim()
-            .to_ascii_lowercase();
-        if host_clean == bind_host_clean {
-            return true;
-        }
-        // 3. If bound to wildcard, check matching LAN hosts
-        if matches!(bind_host_clean.as_str(), "0.0.0.0" | "::" | "[::]")
-            && self.self_lan_hosts.contains(&host_clean)
-        {
-            return true;
-        }
-
-        false
+        let host = address.map_or(host, |address| address.to_string());
+        // Not every resolver knows `localhost.`, which is the same name.
+        tokio::net::lookup_host((host.trim_end_matches('.'), port))
+            .await
+            .is_ok_and(|mut found| found.any(|address| self.own_address.is_at(address)))
     }
 }
 

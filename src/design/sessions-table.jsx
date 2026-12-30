@@ -350,7 +350,8 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                   {s.tags.includes('mitm')     && <span className="tag-badge mitm">MITM</span>}
                   {s.tags.includes('ws')       && <span className="tag-badge ws">WS</span>}
                   {s.tags.includes('sse')      && <span className="tag-badge sse">SSE</span>}
-                  {s.tags.includes('streamed') && <span className="tag-badge streamed" title="Body streamed past the proxy; not fully captured">STREAMED</span>}
+                  {(s.tags.includes('request-cut') || s.tags.includes('response-cut'))
+                    && <span className="tag-badge cut" title="Passed on in full, but only the beginning of a body is kept">CUT</span>}
                 </td>
                 <td>
                   {(s.paused || s.pending) ? <span className="dim">—</span>

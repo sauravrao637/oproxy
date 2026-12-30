@@ -225,11 +225,7 @@ fn csrf_origin_allowed(req: &axum::extract::Request, config: &crate::config::Con
         // Non-browser API clients such as curl generally do not send Origin/Referer.
         return true;
     };
-    let Some(request_host) = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-    else {
+    let Some(request_host) = requested_host(req) else {
         return false;
     };
     if !same_authority(&origin_authority, request_host) {
@@ -333,8 +329,7 @@ fn is_public_setup_endpoint(req: &axum::extract::Request) -> bool {
 /// Whether a request is for oproxy itself rather than for a server behind it.
 fn is_management_request(req: &axum::extract::Request, config: &crate::config::Config) -> bool {
     let peer_ip = downstream_peer_ip(req);
-    let host = req.headers().get(header::HOST);
-    match host.and_then(|host| host.to_str().ok()) {
+    match requested_host(req) {
         Some(host) => is_management_host(
             host,
             &config.bind_host,
@@ -345,6 +340,14 @@ fn is_management_request(req: &axum::extract::Request, config: &crate::config::C
         ),
         None => peer_ip.is_some_and(|ip| ip.is_loopback()),
     }
+}
+
+/// The server that a request is for, unless it has no `Host` header. The URL decides
+/// if the two differ.
+fn requested_host(req: &axum::extract::Request) -> Option<&str> {
+    let host = req.headers().get(header::HOST)?.to_str().ok()?;
+    let url = req.uri().authority();
+    Some(url.map_or(host, |authority| authority.as_str()))
 }
 
 /// The port that identifies oproxy in a `Host` header. Proxy clients send a full

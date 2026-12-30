@@ -1117,6 +1117,7 @@ fn path_id<'a>(endpoint: &'a str, prefix: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::assistant_tools::read_rules;
     use super::*;
 
     #[test]
@@ -1353,5 +1354,112 @@ mod tests {
         let right = json!({ "a": { "c": 3, "d": 4 }, "b": 2 });
 
         assert_eq!(stable_value_hash(&left), stable_value_hash(&right));
+        assert_ne!(stable_value_hash(&left), stable_value_hash(&json!({})));
+    }
+
+    /// Creates, changes and deletes one of each, as after a click on Confirm.
+    #[tokio::test]
+    async fn confirmed_actions_change_every_kind_of_rule() {
+        let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
+        let state = AppState::for_tests(&directory).await;
+        let run = async |method: &str, endpoint: String, payload: Value| {
+            let request = json!({"method": method, "endpoint": endpoint, "payload": payload});
+            let action = propose_action(request).unwrap();
+            let done = execute_action_payload(&state, &action).await;
+            done.unwrap_or_else(|error| panic!("{method} {endpoint}: {error}"))
+        };
+        let fixture = directory.to_string_lossy();
+        for (path, kind, rule, field, changed) in [
+            (
+                "rule-sets",
+                "rule_sets",
+                json!({"actions": [{"type": "set_status", "code": 201}]}),
+                "name",
+                "new",
+            ),
+            (
+                "map-remote-rules",
+                "map_remote",
+                json!({"destination": "http://a.test"}),
+                "name",
+                "new",
+            ),
+            (
+                "map-local-rules",
+                "map_local",
+                json!({"file_path": fixture}),
+                "name",
+                "new",
+            ),
+            (
+                "access-rules",
+                "access",
+                json!({"action": "block"}),
+                "action",
+                "allow",
+            ),
+            (
+                "breakpoints",
+                "breakpoints",
+                json!({"bp_type": "Request"}),
+                "bp_type",
+                "Response",
+            ),
+            (
+                "mock/rules",
+                "mock",
+                json!({"responses": [{"status": 200, "headers": {}, "body": ""}]}),
+                "name",
+                "new",
+            ),
+            (
+                "scripts",
+                "scripts",
+                json!({"code": "-- a"}),
+                "code",
+                "-- b",
+            ),
+            (
+                "webhooks",
+                "webhooks",
+                json!({"url": "http://192.0.2.1/", "events": ["request_captured"]}),
+                "url",
+                "http://192.0.2.2/",
+            ),
+        ] {
+            let last = async || {
+                let rules = if kind == "webhooks" {
+                    json!(*state.webhooks.read().await)
+                } else {
+                    read_rules(&state, json!({"resource": kind})).await.unwrap()
+                };
+                rules.as_array().unwrap().last().cloned()
+            };
+            let before = last().await;
+            let collection = format!("/admin/{path}");
+            let wrong = validate_action_payload_shape("POST", &collection, &json!("no rule"));
+            assert!(wrong.is_err(), "{path}");
+            let (created, _) = run("POST", collection.clone(), rule.clone()).await;
+            let id = created["id"].as_str().unwrap();
+            assert_eq!(last().await.unwrap()["id"], id, "{path}");
+
+            let mut rule = rule;
+            rule[field] = changed.into();
+            let item = format!("{collection}/{id}");
+            let wrong = validate_action_payload_shape("PUT", &item, &json!("no rule"));
+            assert!(wrong.is_err(), "{path}");
+            run("PUT", item.clone(), rule).await;
+            let saved = last().await.unwrap();
+            assert_eq!(
+                (&saved["id"], &saved[field]),
+                (&json!(id), &json!(changed)),
+                "{path}"
+            );
+
+            run("DELETE", item, Value::Null).await;
+            assert_eq!(last().await, before, "{path}");
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

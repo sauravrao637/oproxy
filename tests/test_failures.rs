@@ -92,6 +92,22 @@ async fn reply(stream: &mut BufReader<TcpStream>, path: &str, taken: &AtomicUsiz
             stream.write_all(half.as_bytes()).await.ok()?;
             return None;
         }
+        path if path.starts_with("/coded/") => {
+            let coding = path.trim_start_matches("/coded/").replace('+', ", ");
+            let coded = format!("HTTP/1.1 200 OK\r\ntransfer-encoding: {coding}\r\n\r\n0\r\n\r\n");
+            stream.write_all(coded.as_bytes()).await.ok()?;
+        }
+        "/unchanged" => {
+            let head = "HTTP/1.1 304 Not Modified\r\ntransfer-encoding: gzip, chunked\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.ok()?;
+        }
+        "/many-headers" => {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{}content-length: 0\r\n\r\n",
+                many_headers()
+            );
+            stream.write_all(reply.as_bytes()).await.ok()?;
+        }
         "/endless" => {
             stream.write_all(chunked.as_bytes()).await.ok()?;
             loop {
@@ -115,6 +131,11 @@ async fn reply(stream: &mut BufReader<TcpStream>, path: &str, taken: &AtomicUsiz
         _ => stream.write_all((head(2) + "ok").as_bytes()).await.ok()?,
     }
     Some(())
+}
+
+/// More than HTTP libraries take by default.
+fn many_headers() -> String {
+    (0..500).map(|n| format!("x-{n}: {n}\r\n")).collect()
 }
 
 struct Proxy {
@@ -213,11 +234,61 @@ async fn broken_replies_do_not_look_complete() {
     for path in ["/cut", "/cut-chunked", "/cut-large"] {
         let proxy = Proxy::start(json!({})).await;
         let mut client = proxy.request(path).await;
-        if let Some(reply) = read(&mut client).await {
-            assert!(reply.start.contains("502"), "{path}: {reply:?}");
-        }
+        assert_eq!(read(&mut client).await, None, "{path}");
         assert_eq!(proxy.ending().await["type"], "failed", "{path}");
         assert!(proxy.is_healthy().await);
+    }
+}
+
+#[tokio::test]
+async fn messages_may_have_many_headers() {
+    let proxy = Proxy::start(json!({})).await;
+    let mut client = proxy.connect().await;
+    let head = proxy.head("GET", "/many-headers", &many_headers());
+    client.write_all(head.as_bytes()).await.unwrap();
+    let reply = read(&mut client).await.unwrap();
+    assert!(reply.start.contains("200"), "{reply:?}");
+    assert_eq!(reply.header("x-499"), Some(&b"499"[..]));
+}
+
+/// Passing such a body on without its label would corrupt it.
+#[tokio::test]
+async fn unknown_transfer_codings_are_refused() {
+    let proxy = Proxy::start(json!({})).await;
+    for coding in [
+        "gzip+chunked",
+        "GZIP+Chunked",
+        "identity+chunked",
+        "x-new+gzip+chunked",
+    ] {
+        let mut client = proxy.request(&format!("/coded/{coding}")).await;
+        let reply = read(&mut client).await.unwrap();
+        assert!(reply.start.contains("502"), "{coding}: {reply:?}");
+
+        let header = format!("transfer-encoding: {}\r\n", coding.replace('+', ", "));
+        let request = proxy.head("POST", "/", &header) + "0\r\n\r\n";
+        let mut client = proxy.connect().await;
+        client.write_all(request.as_bytes()).await.unwrap();
+        let reply = read(&mut client).await.unwrap();
+        assert!(reply.start.contains("501"), "{coding}: {reply:?}");
+    }
+}
+
+/// Their headers describe the body that another request would get.
+#[tokio::test]
+async fn replies_without_a_body_may_name_any_transfer_coding() {
+    let proxy = Proxy::start(json!({})).await;
+    for (method, path, status) in [
+        ("HEAD", "/coded/gzip+chunked", 200),
+        ("GET", "/unchanged", 304),
+    ] {
+        let url = format!("http://{}{path}", proxy.origin.address);
+        let through = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy.app.base).unwrap())
+            .build()
+            .unwrap();
+        let reply = through.request(method.parse().unwrap(), url).send().await;
+        assert_eq!(reply.unwrap().status(), status, "{method}");
     }
 }
 
@@ -280,6 +351,61 @@ async fn slow_sides_get_all_the_time_they_take() {
         assert_eq!(read(&mut client).await.unwrap().body, b"ok");
     };
     tokio::join!(silent_server, paused_upload, rested_connection);
+}
+
+/// A busy server can leave an upload unread for a long time.
+#[tokio::test]
+async fn servers_may_take_uploads_late() {
+    const SIZE: usize = 30 * MEGABYTE;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let proxy = Proxy::start(json!({})).await;
+    let server = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        sleep(patience()).await;
+        let mut stream = BufReader::new(stream);
+        let upload = Message::read(&mut stream, |_| false).await.unwrap();
+        let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+        stream.write_all(reply).await.unwrap();
+        upload.body.len()
+    };
+    let client = async {
+        let mut client = proxy.connect().await;
+        let head = format!(
+            "POST http://{origin}/ HTTP/1.1\r\nhost: {origin}\r\ncontent-length: {SIZE}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&vec![b'x'; SIZE]).await.unwrap();
+        read(&mut client).await.unwrap().body
+    };
+    let (received, answer) = tokio::join!(server, client);
+    assert_eq!((received, &answer[..]), (SIZE, &b"ok"[..]));
+}
+
+#[tokio::test]
+async fn composed_requests_end_at_the_limit() {
+    for (limit, path, status) in [(0, "/", 200), (1, "/", 200), (1, "/late", 502)] {
+        let proxy = Proxy::start(json!({"timeout_secs": limit})).await;
+        let url = format!("http://{}{path}", proxy.origin.address);
+        let request = json!({"method": "GET", "url": url, "headers": {}, "body": ""});
+        let forward = format!("{}/admin/forward", proxy.app.base);
+        let sending = proxy.app.client.post(forward).json(&request);
+        let reply = sending.send().await.unwrap();
+        assert_eq!(reply.status(), status, "{limit} s, {path}");
+    }
+}
+
+#[tokio::test]
+async fn requests_are_logged_when_they_are_done() {
+    let proxy = Proxy::start(json!({})).await;
+    read(&mut proxy.request("/").await).await.unwrap();
+    let logged = || {
+        let files = std::fs::read_dir(&proxy.directory).unwrap();
+        files
+            .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+            .any(|text| text.contains("Request completed"))
+    };
+    eventually("the request is not in the log", logged).await;
 }
 
 #[tokio::test]
@@ -417,9 +543,8 @@ async fn failures_are_recorded_as_the_client_got_them() {
         "{}",
         added.text().await.unwrap()
     );
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/", closed.local_addr().unwrap());
-    drop(closed);
+    let (_closed, port) = application::closed_port();
+    let url = format!("http://127.0.0.1:{port}/");
 
     let through = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(&app.base).unwrap())

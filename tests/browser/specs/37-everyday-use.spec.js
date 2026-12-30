@@ -56,12 +56,28 @@ test.describe('Everyday use', () => {
   });
 
   test('a session says when rules could not change its body', async ({ page, request }) => {
-    const session = { ...sampleSession({ id: 'skipped', uri: 'http://h.example.com/skipped' }), tags: ['streamed', 'body-rules-skipped'] };
+    const session = { ...sampleSession({ id: 'skipped', uri: 'http://h.example.com/skipped' }), tags: ['response-cut', 'body-rules-skipped'] };
     await request.post('/admin/sessions/import', { data: { sessions: [session], merge: false } });
     await page.reload();
     await page.locator('tbody tr', { hasText: '/skipped' }).click();
     await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
     await expect(page.locator('.detail-panel')).toContainText('could not change this body');
+    await expect(page.locator('.detail-panel')).toContainText('only the beginning is shown');
+    await page.locator('.detail-tabs button', { hasText: 'Request' }).click();
+    await expect(page.locator('.detail-panel')).not.toContainText('only the beginning is shown');
+  });
+
+  test('a very long line is painted', async ({ page, request }) => {
+    const session = sampleSession({ id: 'long', uri: 'http://h.example.com/long', responseBody: 'A'.repeat(3_000_000) });
+    await request.post('/admin/sessions/import', { data: { sessions: [session], merge: false } });
+    await page.reload();
+    await page.locator('tbody tr', { hasText: '/long' }).click();
+    await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
+    // Browsers paint nothing of it unless it wraps.
+    const code = page.locator('.code-body');
+    await expect(code).toBeVisible();
+    expect(await code.evaluate(e => e.scrollWidth - e.clientWidth)).toBeLessThan(10);
+    expect(await code.evaluate(e => e.scrollHeight)).toBeGreaterThan(10_000);
   });
 
   test('a selection does not outlive its sessions', async ({ page, request }) => {
@@ -128,7 +144,7 @@ test.describe('Everyday use', () => {
   });
 
   test('a request without a body does not claim to have lost one', async ({ page, request }) => {
-    const session = { ...sampleSession({ id: 'plain', host: 'everyday.example.com' }), tags: ['streamed'] };
+    const session = { ...sampleSession({ id: 'plain', host: 'everyday.example.com' }), tags: ['response-cut'] };
     await request.post('/admin/sessions/import', { data: { sessions: [session], merge: false } });
     await page.reload();
     await page.locator('tbody tr').first().click();

@@ -24,8 +24,9 @@ pub struct TransportContext {
     pub dns_overrides: SharedDnsOverrides,
     pub connections: ConnectionSupervisor,
     pub inspect_ws_frames: bool,
-    pub connect_timeout: Duration,
-    pub handshake_timeout: Duration,
+    /// Without a limit, the operating system decides.
+    pub connect_timeout: Option<Duration>,
+    pub handshake_timeout: Option<Duration>,
 }
 
 impl TransportContext {
@@ -50,8 +51,8 @@ impl TransportContext {
             dns_overrides: Arc::default(),
             connections: ConnectionSupervisor::new(100),
             inspect_ws_frames: true,
-            connect_timeout: Duration::from_secs(5),
-            handshake_timeout: Duration::from_millis(50),
+            connect_timeout: Some(Duration::from_secs(5)),
+            handshake_timeout: Some(Duration::from_millis(50)),
         }
     }
 }

@@ -11,20 +11,22 @@
 use async_trait::async_trait;
 use graphql_parser::query::{Definition, OperationDefinition, parse_query};
 
-use crate::middleware::{Middleware, MiddlewareAction, RequestContext, full_body_if};
+use crate::core::forward::{ApplicationProtocol, BodyHint};
+use crate::middleware::{HeaderMap, Middleware, MiddlewareAction, RequestContext};
 use crate::session::GraphQLInfo;
 
 pub struct GraphQLInspectorMiddleware;
 
 impl GraphQLInspectorMiddleware {
-    fn is_graphql(ctx: &RequestContext) -> bool {
-        let ct = ctx
-            .headers
-            .get("content-type")
-            .map(|v| v.as_str())
-            .unwrap_or("");
-        (ct.contains("application/json") || ct.contains("application/graphql"))
-            && ctx.body_text().contains("\"query\"")
+    /// Describes a request whose whole body is known, if it is a GraphQL call.
+    pub fn inspect(headers: &HeaderMap, body: &[u8]) -> Option<GraphQLInfo> {
+        let announced = ApplicationProtocol::of_body(headers);
+        matches!(
+            announced,
+            ApplicationProtocol::Json | ApplicationProtocol::Graphql
+        )
+        .then(|| Self::parse(&String::from_utf8_lossy(body)))
+        .flatten()
     }
 
     /// Describes the operation in a request body, or all of them if it is a batch.
@@ -97,14 +99,13 @@ impl Middleware for GraphQLInspectorMiddleware {
         "GraphQLInspectorMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
-        full_body_if(head, |_| false)
+    /// The recorder inspects a body that passes once it has a copy of all of it.
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
+        BodyHint::PASSING
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
-        if Self::is_graphql(ctx)
-            && let Some(info) = Self::parse(&ctx.body_text())
-        {
+        if let Some(info) = Self::inspect(&ctx.headers, &ctx.body) {
             ctx.inspector.graphql = Some(info);
         }
         MiddlewareAction::Continue
@@ -186,25 +187,25 @@ mod tests {
     #[test]
     fn non_graphql_post_ignored() {
         let ctx = make_ctx("application/json", r#"{"name":"test"}"#);
-        assert!(!GraphQLInspectorMiddleware::is_graphql(&ctx));
+        assert!(GraphQLInspectorMiddleware::inspect(&ctx.headers, &ctx.body).is_none());
     }
 
     #[test]
     fn non_json_content_type_ignored() {
         let ctx = make_ctx("text/plain", r#"{"query":"{ user { id } }"}"#);
-        assert!(!GraphQLInspectorMiddleware::is_graphql(&ctx));
+        assert!(GraphQLInspectorMiddleware::inspect(&ctx.headers, &ctx.body).is_none());
     }
 
     #[test]
     fn graphql_content_type_with_query_field_detected() {
         let ctx = make_ctx("application/graphql", r#"{"query":"{ user { id } }"}"#);
-        assert!(GraphQLInspectorMiddleware::is_graphql(&ctx));
+        assert!(GraphQLInspectorMiddleware::inspect(&ctx.headers, &ctx.body).is_some());
     }
 
     #[test]
     fn application_json_with_query_field_detected() {
         let ctx = make_ctx("application/json", r#"{"query":"{ user { id } }"}"#);
-        assert!(GraphQLInspectorMiddleware::is_graphql(&ctx));
+        assert!(GraphQLInspectorMiddleware::inspect(&ctx.headers, &ctx.body).is_some());
     }
 
     /// The client picks the depth, and an overflowing stack ends the process.

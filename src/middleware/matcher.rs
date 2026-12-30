@@ -169,6 +169,18 @@ impl Location {
         true
     }
 
+    /// Whether a JSON request with this head matches if its body turns out to be a
+    /// GraphQL call.
+    pub(crate) fn awaits_body(&self, head: &MatchTarget) -> bool {
+        let protocol = self.application_protocol.as_deref().unwrap_or_default();
+        let as_graphql = || MatchTarget {
+            application_protocols: vec![ApplicationProtocol::Graphql],
+            ..head.clone()
+        };
+        protocol.eq_ignore_ascii_case(ApplicationProtocol::Graphql.match_value())
+            && self.matches(&as_graphql())
+    }
+
     /// Returns the compiled path regex when mode is Regex, using the
     /// thread-local cache. Used by mock middleware for capture-group
     /// template substitution after a successful location match.

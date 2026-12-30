@@ -2,10 +2,12 @@
 
 use super::{
     Ended, InFlight, ProxyEngine, SharedObservers, TerminalSessionGuard, UpstreamReply,
-    upstream_body::body_with_trailers, wire::is_live_stream,
+    passing_body::{Hold, body_with_trailers},
+    send::explain,
+    wire::{has_no_body, is_live_stream},
 };
 use crate::core::decompression::SentBody;
-use crate::middleware::{HeaderMap, ResponseContext, StreamEnd, header_value};
+use crate::middleware::{HeaderMap, ResponseContext, StreamEnd, header_value, is_grpc};
 use crate::redaction::loggable_url;
 use crate::session::{BodySizes, RequestFlowEvent};
 use axum::{
@@ -16,10 +18,8 @@ use axum::{
 use bytes::Bytes;
 use http_body::Frame;
 use http_body_util::StreamBody;
+use std::time::Instant;
 use tracing::info;
-
-/// Tags a session whose body passed through oproxy without being held.
-const STREAMED: &str = "streamed";
 
 /// Tags a session whose body rules could not run, because the body was too large
 /// to hold or never ends.
@@ -34,33 +34,25 @@ pub(super) enum Delivery {
 }
 
 impl ProxyEngine {
-    /// Large, chunked and live replies are passed on as they arrive, unless a
-    /// rule needs to change their body.
+    /// A reply is passed on as it arrives, unless a rule needs its body.
     pub(super) async fn choose_delivery(
         &self,
         exchange: &InFlight,
         reply: &mut UpstreamReply,
     ) -> Delivery {
-        if exchange.takes_turns {
-            return Delivery::AsItArrives {
-                rules_skipped: false,
-            };
-        }
-        let mime = header_value(&reply.headers, "content-type").unwrap_or_default();
-        let live = is_live_stream(&mime);
-        let large = (reply.length).is_some_and(|length| length > self.stream_threshold_bytes());
-        if !live && !reply.chunked && !large {
-            return Delivery::Whole;
-        }
         let head = exchange.reply_from(reply);
         if !self.chain().await.wants_response_body(&head).await {
             return Delivery::AsItArrives {
                 rules_skipped: false,
             };
         }
+        let mime = header_value(&reply.headers, "content-type").unwrap_or_default();
         let limit = self.max_body_bytes();
         let fits = reply.length.is_none_or(|length| length <= limit as u64);
-        if !live && fits && reply.body.hold(limit).await {
+        // The server of a call may wait for the client, which waits for its messages.
+        let is_live = is_live_stream(&mime) || is_grpc(&reply.headers);
+        // What a server sent before it broke off is still passed on.
+        if !is_live && fits && reply.body.hold(limit).await == Hold::Complete {
             Delivery::Whole
         } else {
             Delivery::AsItArrives {
@@ -79,15 +71,15 @@ impl ProxyEngine {
         reply: UpstreamReply,
     ) -> Result<(ResponseContext, Option<SentBody>), Ended> {
         let mut response = self.begin_reply(exchange, &reply).await;
-        let started_at = std::time::Instant::now();
+        let head_at = reply.head_at;
         (response.body, response.trailers) = match reply.body.collect().await {
             Ok(complete) => complete,
             Err(error) => {
                 exchange.request.flow = response.flow;
-                return Err(self.fail(exchange, &error, reply.ttfb_ms).await);
+                return Err(self.fail(exchange, explain(&error), reply.ttfb_ms).await);
             }
         };
-        response.body_ms = started_at.elapsed().as_millis() as u64;
+        response.body_ms = head_at.elapsed().as_millis() as u64;
         let sent_body = SentBody::decode(&mut response, self.max_body_bytes());
         self.apply_response_rules(exchange, &mut response).await?;
         Ok((response, sent_body))
@@ -103,29 +95,33 @@ impl ProxyEngine {
     ) -> Result<Response, Ended> {
         let mut response = self.begin_reply(&mut exchange, &reply).await;
         response.response_body_observer_pending = true;
-        if !exchange.unread {
-            response.tags.push(STREAMED.to_string());
-        }
         if rules_skipped {
             response.tags.push(BODY_RULES_SKIPPED.to_string());
         }
         self.apply_response_rules(&mut exchange, &mut response)
             .await?;
-        if !response.body.is_empty() {
+        if response.shows_body() {
             // Replaced without needing the original, whose encoding is gone with it.
             response.headers.remove("content-encoding");
-            response
-                .tags
-                .retain(|tag| tag != BODY_RULES_SKIPPED && (exchange.unread || tag != STREAMED));
+            if response.headers.contains_key("content-length") {
+                let length = response.body.len().to_string();
+                response.headers.insert("content-length", length);
+            }
+            response.tags.retain(|tag| tag != BODY_RULES_SKIPPED);
             self.record_reply(&mut exchange, &mut response).await;
             return Ok(self.respond(response));
         }
 
         // A breakpoint may drop or change messages, which leaves the length open.
-        let mut unread = reply.length.filter(|_| !exchange.takes_turns);
-        if exchange.takes_turns {
+        let has_messages = is_grpc(&exchange.request.headers);
+        // Nobody asks for a body that a rule took away with the status.
+        let is_complete =
+            reply.body.is_finished() || has_no_body(&response.request_method, response.status);
+        let mut unread = reply.length.filter(|_| !has_messages);
+        let lost_its_body = response.status == 204 && !reply.body.is_finished();
+        if has_messages || lost_its_body {
             response.headers.remove("content-length");
-        } else if !reply.body.is_finished() && response.headers.contains_key("content-length") {
+        } else if !is_complete && response.headers.contains_key("content-length") {
             // A rule may have miscounted.
             match unread {
                 Some(length) => response
@@ -139,19 +135,13 @@ impl ProxyEngine {
                 .on_response_head(&response, exchange.started_at)
                 .await;
         }
-        info!(
-            method = %response.request_method,
-            uri = %loggable_url(&response.request_uri),
-            status = response.status,
-            latency_ms = exchange.started_at.elapsed().as_millis() as u64,
-            "Reply started"
-        );
         let mut end = ReplyEnd {
             observers,
             guard: exchange.guard,
+            log: Some(CompletionLog::new(&response, exchange.started_at)),
         };
         let mut body = reply.body;
-        if body.is_finished() {
+        if is_complete {
             end.record(&HeaderMap::new(), None).await;
             return Ok(self.respond(response));
         }
@@ -179,7 +169,12 @@ impl ProxyEngine {
             let error = failure.as_ref().map(ToString::to_string);
             end.record(&trailers, error).await;
             match failure {
-                Some(error) => yield Err(error),
+                Some(error) => {
+                    // The error makes hyper drop what it has not written yet. It
+                    // writes when it has to wait.
+                    tokio::task::yield_now().await;
+                    yield Err(error);
+                }
                 None if !trailers.is_empty() => yield Ok(Frame::trailers(trailers.to_http())),
                 None => {}
             }
@@ -191,9 +186,6 @@ impl ProxyEngine {
     async fn begin_reply(&self, exchange: &mut InFlight, reply: &UpstreamReply) -> ResponseContext {
         let mut response = exchange.reply_from(reply);
         response.terminal_recording_pending = self.records().await;
-        if exchange.unread {
-            response.tags.push(STREAMED.to_string());
-        }
         response.flow = exchange.request.take_flow();
         response.push_flow(RequestFlowEvent::ResponseReceived {
             status: reply.status,
@@ -212,13 +204,7 @@ impl ProxyEngine {
         response: &mut ResponseContext,
     ) {
         let latency_ms = exchange.started_at.elapsed().as_millis() as u64;
-        info!(
-            method = %response.request_method,
-            uri = %loggable_url(&response.request_uri),
-            status = response.status,
-            latency_ms,
-            "Request completed"
-        );
+        CompletionLog::new(response, exchange.started_at).write();
         response.push_flow(RequestFlowEvent::Completed {
             status: response.status,
             latency_ms,
@@ -251,6 +237,8 @@ impl ProxyEngine {
 struct ReplyEnd {
     observers: SharedObservers,
     guard: Option<TerminalSessionGuard>,
+    /// Until it is written.
+    log: Option<CompletionLog>,
 }
 
 impl ReplyEnd {
@@ -276,5 +264,36 @@ impl ReplyEnd {
         if let Some(guard) = &mut self.guard {
             guard.disarm();
         }
+        if let Some(log) = self.log.take() {
+            log.write();
+        }
+    }
+}
+
+struct CompletionLog {
+    method: String,
+    url: String,
+    status: u16,
+    started_at: Instant,
+}
+
+impl CompletionLog {
+    fn new(response: &ResponseContext, started_at: Instant) -> Self {
+        Self {
+            method: response.request_method.clone(),
+            url: response.request_uri.clone(),
+            status: response.status,
+            started_at,
+        }
+    }
+
+    fn write(self) {
+        info!(
+            method = %self.method,
+            uri = %loggable_url(&self.url),
+            status = self.status,
+            latency_ms = self.started_at.elapsed().as_millis() as u64,
+            "Request completed"
+        );
     }
 }

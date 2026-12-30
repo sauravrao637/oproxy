@@ -263,7 +263,7 @@ mod tests {
         let response = ResponseContext {
             status: 200,
             session_id: Some("fast".to_string()),
-            tags: vec!["streamed".to_string()],
+            tags: vec!["response-cut".to_string()],
             ..Default::default()
         };
         let sizes = BodySizes {
@@ -276,6 +276,6 @@ mod tests {
         let session = sessions.get_session("fast").unwrap();
         let metrics = session.metrics.expect("metrics must be recorded");
         assert_eq!(metrics.response_size_bytes, 42);
-        assert_eq!(session.tags, ["streamed"]);
+        assert_eq!(session.tags, ["response-cut"]);
     }
 }

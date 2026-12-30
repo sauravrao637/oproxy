@@ -7,6 +7,14 @@ use crate::middleware::header_value;
 use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
 use serde::{Deserialize, Serialize};
 
+/// How many headers an HTTP/1 message may have, on either side. The HTTP library would
+/// refuse more than 100, which servers and clients do not.
+pub(crate) const MAX_HTTP1_HEADERS: usize = 1024;
+
+/// How large the headers of an HTTP/2 message may be, on either side. The HTTP library
+/// would refuse more than 16 KB, which large cookies and tokens reach.
+pub(crate) const MAX_HTTP2_HEADER_BYTES: u32 = 1024 * 1024;
+
 /// Protocol family on one side of a proxied exchange. This is deliberately
 /// transport-shaped, not feature-shaped: rules and plugins should reason about
 /// "HTTP/2" or "SOCKS5 tunnel" through this enum instead of ad-hoc strings.
@@ -68,13 +76,23 @@ pub enum ApplicationProtocol {
 impl ApplicationProtocol {
     /// What the headers of a request or a reply announce.
     pub fn of(headers: &crate::middleware::HeaderMap) -> Self {
-        let value = |name| header_value(headers, name).map(|value| value.to_ascii_lowercase());
-        let content_type = value("content-type").unwrap_or_default();
+        let accept = header_value(headers, "accept").unwrap_or_default();
+        let wants_events = accept.to_ascii_lowercase().contains("text/event-stream");
+        match Self::of_body(headers) {
+            Self::Grpc => Self::Grpc,
+            _ if wants_events => Self::Sse,
+            of_body => of_body,
+        }
+    }
+
+    /// What the headers say about the body itself, whatever the client accepts.
+    pub(crate) fn of_body(headers: &crate::middleware::HeaderMap) -> Self {
+        let content_type = header_value(headers, "content-type")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if content_type.starts_with("application/grpc") {
             Self::Grpc
-        } else if content_type.starts_with("text/event-stream")
-            || value("accept").is_some_and(|accept| accept.contains("text/event-stream"))
-        {
+        } else if content_type.starts_with("text/event-stream") {
             Self::Sse
         } else if content_type.contains("graphql") {
             Self::Graphql
@@ -89,12 +107,9 @@ impl ApplicationProtocol {
 
     /// What a request is once its body is known. Most GraphQL calls name JSON as their type.
     pub fn of_request(headers: &crate::middleware::HeaderMap, body: &[u8]) -> Self {
-        let announced = Self::of(headers);
-        let is_graphql = || GraphQLInspectorMiddleware::parse(&String::from_utf8_lossy(body));
-        if announced == Self::Json && is_graphql().is_some() {
-            Self::Graphql
-        } else {
-            announced
+        match GraphQLInspectorMiddleware::inspect(headers, body) {
+            Some(_) => Self::Graphql,
+            None => Self::of(headers),
         }
     }
 
@@ -234,6 +249,13 @@ pub enum BodyHint {
     FullBody,
     /// Observe the streamed body without mutating it (inspectors).
     StreamingInspect { granularity: Granularity },
+}
+
+impl BodyHint {
+    /// For plugins that look at bodies only while they pass, or not at all.
+    pub const PASSING: Self = Self::StreamingInspect {
+        granularity: Granularity::Bytes,
+    };
 }
 
 impl Default for BodyHint {

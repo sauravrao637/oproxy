@@ -8,7 +8,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
 use crate::AppState;
 use crate::core::engine::{
-    Ended, InFlight, NotOpened, Patience, PreparedUpstream, RequestBody, UpstreamWebSocket,
+    Ended, InFlight, NotOpened, PreparedUpstream, RequestBody, UpstreamWebSocket,
 };
 use crate::core::forward::{
     ApplicationProtocol, BodyMode, ProtocolContext, WireProtocol, encode_grpc_frame,
@@ -420,8 +420,9 @@ async fn whole_reply(
 ) -> Result<ResponseContext, NoReply> {
     let engine = &state.proxy_engine;
     engine.apply_request_rules(exchange).await?;
+    let patience = engine.limited_patience().await;
     let upstream = if exchange.applies_rules {
-        let upstream = engine.prepare_upstream(exchange).await?;
+        let upstream = engine.prepare_upstream(exchange, patience).await?;
         // Rules and DNS overrides may have led somewhere that is not allowed.
         if let Ok(mut url) = reqwest::Url::parse(&upstream.url)
             && upstream
@@ -441,13 +442,7 @@ async fn whole_reply(
     };
     let nobody = Default::default();
     let reply = engine
-        .send(
-            exchange,
-            upstream,
-            RequestBody::Held,
-            &nobody,
-            Patience::Limited,
-        )
+        .send(exchange, upstream, RequestBody::Held, &nobody, patience)
         .await?;
     let (response, _) = engine.receive_whole(exchange, reply).await?;
     Ok(response)
@@ -866,6 +861,22 @@ mod tests {
             ws_url_to_http(&wss).unwrap().as_str(),
             "https://example.test/socket"
         );
+    }
+
+    #[test]
+    fn web_socket_messages_are_sent_as_their_kind() {
+        let message = |opcode: &str, payload: &str| {
+            let frame = serde_json::json!({"opcode": opcode, "payload": payload});
+            websocket_message(serde_json::from_value(frame).unwrap())
+        };
+        assert_eq!(message("text", "hi"), Message::text("hi"));
+        assert_eq!(message("binary", "AAH/"), Message::binary(vec![0, 1, 255]));
+        assert_eq!(message("ping", "a"), Message::Ping("a".into()));
+        assert_eq!(message("pong", "b"), Message::Pong("b".into()));
+        let Message::Close(Some(close)) = message("close", "bye") else {
+            panic!("not a close message");
+        };
+        assert_eq!((u16::from(close.code), &close.reason[..]), (1000, "bye"));
     }
 
     #[test]

@@ -2,17 +2,20 @@
 
 use super::{
     Ended, InFlight, PreparedUpstream, ProxyEngine, RequestBody, SharedObservers,
-    clients::ClientSet, upstream_body::UpstreamBody, wire::protocol_label,
-    wire::strip_hop_by_hop_response_headers,
+    clients::ClientSet, passing_body::PassingBody, passing_body::RequestStream,
+    passing_body::body_without_length, wire::has_no_body, wire::protocol_label,
+    wire::strip_hop_by_hop_response_headers, wire::unknown_transfer_coding,
 };
 use crate::core::forward::BodyMode;
 use crate::middleware::{HeaderMap, ResponseContext, header_value};
 use crate::redaction::{loggable_error, loggable_url};
 use crate::session::{BodySizes, FlowStage, RequestFlowEvent};
-use axum::body::Body;
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
-use std::time::Instant;
+use futures_util::Stream;
+use http_body::Frame;
+use http_body_util::StreamBody;
+use sync_wrapper::SyncStream;
+use tokio::time::Instant;
 use tracing::debug;
 
 /// How long to wait for a server.
@@ -20,12 +23,8 @@ use tracing::debug;
 pub(crate) enum Patience {
     /// As long as the client does: downloads and event streams may take hours.
     Unlimited,
-    /// For the configured timeout. For requests that oproxy makes itself.
-    #[allow(
-        dead_code,
-        reason = "only the control plane, in the binary, sends these"
-    )]
-    Limited,
+    /// For requests that oproxy makes itself.
+    Until(Instant),
 }
 
 /// A server's reply, of which only the head has arrived.
@@ -34,10 +33,11 @@ pub(crate) struct UpstreamReply {
     pub(super) headers: HeaderMap,
     pub(super) protocol: &'static str,
     pub(super) ttfb_ms: u64,
+    pub(super) head_at: Instant,
     /// The length that the server announced.
     pub(super) length: Option<u64>,
     pub(super) chunked: bool,
-    pub(super) body: UpstreamBody,
+    pub(super) body: PassingBody<reqwest::Body>,
 }
 
 impl UpstreamReply {
@@ -61,39 +61,48 @@ impl ProxyEngine {
     ) -> Result<UpstreamReply, Ended> {
         debug!(url = %loggable_url(&upstream.url), "Forwarding request");
         let ClientSet {
-            timed, streaming, ..
+            streaming, http1, ..
         } = self.clients_for(&upstream).await;
-        let client = match patience {
-            Patience::Unlimited => streaming,
-            Patience::Limited => timed,
+        let client = if upstream.needs_http1() {
+            http1
+        } else {
+            streaming
         };
         let mut request = client
             .request(upstream.method, &upstream.url)
             .headers(upstream.headers);
+        if let Patience::Until(deadline) = patience {
+            request = request.timeout(deadline.saturating_duration_since(Instant::now()));
+        }
 
+        if matches!(body, RequestBody::Passing(_)) {
+            for observer in observers.lock().await.iter_mut() {
+                exchange.open_ended |= observer.may_resize_request().await;
+            }
+        }
         let held = &exchange.request.body;
-        // Bodies keep their length: without one, hyper sends them in chunks, which
-        // some servers refuse, or not at all if the method is GET or HEAD.
+        // The server gets the length if the client gave one, and else chunks. Hyper
+        // would send no body at all if the method is GET or HEAD.
         let declared = header_value(&exchange.request.headers, "content-length");
-        match (&body, declared) {
-            (RequestBody::Held, Some(_)) => {
-                request = request.header("content-length", held.len());
-            }
-            (RequestBody::Unread(_), Some(length)) => {
-                request = request.header("content-length", length);
-            }
-            _ => {}
+        if exchange.open_ended {
+            request = request.header("transfer-encoding", "chunked");
+        } else if let Some(length) = &declared {
+            request = match body {
+                RequestBody::Held => request.header("content-length", held.len()),
+                RequestBody::Passing(_) => request.header("content-length", length),
+            };
         }
         request = match body {
+            RequestBody::Held if exchange.open_ended => {
+                request.body(body_without_length(held.clone(), &exchange.trailers))
+            }
             // Any body, even an empty one, would add a length.
             RequestBody::Held if held.is_empty() => request,
             RequestBody::Held => request.body(held.clone()),
-            RequestBody::Unread(body) => {
-                request.body(reqwest::Body::wrap_stream(body.into_data_stream()))
-            }
-            RequestBody::Observed(body) => {
-                let watched = watched(body, observers.clone());
-                request.body(reqwest::Body::wrap_stream(watched))
+            RequestBody::Passing(body) => {
+                let length = declared.and_then(|length| length.trim().parse().ok());
+                let watched = SyncStream::new(watched(body, length, observers.clone()));
+                request.body(reqwest::Body::wrap(StreamBody::new(watched)))
             }
         };
 
@@ -102,31 +111,34 @@ impl ProxyEngine {
         let ttfb_ms = sent_at.elapsed().as_millis() as u64;
         let reply = match reply {
             Ok(reply) => reply,
-            Err(error) => return Err(self.fail(exchange, &error, ttfb_ms).await),
+            Err(error) => return Err(self.fail(exchange, explain(&error), ttfb_ms).await),
         };
         let mut headers = HeaderMap::from(reply.headers());
         let chunked = header_value(&headers, "transfer-encoding")
             .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        let status = reply.status().as_u16();
+        if let Some(coding) = unknown_transfer_coding(&headers)
+            && !has_no_body(&exchange.request.method, status)
+        {
+            let cause =
+                format!("the reply has the transfer coding {coding}, which is not supported");
+            return Err(self.fail(exchange, cause, ttfb_ms).await);
+        }
         strip_hop_by_hop_response_headers(&mut headers);
         Ok(UpstreamReply {
-            status: reply.status().as_u16(),
+            status,
             headers,
             protocol: protocol_label(reply.version()),
             ttfb_ms,
+            head_at: Instant::now(),
             length: reply.content_length(),
             chunked,
-            body: UpstreamBody::new(reply),
+            body: PassingBody::new(reply.into()),
         })
     }
 
     /// Reports that the server could not be reached or broke off its reply.
-    pub(super) async fn fail(
-        &self,
-        exchange: &mut InFlight,
-        error: &reqwest::Error,
-        ttfb_ms: u64,
-    ) -> Ended {
-        let cause = explain(error);
+    pub(super) async fn fail(&self, exchange: &mut InFlight, cause: String, ttfb_ms: u64) -> Ended {
         let message = format!("Proxy error: {cause}");
         let mut response = ResponseContext {
             body: Bytes::from(message.clone()),
@@ -163,9 +175,14 @@ impl ProxyEngine {
 pub(super) fn explain(error: &reqwest::Error) -> String {
     let mut chain = error.to_string();
     let mut source = std::error::Error::source(error);
+    let mut by_client = false;
     while let Some(next) = source {
         chain.push_str(&format!(": {next}"));
+        by_client |= next.is::<axum::Error>();
         source = next.source();
+    }
+    if by_client {
+        return "the client did not send all of the request body".to_string();
     }
     tracing::error!(error = %loggable_error(&chain), "Proxy error");
     classify_forward_error(error, &chain)
@@ -173,27 +190,36 @@ pub(super) fn explain(error: &reqwest::Error) -> String {
 
 /// Shows each piece of a request body to the observers before it is sent.
 fn watched(
-    body: Body,
+    mut body: PassingBody<RequestStream>,
+    length: Option<u64>,
     observers: SharedObservers,
-) -> impl Stream<Item = Result<Bytes, axum::Error>> {
-    async_stream::stream! {
-        let mut body = body.into_data_stream();
-        while let Some(chunk) = body.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    yield Err(error);
-                    continue;
-                }
-            };
+) -> impl Stream<Item = Result<Frame<Bytes>, axum::Error>> {
+    async_stream::try_stream! {
+        let mut unread = length;
+        while let Some(chunk) = body.chunk().await? {
+            unread = unread.map(|unread| unread.saturating_sub(chunk.len() as u64));
             let mut next = Some(chunk);
             for observer in observers.lock().await.iter_mut() {
                 let Some(chunk) = next.take() else { break };
                 next = observer.on_request_chunk(chunk).await;
+                // Once the server has the length it was promised, nobody asks for
+                // the end of the body.
+                if unread == Some(0) {
+                    observer.on_request_end().await;
+                }
             }
             if let Some(chunk) = next.filter(|chunk| !chunk.is_empty()) {
-                yield Ok(chunk);
+                yield Frame::data(chunk);
             }
+        }
+        if unread != Some(0) {
+            for observer in observers.lock().await.iter_mut() {
+                observer.on_request_end().await;
+            }
+        }
+        let trailers = body.into_trailers();
+        if !trailers.is_empty() {
+            yield Frame::trailers(trailers.to_http());
         }
     }
 }

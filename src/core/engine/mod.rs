@@ -9,6 +9,8 @@ mod clients;
 #[cfg(test)]
 mod dependency_tests;
 mod in_flight;
+mod own_address;
+mod passing_body;
 mod receive;
 mod recording;
 mod reply;
@@ -16,7 +18,6 @@ mod rules;
 mod send;
 mod target;
 mod tunnel_sessions;
-mod upstream_body;
 mod websocket;
 mod wire;
 
@@ -26,7 +27,7 @@ pub(crate) use recording::{TerminalSessionGuard, end_of_response};
 pub(crate) use send::{Patience, UpstreamReply};
 pub(crate) use target::PreparedUpstream;
 pub(crate) use tunnel_sessions::TunnelSession;
-pub(crate) use websocket::{NotOpened, UpstreamWebSocket};
+pub(crate) use websocket::{NotOpened, UpstreamWebSocket, new_websocket};
 pub use wire::{is_binary_content_type, protocol_label};
 
 use crate::middleware::{
@@ -38,21 +39,20 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use clients::{ClientSettings, UpstreamClients};
+use own_address::OwnAddress;
 use reply::Delivery;
 use reqwest::Client;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 use tokio::sync::{Mutex, RwLock};
 use tracing::instrument;
 
-/// Default for `Config.stream_threshold_bytes` / `ProxyEngineConfig.stream_threshold_bytes`:
-/// responses larger than this (or chunked, regardless of size) are streamed
-/// rather than fully buffered. Kept as the fallback for tests and the config
-/// default function rather than a hardcoded engine-level constant. Configure it
-/// with `OPROXY_STREAM_THRESHOLD_BYTES`; see
-/// `docs/configuration.md`.
+/// The default of `Config.stream_threshold_bytes`.
 pub const DEFAULT_STREAM_THRESHOLD_BYTES: u64 = 512 * 1024; // 512 KB
 
 /// Whether `OPROXY_INSECURE_UPSTREAM` is set, disabling upstream TLS
@@ -78,15 +78,9 @@ pub struct ProxyEngine {
     pub mitm_enabled: bool,
     short_circuit_session_manager: Arc<RwLock<Option<crate::session::SharedSessionManager>>>,
     max_body_bytes: Arc<AtomicUsize>,
-    /// Responses at or below this size (and not chunked/SSE) are buffered;
-    /// larger ones are streamed straight through instead. Not currently
-    /// hot-reloadable (config/env-only), unlike `max_body_bytes`.
+    /// See `Config.stream_threshold_bytes`.
     stream_threshold_bytes: u64,
-    pub(crate) bind_port: u16,
-    pub(crate) bind_host: String,
-    /// LAN/host IPs of this proxy, resolved once at construction. Used for
-    /// self-proxy loop detection when bound to a wildcard address.
-    self_lan_hosts: Vec<String>,
+    pub(crate) own_address: OwnAddress,
     /// If set, injected as `alt-svc` on every forwarded response to advertise
     /// the HTTP/3 listener. Built once from `Config.http3_port` at startup.
     /// Set once during startup via [`ProxyEngine::set_alt_svc_header`]; a
@@ -112,7 +106,7 @@ pub struct ProxyEngine {
 ///     middleware_chain: Arc::new(RwLock::new(MiddlewareChain::new())),
 ///     ca: None,
 ///     mitm_enabled: false,
-///     bind_port: 8080,
+///     bind_ports: vec![8080],
 ///     bind_host: "127.0.0.1".to_string(),
 ///     timeout_secs: 30,
 ///     max_body_bytes: 10 * 1024 * 1024,
@@ -128,12 +122,12 @@ pub struct ProxyEngineConfig {
     pub middleware_chain: Arc<RwLock<MiddlewareChain>>,
     pub ca: Option<Arc<crate::certs::CertificateAuthority>>,
     pub mitm_enabled: bool,
-    pub bind_port: u16,
+    /// Every TCP port that oproxy listens on.
+    pub bind_ports: Vec<u16>,
     pub bind_host: String,
     pub timeout_secs: u64,
     pub max_body_bytes: usize,
-    /// Configured streaming threshold; responses above this size are relayed
-    /// without full buffering.
+    /// See `Config.stream_threshold_bytes`.
     pub stream_threshold_bytes: u64,
     pub pool_max_idle_per_host: usize,
     pub pool_idle_timeout_secs: u64,
@@ -150,7 +144,7 @@ impl Default for ProxyEngineConfig {
             middleware_chain: Arc::new(RwLock::new(MiddlewareChain::new())),
             ca: None,
             mitm_enabled: false,
-            bind_port: 8080,
+            bind_ports: vec![8080],
             bind_host: "127.0.0.1".to_string(),
             timeout_secs: 30,
             max_body_bytes: 10 * 1024 * 1024,
@@ -169,7 +163,7 @@ impl ProxyEngine {
             middleware_chain,
             ca,
             mitm_enabled,
-            bind_port,
+            bind_ports,
             bind_host,
             timeout_secs,
             max_body_bytes,
@@ -180,9 +174,9 @@ impl ProxyEngine {
             dns_overrides,
         } = config;
         let settings = ClientSettings {
-            timeout: std::time::Duration::from_secs(timeout_secs),
+            timeout: (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs)),
             max_idle_per_host: pool_max_idle_per_host,
-            idle_timeout: std::time::Duration::from_secs(pool_idle_timeout_secs),
+            idle_timeout: Duration::from_secs(pool_idle_timeout_secs),
         };
         Self {
             clients: RwLock::new(UpstreamClients::new(settings, upstream_proxy)),
@@ -193,11 +187,7 @@ impl ProxyEngine {
             short_circuit_session_manager: Arc::new(RwLock::new(None)),
             max_body_bytes: Arc::new(AtomicUsize::new(max_body_bytes)),
             stream_threshold_bytes,
-            bind_port,
-            bind_host,
-            self_lan_hosts: crate::setup::public_lan_ip_for_setup()
-                .map(|h| vec![h.to_ascii_lowercase()])
-                .unwrap_or_default(),
+            own_address: OwnAddress::new(&bind_host, bind_ports),
             alt_svc_header: std::sync::OnceLock::new(),
         }
     }
@@ -212,6 +202,13 @@ impl ProxyEngine {
     /// Returns a clone of the HTTP client (cheap — reqwest::Client is Arc-wrapped internally).
     pub async fn http_client(&self) -> Client {
         self.clients.read().await.default.timed.clone()
+    }
+
+    /// How long to wait for the reply to a request that oproxy makes now.
+    pub(crate) async fn limited_patience(&self) -> Patience {
+        let limit = self.clients.read().await.timeout();
+        let deadline = limit.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
+        deadline.map_or(Patience::Unlimited, Patience::Until)
     }
 
     /// Rebuilds both clients with a new upstream proxy URL. Pass None to disable proxy.
@@ -236,8 +233,6 @@ impl ProxyEngine {
         self.max_body_bytes.store(v, Ordering::Relaxed);
     }
 
-    /// Returns the response-size threshold above which (or when chunked/SSE,
-    /// regardless of size) a response is streamed rather than buffered.
     /// See `Config.stream_threshold_bytes`.
     pub fn stream_threshold_bytes(&self) -> u64 {
         self.stream_threshold_bytes
@@ -286,9 +281,16 @@ impl ProxyEngine {
         request: Request<Body>,
         destination: Option<String>,
     ) -> Result<Response, Ended> {
-        let (mut exchange, body) = self.receive_request(request, destination).await?;
+        let (mut exchange, mut body) = self.receive_request(request, destination).await?;
         self.apply_request_rules(&mut exchange).await?;
-        let upstream = self.prepare_upstream(&mut exchange).await?;
+        if exchange.request.shows_body() {
+            // A rule wrote a body of its own, for which it did not need the other.
+            body = RequestBody::Held;
+            exchange.rules_skipped = false;
+        }
+        let upstream = self
+            .prepare_upstream(&mut exchange, Patience::Unlimited)
+            .await?;
 
         let observers = self.observers(&exchange).await;
         let mut reply = self

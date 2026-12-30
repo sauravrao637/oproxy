@@ -492,6 +492,29 @@ mod tests {
         assert_eq!(req.path, "custom.json");
     }
 
+    #[test]
+    fn sessions_are_grouped_by_the_first_digit_of_their_status() {
+        let groups = [
+            (101, "1"),
+            (204, "2"),
+            (301, "3"),
+            (404, "4"),
+            (503, "5"),
+            (0, "-"),
+        ];
+        for (status, group) in groups {
+            let session = Exchange {
+                response: Some(ResponseContext {
+                    status,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(status_bucket(&session), group);
+        }
+        assert_eq!(status_bucket(&Exchange::default()), "-");
+    }
+
     fn make_handler() -> ApiHandler {
         let sm = Arc::new(SessionManager::new(10_000));
         ApiHandler::new(sm, Arc::new(BreakpointManager::new()))

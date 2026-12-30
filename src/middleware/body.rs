@@ -17,7 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 
-use super::{HeaderMap, content_type_of, is_content_encoded};
+use super::{HeaderMap, content_type_of, is_content_encoded, is_grpc};
 use crate::core::engine::is_binary_content_type;
 
 pub(crate) const BASE64: &str = "base64";
@@ -35,7 +35,9 @@ pub(crate) fn is_text(body: &[u8], headers: &HeaderMap) -> bool {
 /// A gRPC message held by a breakpoint comes without its frame and can look like
 /// text, but it holds the lengths of its fields, so editing it as text breaks it.
 fn is_held_grpc_message(headers: &HeaderMap) -> bool {
-    headers.contains_key("x-oproxy-grpc-direction") && !content_type_of(headers).contains("json")
+    is_grpc(headers)
+        && headers.contains_key("x-oproxy-grpc-direction")
+        && !content_type_of(headers).contains("json")
 }
 
 /// The body as text, if nothing is lost by treating it that way.
@@ -111,6 +113,8 @@ mod tests {
             Some(BASE64)
         );
         assert_eq!(encode(b"{}", &held("application/grpc+json")).1, None);
+        // Clients can send this header as well.
+        assert_eq!(encode(b"text", &held("text/plain")).1, None);
     }
 
     #[test]

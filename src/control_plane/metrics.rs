@@ -261,6 +261,9 @@ mod tests {
         assert_eq!(metrics["imported_sessions"], 1);
         assert_eq!(metrics["inspected_requests"], 3);
         assert_eq!(metrics["error_count"], 1);
+        assert_eq!(metrics["avg_latency_ms"], 12);
+        assert_eq!(metrics["avg_request_size_bytes"], 3);
+        assert_eq!(metrics["avg_response_size_bytes"], 5);
         assert_eq!(metrics["sessions"]["captured"], 4);
         assert_eq!(metrics["sessions"]["active_without_response"], 1);
         assert_eq!(metrics["sessions"]["completed"], 3);

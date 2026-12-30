@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 
+use crate::core::forward::BodyHint;
 use crate::middleware::{Middleware, MiddlewareAction, RequestContext};
 use crate::session::JwtInfo;
 
@@ -80,13 +81,8 @@ impl Middleware for JwtInspectorMiddleware {
         "JwtInspectorMiddleware"
     }
 
-    fn body_hint(
-        &self,
-        _head: &crate::middleware::RequestContext,
-    ) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
+        BodyHint::PASSING
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

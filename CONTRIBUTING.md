@@ -150,6 +150,9 @@ This runs `cargo clippy --all-targets --all-features -- -D warnings`.
 
 ### Testing
 
+A bug fix comes with a test that fails without the fix. Undo the fix once and watch the test
+fail: a test that never failed proves nothing.
+
 oproxy has these test suites:
 
 #### Rust Unit and Integration Tests
@@ -162,10 +165,12 @@ This runs `RUSTFLAGS="-D warnings" cargo test --all-features`, which:
 - Treats all warnings as errors
 - Tests all feature flags including `http3` and `otel`
 
-Three of the integration tests guard what a proxy must never get wrong:
+Four of the integration tests guard what a proxy must never get wrong:
 
 - `tests/test_transparency.rs` sends random exchanges directly and through oproxy, and
   compares the bytes. `PROPTEST_CASES` sets how many.
+- `tests/test_access.rs` asks for the admin API in every way there is, and compares who gets
+  in with one function that says who should.
 - `tests/test_traffic_changes.rs` applies every kind of change to every way of sending, and
   compares what arrives with what the session shows.
 - `tests/test_failures.rs` covers sides that stall, leave or break off, full pools and
@@ -215,6 +220,19 @@ make fuzz FUZZ_SECONDS=60
 A failure leaves its input in `fuzz/artifacts/`. Turn it into a unit test next to the parser
 with the fix. When you add a parser, add a target, and turn on the three lints that the
 existing ones have at the top of the file: no unchecked arithmetic, indexing or slicing.
+
+#### Mutation Check
+
+Tests that pass may still notice nothing. This breaks the code you changed in small ways, one
+at a time, and lists the changes that no test notices. It needs
+`cargo install cargo-mutants --locked`:
+
+```bash
+make mutants BASE=origin/master
+```
+
+Add a test for each, unless the change does no harm. PRs that are not drafts get the list in the
+summary of the "Mutation check" workflow.
 
 #### Real Clients
 

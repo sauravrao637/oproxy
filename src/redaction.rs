@@ -260,9 +260,6 @@ fn collect_sensitive_json_values(value: &serde_json::Value, key: &str, out: &mut
         serde_json::Value::Number(n) if is_sensitive_key(key) => {
             push_sensitive_value(out, &n.to_string())
         }
-        serde_json::Value::Bool(b) if is_sensitive_key(key) => {
-            push_sensitive_value(out, &b.to_string())
-        }
         _ => {}
     }
 }
@@ -385,16 +382,19 @@ mod tests {
             "Bearer request-token".to_string(),
         );
 
-        let values = sensitive_values(&headers, r#"{"token":"body-token","name":"dev"}"#);
+        let values = sensitive_values(
+            &headers,
+            r#"{"token":"body-token","name":"dev","password":true}"#,
+        );
         let redacted = redact_known_values(
-            "echo Bearer request-token and body-token but keep dev",
+            "echo Bearer request-token and body-token but keep dev and true",
             &values,
         );
 
         assert!(redacted.contains(REDACTED));
         assert!(!redacted.contains("request-token"));
         assert!(!redacted.contains("body-token"));
-        assert!(redacted.contains("dev"));
+        assert!(redacted.contains("dev and true"));
     }
 
     #[test]

@@ -155,7 +155,7 @@ async fn assert_intercepted_tls(
         engine.clients.write().await.default = clients::ClientSet {
             timed: client.clone(),
             streaming: client.clone(),
-            upgrading: client,
+            http1: client,
         };
     }
 
@@ -174,7 +174,7 @@ async fn assert_intercepted_tls(
     let intercepted_client = crate::transport::tls::InterceptedClient {
         transport: crate::transport::TransportContext {
             engine,
-            handshake_timeout: Duration::from_secs(5),
+            handshake_timeout: None,
             ..crate::transport::TransportContext::for_tests()
         },
         peer: None,
@@ -348,7 +348,7 @@ async fn downstream_tls_rejects_unknown_ca_and_wrong_hostname_without_capture() 
         let intercepted_client = crate::transport::tls::InterceptedClient {
             transport: crate::transport::TransportContext {
                 engine,
-                handshake_timeout: Duration::from_secs(5),
+                handshake_timeout: None,
                 ..crate::transport::TransportContext::for_tests()
             },
             peer: None,

@@ -19,8 +19,8 @@ Configuration precedence is:
 | `log.dir` | `OPROXY_LOG_DIR` | `.` | `.` |
 | `log.file` | none | `server.log` | `server.log` |
 | `timeout_secs` | none | `30` | `30` |
-| `connect_timeout_secs` | `OPROXY_CONNECT_TIMEOUT_SECS` | `10` | `10` |
-| `handshake_timeout_secs` | `OPROXY_HANDSHAKE_TIMEOUT_SECS` | `10` | `10` |
+| `connect_timeout_secs` | `OPROXY_CONNECT_TIMEOUT_SECS` | `0` (never) | `0` |
+| `handshake_timeout_secs` | `OPROXY_HANDSHAKE_TIMEOUT_SECS` | `0` (never) | `0` |
 | `idle_timeout_secs` | `OPROXY_IDLE_TIMEOUT_SECS` | `0` (never) | `0` |
 | `shutdown_grace_secs` | `OPROXY_SHUTDOWN_GRACE_SECS` | `10` | `10` |
 | `max_body_bytes` | `OPROXY_MAX_BODY_BYTES` | `10485760` | `10485760` |
@@ -104,56 +104,50 @@ available there).
 ### Timeouts and shutdown
 
 - `timeout_secs` limits requests that oproxy makes for you, such as Compose and replays,
-  from start to finish. Proxied traffic has no total limit, so long downloads and streams work.
-- `connect_timeout_secs` and `handshake_timeout_secs` limit setting up connections.
+  from start to finish. `0` waits forever. Proxied traffic has no such limit, so long downloads
+  and streams work.
+- `connect_timeout_secs` limits connecting a tunnel or WebSocket to its server, and
+  `handshake_timeout_secs` the TLS and SOCKS5 handshakes of clients. Both are off by default:
+  the operating system gives up on a server that does not answer, and a client may take its
+  time. A WebSocket has the sum of both limits to open, if both are set.
 - `idle_timeout_secs` closes a client connection once no data has moved in either direction
   for that long. It is off by default: how long to wait is up to the client and the server.
   When you set it, it also applies to tunnels, WebSockets, event streams and requests held at
   a breakpoint. HTTP/3 has its own idle limit.
 - When all `max_connections` are in use, the connection that has waited longest for a request
-  makes room for a new client. Requests in progress are never closed for this, so set
-  `idle_timeout_secs` if you share oproxy with clients that may get stuck in the middle of one.
+  or is still in its handshake makes room for a new client. Requests in progress are never
+  closed for this, so set `idle_timeout_secs` if you share oproxy with clients that may get
+  stuck in the middle of one.
 - On shutdown, requests in progress get `shutdown_grace_secs` to finish. Live streams and
   tunnels that oproxy does not decrypt close at once. A second Ctrl+C stops without waiting.
 
-### `max_body_bytes` and large request/response bodies
+### `max_body_bytes` and large bodies
 
-`max_body_bytes` caps how much of a single request or response body is
-*buffered in memory* for inspection/rewrite - it does not cap what's actually
-forwarded:
+Bodies pass on as they arrive, in both directions, and the session keeps a copy.
+`max_body_bytes` limits that copy, never the traffic: a body of 18 MB reaches the other side in
+full, and the session shows its first 10 MB. Such a session has a **CUT** badge and the tag
+`request-cut` or `response-cut`.
 
-- A **request** whose `Content-Length` is already known and exceeds
-  `max_body_bytes` is streamed straight through to the upstream server
-  unbuffered, instead of being rejected. A chunked request (no
-  `Content-Length`) that only turns out to be large mid-upload is still
-  buffered up to the cap and rejected with `413` if it's exceeded - only the
-  known-length case is streamed today.
-- A **response** that is `text/event-stream`, chunked, or larger than
-  `stream_threshold_bytes` (default 512 KB, `OPROXY_STREAM_THRESHOLD_BYTES`)
-  is always streamed straight through to the client unbuffered, regardless of
-  `max_body_bytes` (the streamed body is separately teed into a capped copy
-  for the recorded session, bounded by `max_body_bytes`). Chunked/SSE
-  responses stream unconditionally regardless of this threshold; it only
-  controls the size cutoff for responses that declare a `Content-Length`.
+oproxy waits for a complete body only if something you set up needs it:
 
-Changing the body of a response needs all of it. oproxy therefore holds back a chunked or
-large response when a matching rewrite rule replaces its body, a matching response
-breakpoint edits it, or an enabled Lua script mentions `response`. The client then gets it
-once it is complete. Other responses still stream.
+- a matching rewrite rule replaces text in it;
+- a matching breakpoint lets you edit it;
+- a Lua script is enabled. Replies are held only if a script mentions `response`;
+- a matching mock or Map Local rule answers instead of the server;
+- a rule is for GraphQL and a JSON request may be a GraphQL call.
 
-Two kinds of response are never held, so body rules do not apply to them:
+It then passes the body on once it is complete. That is impossible for bodies larger than
+`max_body_bytes`, live streams such as `text/event-stream` and newline-delimited JSON, gRPC
+replies, and replies that break off. They pass unchanged, and their session has the tag
+`request-rules-skipped` or `body-rules-skipped`. Changes to headers and the status still apply.
+Scripts find that such a `body` is `nil`: they can set another one, but adding to it fails.
+A live upload that announces its length counts as an ordinary one. To change gRPC messages, use
+a breakpoint for messages. If you add one during a call that announced its length, it holds the
+messages of the next call.
+Raise `max_body_bytes` to change larger bodies. A compressed reply counts by its unpacked size.
 
-- those larger than `max_body_bytes`. Raise it to change them;
-- live streams such as `text/event-stream` and newline-delimited JSON, which may never end.
-
-A compressed response counts by its unpacked size, and is passed on still compressed when
-that is over the limit.
-
-They reach the client unchanged, and their session is tagged `body-rules-skipped`. Header
-and status changes apply to every response.
-
-A request whose `Content-Length` exceeds `max_body_bytes` is not held either, so rules
-cannot change its body. Its session is tagged `streamed`.
+Breakpoints hold only the head of requests that are chunked or larger than
+`stream_threshold_bytes`. Rules can match these by the body mode `stream_bytes`.
 
 ### `advertised_host` and the setup wizard in containers
 
@@ -201,8 +195,8 @@ log:
   file: server.log
 
 timeout_secs: 30
-connect_timeout_secs: 10
-handshake_timeout_secs: 10
+connect_timeout_secs: 0
+handshake_timeout_secs: 0
 idle_timeout_secs: 0
 shutdown_grace_secs: 10
 max_body_bytes: 10485760

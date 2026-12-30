@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
+use crate::core::forward::BodyHint;
 use crate::middleware::{
     HeaderMap, Middleware, MiddlewareAction, RequestContext, ResponseContext, apply_message_edits,
-    full_body_if,
 };
 use crate::session::{FlowRuleKind, RequestFlowEvent};
 
@@ -243,14 +243,16 @@ fn inject_request(
     lua: &Lua,
     method: &str,
     uri: &str,
-    body: &[u8],
+    body: Option<&[u8]>,
     headers: &HashMap<String, String>,
 ) -> mlua::Result<()> {
     let request = lua.create_table()?;
     request.set("method", method)?;
     request.set("uri", uri)?;
-    // Lua strings hold any bytes, so scripts see the body exactly as sent.
-    request.set("body", lua.create_string(body)?)?;
+    // Lua strings hold any bytes, so scripts see the body exactly as sent. One that
+    // passes unseen is `nil`, so that adding to it fails instead of replacing it.
+    let body = body.map(|body| lua.create_string(body)).transpose()?;
+    request.set("body", body)?;
 
     let header_table = lua.create_table()?;
     for (k, v) in headers {
@@ -266,7 +268,7 @@ fn extract_request(
     lua: &Lua,
     method: &mut String,
     uri: &mut String,
-    body: &mut Vec<u8>,
+    body: &mut Option<Vec<u8>>,
     headers: &mut HashMap<String, String>,
 ) -> mlua::Result<()> {
     let request: mlua::Table = lua.globals().get("request")?;
@@ -278,7 +280,7 @@ fn extract_request(
         *uri = new_uri;
     }
     if let Ok(new_body) = request.get::<mlua::LuaString>("body") {
-        *body = new_body.as_bytes().to_vec();
+        *body = Some(new_body.as_bytes().to_vec());
     }
     *headers = extract_headers(&request)?;
     Ok(())
@@ -309,12 +311,13 @@ fn with_repeated_values(scripted: HashMap<String, String>, original: &HeaderMap)
 fn inject_response(
     lua: &Lua,
     status: u16,
-    body: &[u8],
+    body: Option<&[u8]>,
     headers: &HashMap<String, String>,
 ) -> mlua::Result<()> {
     let response = lua.create_table()?;
     response.set("status", status)?;
-    response.set("body", lua.create_string(body)?)?;
+    let body = body.map(|body| lua.create_string(body)).transpose()?;
+    response.set("body", body)?;
 
     let header_table = lua.create_table()?;
     for (k, v) in headers {
@@ -329,7 +332,7 @@ fn inject_response(
 fn extract_response(
     lua: &Lua,
     status: &mut u16,
-    body: &mut Vec<u8>,
+    body: &mut Option<Vec<u8>>,
     headers: &mut HashMap<String, String>,
 ) -> mlua::Result<()> {
     let response: mlua::Table = lua.globals().get("response")?;
@@ -337,7 +340,7 @@ fn extract_response(
         *status = new_status;
     }
     if let Ok(new_body) = response.get::<mlua::LuaString>("body") {
-        *body = new_body.as_bytes().to_vec();
+        *body = Some(new_body.as_bytes().to_vec());
     }
     *headers = extract_headers(&response)?;
     Ok(())
@@ -346,7 +349,7 @@ fn extract_response(
 struct RequestScriptOutcome {
     method: String,
     uri: String,
-    body: Vec<u8>,
+    body: Option<Vec<u8>>,
     headers: HashMap<String, String>,
     abort: Option<(u16, Vec<u8>)>,
     failures: Vec<Failure>,
@@ -358,7 +361,7 @@ impl Runner {
         scripts: Vec<LuaScript>,
         method: String,
         uri: String,
-        body: Vec<u8>,
+        body: Option<Vec<u8>>,
         headers: HashMap<String, String>,
     ) -> RequestScriptOutcome {
         let mut outcome = RequestScriptOutcome {
@@ -370,7 +373,8 @@ impl Runner {
             failures: Vec::new(),
         };
         for script in scripts {
-            let run = self.run(&script, Half::Request, outcome.body.len(), |lua| {
+            let size = outcome.body.as_ref().map_or(0, Vec::len);
+            let run = self.run(&script, Half::Request, size, |lua| {
                 let RequestScriptOutcome {
                     method,
                     uri,
@@ -379,7 +383,7 @@ impl Runner {
                     abort,
                     ..
                 } = &mut outcome;
-                inject_request(lua, method, uri, body, headers)?;
+                inject_request(lua, method, uri, body.as_deref(), headers)?;
                 exec_within(self.limits.time, lua, &script.code)?;
                 *abort = check_abort(lua);
                 if abort.is_none() {
@@ -399,7 +403,7 @@ impl Runner {
         &self,
         scripts: Vec<LuaScript>,
         status: u16,
-        body: Vec<u8>,
+        body: Option<Vec<u8>>,
         headers: HashMap<String, String>,
     ) -> ResponseScriptOutcome {
         let mut outcome = ResponseScriptOutcome {
@@ -409,14 +413,15 @@ impl Runner {
             failures: Vec::new(),
         };
         for script in scripts {
-            let run = self.run(&script, Half::Response, outcome.body.len(), |lua| {
+            let size = outcome.body.as_ref().map_or(0, Vec::len);
+            let run = self.run(&script, Half::Response, size, |lua| {
                 let ResponseScriptOutcome {
                     status,
                     body,
                     headers,
                     ..
                 } = &mut outcome;
-                inject_response(lua, *status, body, headers)?;
+                inject_response(lua, *status, body.as_deref(), headers)?;
                 exec_within(self.limits.time, lua, &script.code)?;
                 extract_response(lua, status, body, headers)
             });
@@ -465,7 +470,7 @@ impl Runner {
 
 struct ResponseScriptOutcome {
     status: u16,
-    body: Vec<u8>,
+    body: Option<Vec<u8>>,
     headers: HashMap<String, String>,
     failures: Vec<Failure>,
 }
@@ -510,12 +515,12 @@ impl Middleware for LuaEngineMiddleware {
         "LuaEngineMiddleware"
     }
 
-    fn body_hint(&self, head: &RequestContext) -> crate::core::forward::BodyHint {
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
         // Scripts have no location, so any enabled one may want the body.
-        full_body_if(head, |_| match self.scripts.try_read() {
-            Ok(scripts) => scripts.iter().any(|script| script.enabled),
-            Err(_) => true,
-        })
+        match self.scripts.try_read() {
+            Ok(scripts) if !scripts.iter().any(|script| script.enabled) => BodyHint::PASSING,
+            _ => BodyHint::FullBody,
+        }
     }
 
     async fn wants_response_body(&self, _head: &ResponseContext) -> bool {
@@ -543,7 +548,7 @@ impl Middleware for LuaEngineMiddleware {
         let runner = self.runner.clone();
         let method = ctx.method.clone();
         let uri = ctx.uri.clone();
-        let body = ctx.body.to_vec();
+        let body = ctx.shows_body().then(|| ctx.body.to_vec());
         let headers: HashMap<String, String> = ctx.headers.clone().into();
 
         let outcome = match tokio::task::spawn_blocking(move || {
@@ -575,12 +580,13 @@ impl Middleware for LuaEngineMiddleware {
             return MiddlewareAction::StopAndReturn;
         }
 
+        ctx.body_passes &= outcome.body.is_none();
         ctx.apply_edits(RequestContext {
             method: outcome.method,
             uri: outcome.uri,
             host: ctx.host.clone(),
             headers: with_repeated_values(outcome.headers, &ctx.headers),
-            body: outcome.body.into(),
+            body: outcome.body.map_or_else(Bytes::new, Bytes::from),
             ..Default::default()
         });
         MiddlewareAction::Continue
@@ -601,7 +607,7 @@ impl Middleware for LuaEngineMiddleware {
 
         let runner = self.runner.clone();
         let status = ctx.status;
-        let body = ctx.body.to_vec();
+        let body = ctx.shows_body().then(|| ctx.body.to_vec());
         let headers: HashMap<String, String> = ctx.headers.clone().into();
 
         let outcome = match tokio::task::spawn_blocking(move || {
@@ -620,13 +626,10 @@ impl Middleware for LuaEngineMiddleware {
             ctx.push_flow(failure.into());
         }
         ctx.status = outcome.status;
+        ctx.response_body_observer_pending &= outcome.body.is_none();
         let headers = with_repeated_values(outcome.headers, &ctx.headers);
-        apply_message_edits(
-            &mut ctx.headers,
-            &mut ctx.body,
-            headers,
-            outcome.body.into(),
-        );
+        let body = outcome.body.map_or_else(Bytes::new, Bytes::from);
+        apply_message_edits(&mut ctx.headers, &mut ctx.body, headers, body);
         MiddlewareAction::Continue
     }
 }

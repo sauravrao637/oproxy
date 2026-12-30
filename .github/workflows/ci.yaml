@@ -160,5 +160,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Look for a job that did not succeed
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
-        run: exit 1
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        # A search for failed, cancelled and skipped jobs missed one that got no machine.
+        run: |
+          echo "$RESULTS"
+          [[ "$RESULTS" =~ ^success(,success)*$ ]]

@@ -102,6 +102,7 @@ For browser HTTPS capture, configure the browser or OS to use `127.0.0.1:8080` a
 - [HTTPS MITM](docs/https-mitm.md)
 - [Assistant](docs/assistant.md)
 - [Configuration](docs/configuration.md)
+- [What oproxy changes](docs/transparency.md)
 - [Security](docs/security.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Architecture](architecture.md)

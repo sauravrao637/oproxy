@@ -17,7 +17,7 @@ test.describe('Encoded response captures', () => {
         'content-encoding': 'gzip', ...(mime ? { 'content-type': mime } : {}),
       }, responseBody: encoded });
       session.response.body_encoding = 'base64';
-      session.tags = ['streamed'];
+      session.tags = ['response-cut'];
       await importSession(request, session);
       const detail = await request.get('/api/sessions/encoded-capture');
       expect(detail.ok()).toBeTruthy();
@@ -30,7 +30,7 @@ test.describe('Encoded response captures', () => {
       await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
       const panel = page.locator('.detail-panel');
       await expect(panel).toContainText('Encoded capture withheld');
-      await expect(panel).toContainText('may be truncated');
+      await expect(panel).toContainText('only the beginning is shown');
       await expect(panel).not.toContainText(encoded);
       await expect(panel).not.toContainText('private-capture-secret');
       await expect(panel.locator('.code')).toHaveCount(0);
