@@ -519,6 +519,9 @@ function LocationEditor({ loc, onChange }) {
   const [advOpen, setAdvOpen] = React.useState(() => locationHasAdvanced(loc));
   const lbl = { fontSize: 12, color: 'var(--text-faint)', whiteSpace: 'nowrap' };
   const example = patternExample(loc.path, loc.mode || 'glob');
+  const queryHint = loc.mode === 'regex'
+    ? { placeholder: 'key=value', title: 'Looked for anywhere in the query' }
+    : { placeholder: '*key=value*', title: 'Compared with the whole query, so put * on both sides to find one parameter' };
 
   return (
     <div style={{ background: 'rgba(0,0,0,0.04)', borderRadius: 6, padding: '10px 12px', marginBottom: 10 }}>
@@ -575,7 +578,7 @@ function LocationEditor({ loc, onChange }) {
       {advOpen && (
         <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr max-content 1fr', gap: '5px 10px', alignItems: 'center', marginTop: 8 }}>
           <span style={lbl}>Query</span>
-          <input className="cmp-input" value={loc.query || ''} onChange={e => set('query', e.target.value)} placeholder="*key=value*" title="Compared with the whole query, so put * on both sides to find one parameter" />
+          <input className="cmp-input" value={loc.query || ''} onChange={e => set('query', e.target.value)} {...queryHint} />
           <span style={lbl}>Port</span>
           <input className="cmp-input" type="number" min="1" max="65535" value={loc.port || ''} onChange={e => set('port', e.target.value ? Number(e.target.value) : null)} placeholder="any" />
 

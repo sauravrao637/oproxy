@@ -45,13 +45,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A body that only claims to be JSON, or is nested deeply, no longer stops the page. Secrets that
   sit very deep in JSON are redacted too.
 - When a client leaves early, the session keeps the headers and the part of a live stream that
-  arrived. One whose mocked reply was dropped at a breakpoint no longer waits forever.
-- Redacted HAR files say correctly which bodies are incomplete, and such requests still count as
-  incomplete when they are imported.
+  arrived, and says how much arrived and whether that was more than oproxy keeps. One whose mocked
+  reply was dropped at a breakpoint no longer waits forever.
+- Redacted HAR files say correctly which bodies are incomplete, also after they were imported and
+  exported again. HAR files name the protocol that the client used, instead of always `HTTP/1.1`.
 - `abort` in a Lua script with a status that does not exist is recorded as the 403 that clients get.
-- An advertised host such as `büro.test` no longer turns HTTPS off.
+- An advertised host such as `büro.test` no longer turns HTTPS off, and the certificate also covers
+  one that is an IPv6 address in brackets.
+- Webhooks are not sent again once private addresses are no longer allowed.
 - Replays say why they failed. They ask first if oproxy has only part of the request, and
-  Compose and copied commands point it out. Binary WebSocket messages are replayed too.
+  Compose and copied commands point it out. A request that cannot be loaded is not sent or copied
+  without its body. Binary WebSocket messages are replayed too.
 - Sessions whose bodies made room for newer ones say so, also in HAR files, instead of looking empty.
 - Browser tabs with Compose no longer overwrite each other's collections and variables. Compose says
   so when the browser cannot store them, that credentials are not saved, and asks before you leave

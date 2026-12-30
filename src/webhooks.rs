@@ -183,13 +183,13 @@ async fn fire_webhook(
     payload: &str,
     signature: Option<&str>,
 ) -> DeliveryOutcome {
-    if let Err(error) = validate_webhook_destination(url, policy).await {
-        warn!("webhook {url} skipped: {error}");
-        return DeliveryOutcome::Error(error);
-    }
-
     let mut attempt = 1;
     loop {
+        // The choice to allow private addresses can change between attempts.
+        if let Err(error) = validate_webhook_destination(url, policy).await {
+            warn!("webhook {url} skipped: {error}");
+            return DeliveryOutcome::Error(error);
+        }
         match send_webhook(client, url, payload, signature).await {
             Ok(resp) => {
                 info!("webhook {url} fired, status {}", resp.status());
@@ -318,6 +318,27 @@ mod tests {
         assert_eq!(decoded.id, "abc");
         assert_eq!(decoded.events.len(), 2);
         assert_eq!(decoded.secret.as_deref(), Some("s3cr3t"));
+    }
+
+    #[tokio::test]
+    async fn retries_stop_once_private_addresses_are_off() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let policy = crate::security::AdminEgressPolicy::new(true, true);
+        let refuse = async {
+            drop(listener.accept().await.unwrap());
+            policy.allow_private_targets(false);
+            listener.accept().await
+        };
+        let client = reqwest::Client::new();
+        let outcome = tokio::select! {
+            outcome = fire_webhook(&client, &policy, &url, "{}", None) => outcome,
+            _ = refuse => panic!("it was called again"),
+        };
+        let DeliveryOutcome::Error(reason) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(reason.contains("private"), "{reason}");
     }
 
     #[tokio::test]

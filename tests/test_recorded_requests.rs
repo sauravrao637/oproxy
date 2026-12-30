@@ -119,6 +119,47 @@ async fn private_addresses_can_be_allowed_while_it_runs() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+/// Clients end most live streams, and a download can be given up as well.
+#[tokio::test]
+async fn replies_that_clients_leave_show_how_much_arrived() {
+    use axum::{body::Body, http::header::CONTENT_TYPE};
+    use futures_util::{StreamExt, stream};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let reply = async |uri: axum::http::Uri| {
+        let start = stream::iter([Ok::<_, std::io::Error>("a".repeat(100))]);
+        let mime = uri.path().trim_start_matches('/').to_string();
+        let body = Body::from_stream(start.chain(stream::pending()));
+        ([(CONTENT_TYPE, mime)], body)
+    };
+    let router = axum::Router::new().fallback(reply);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    for (limit, mime, kept, tags) in [
+        (60, "text/event-stream", 60, json!(["response-cut"])),
+        (100, "text/event-stream", 100, json!([])),
+        (60, "text/plain", 0, json!(["response-cut"])),
+        (100, "text/plain", 0, json!([])),
+    ] {
+        let (app, directory) = Application::with_settings(json!({"max_body_bytes": limit})).await;
+        let url = format!("http://{origin}/{mime}");
+        let mut reply = client_of(&app).get(url).send().await.unwrap();
+        assert_eq!(reply.chunk().await.unwrap().unwrap().len(), 100);
+        drop(reply);
+        let session = &app.finished_sessions(1).await[0];
+        assert_eq!(session["response"]["status"], 499);
+        let body = session["response"]["body"].as_str().unwrap();
+        assert_eq!(body.len(), kept, "{limit} {mime}");
+        assert_eq!(
+            session["metrics"]["response_size_bytes"], 100,
+            "{limit} {mime}"
+        );
+        assert_eq!(session["tags"], tags, "{limit} {mime}");
+        drop(app);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
 /// It would look as if the client still waited.
 #[tokio::test]
 async fn a_dropped_reply_of_a_rule_ends_its_session() {
@@ -153,7 +194,9 @@ async fn a_dropped_reply_of_a_rule_ends_its_session() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    let (reply, ()) = tokio::join!(reply, drop_it);
+    let drop_it = tokio::time::timeout(Duration::from_secs(5), drop_it);
+    let (reply, dropped) = tokio::join!(reply, drop_it);
+    dropped.expect("the breakpoint held nothing");
     assert_eq!(reply.status(), 403);
     let session = &app.finished_sessions(1).await[0];
     assert_eq!(session["response"]["status"], 403, "{session:#}");

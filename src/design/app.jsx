@@ -376,7 +376,7 @@ function adaptExchange(exchange, idx) {
     // The bodies exactly as recorded, for replaying and saving. The fields after
     // these are for display.
     reqCapture: { body: req.body || '', body_encoding: req.body_encoding },
-    incomplete: isWs ? wsFrames.some(f => isClientWsFrame(f) && isFrameCut(f)) : req.full_size != null,
+    incomplete: isWs ? wsFrames.some(f => isClientMessage(f) && isFrameCut(f)) : req.full_size != null,
     resCapture: { body: res?.body || '', body_encoding: res?.body_encoding },
     reqBodyRaw: reqText ?? req.body,
     reqBodyEncoding: reqText === null ? 'base64' : null,
@@ -475,9 +475,11 @@ const hexToBase64 = hex => btoa((hex.match(/../g) || []).map(byte => String.from
 
 const WS_MESSAGES = { 1: 'text', 2: 'binary' };
 
-/** The messages that a client sent. Pings and the closing belong to its connection. */
+/** Whether a client sent this as a message. Pings and the closing belong to its connection. */
+const isClientMessage = frame => isClientWsFrame(frame) && frame.opcode in WS_MESSAGES;
+
 function clientMessages(s) {
-  return s.wsFrames.filter(frame => isClientWsFrame(frame) && WS_MESSAGES[frame.opcode]).map(frame => ({
+  return s.wsFrames.filter(isClientMessage).map(frame => ({
     opcode: WS_MESSAGES[frame.opcode],
     payload: frame.payload_text ?? hexToBase64(frame.payload_hex || ''),
   }));
@@ -1318,14 +1320,16 @@ function App() {
     } catch {}
   };
 
-  // The session list leaves out bodies, so load them before using one.
+  /** The session list leaves out bodies, so load them before using one. Says so and
+   * returns nothing if that fails. */
   const loadFullSession = async (s) => {
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}`);
-      const { exchange } = res.ok ? await res.json() : {};
-      if (exchange) return adaptExchange(exchange, Math.max(0, (s.idx || 1) - 1));
-    } catch {}
-    return s;
+      const res = await sendJson(`/api/sessions/${encodeURIComponent(s.id)}`, 'GET');
+      return adaptExchange((await res.json()).exchange, Math.max(0, (s.idx || 1) - 1));
+    } catch (error) {
+      showToast(`The request could not be loaded: ${error.message}`, true);
+      return null;
+    }
   };
 
   /** Sends a recorded request again. Says why if that is not possible. */
@@ -1351,7 +1355,8 @@ function App() {
   };
 
   const replaySessions = async (chosen) => {
-    const sources = await Promise.all(chosen.map(loadFullSession));
+    const sources = (await Promise.all(chosen.map(loadFullSession))).filter(Boolean);
+    if (sources.length === 0) return;
     const incomplete = sources.filter(source => source.incomplete).length;
     if (incomplete > 0 && !await confirmAction(
       `oproxy does not have all of ${sources.length === 1 ? 'this request' : plural(incomplete, 'request')}, so the server would get less than before. Replay anyway?`,
@@ -1367,8 +1372,9 @@ function App() {
   const replaySession = s => replaySessions([s]);
 
   const openSessionInCompose = async (s) => {
-    if (!s) return;
-    const request = sessionToComposeRequest(await loadFullSession(s));
+    const source = s && await loadFullSession(s);
+    if (!source) return;
+    const request = sessionToComposeRequest(source);
     if (!request) {
       showToast('Tunnel sessions are metadata-only and cannot be opened in Compose.', true);
       return;
@@ -1409,6 +1415,7 @@ function App() {
   const copySessionAs = async (s, format = 'command', raw = false) => {
     if (raw && !await confirmAction('Copy unredacted request data to the clipboard?', 'Copy')) return;
     const source = await loadFullSession(s);
+    if (!source) return;
     let text;
     if (format === 'command') {
       text = raw ? buildRawCurlFromSession(source) : buildCurlFromSession(source);

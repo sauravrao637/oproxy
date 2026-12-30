@@ -352,7 +352,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                   {s.tags.includes('ws')       && <span className="tag-badge ws">WS</span>}
                   {s.tags.includes('sse')      && <span className="tag-badge sse">SSE</span>}
                   {(s.tags.includes('request-cut') || s.tags.includes('response-cut'))
-                    && <span className="tag-badge cut" title="Passed on in full, but only the beginning of a body is kept">CUT</span>}
+                    && <span className="tag-badge cut" title="Passed on as it came, but only the beginning of a body is kept">CUT</span>}
                   {s.tags.includes('bodies-dropped')
                     && <span className="tag-badge cut" title="Its bodies made room for those of newer sessions">NO BODY</span>}
                 </td>

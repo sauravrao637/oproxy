@@ -476,6 +476,11 @@ enum WriteOp {
         body: bytes::Bytes,
         size: usize,
     },
+    RecordArrivedSize {
+        id: String,
+        size: usize,
+        is_cut: bool,
+    },
     RecordChangedRequest {
         id: String,
         request: Box<RequestContext>,
@@ -685,6 +690,16 @@ impl SessionManager {
         });
     }
 
+    /// Says how much of a reply arrived before its exchange broke off, and whether
+    /// that was more than oproxy keeps.
+    pub fn record_arrived_size(&self, id: &str, size: usize, is_cut: bool) {
+        self.enqueue(WriteOp::RecordArrivedSize {
+            id: id.to_string(),
+            size,
+            is_cut,
+        });
+    }
+
     /// Replaces a recorded request with the version that a rule, script or user
     /// changed it to.
     pub fn record_changed_request(&self, id: &str, request: RequestContext) {
@@ -864,6 +879,7 @@ pub trait ExchangeRecorder: Send + Sync {
     fn append_grpc_message(&self, id: &str, message: GrpcMessage);
     fn record_grpc_status(&self, id: &str, headers: &crate::middleware::HeaderMap);
     fn record_request_body(&self, id: &str, body: bytes::Bytes, size: usize);
+    fn record_arrived_size(&self, id: &str, size: usize, is_cut: bool);
     fn record_changed_request(&self, id: &str, request: RequestContext);
     fn clear_sessions(&self);
     fn update_inspector_data(&self, id: &str, data: InspectorData);
@@ -985,6 +1001,9 @@ impl ExchangeRecorder for SessionManager {
     }
     fn record_request_body(&self, id: &str, body: bytes::Bytes, size: usize) {
         self.record_request_body(id, body, size)
+    }
+    fn record_arrived_size(&self, id: &str, size: usize, is_cut: bool) {
+        self.record_arrived_size(id, size, is_cut)
     }
     fn record_changed_request(&self, id: &str, request: RequestContext) {
         self.record_changed_request(id, request)
@@ -1212,6 +1231,18 @@ impl SessionStore<'_> {
         self.enforce_body_budget(&mut exchanges);
     }
 
+    fn record_arrived_size(&mut self, id: &str, size: usize, is_cut: bool) {
+        let mut exchanges = write_lock(self.exchanges);
+        if let Some(exchange) = changed(&mut exchanges, id)
+            && let Some(metrics) = &mut exchange.metrics
+        {
+            metrics.response_size_bytes = size;
+            if is_cut {
+                exchange.add_tag(RESPONSE_CUT);
+            }
+        }
+    }
+
     fn record_changed_request(&mut self, id: &str, request: RequestContext) {
         if let Some(exchange) = changed(&mut write_lock(self.exchanges), id) {
             exchange.request.method = request.method;
@@ -1406,6 +1437,11 @@ fn process_write_op(
 
         WriteOp::RecordRequestBody { id, body, size } => {
             store.record_request_body(&id, body, size);
+            publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
+        }
+
+        WriteOp::RecordArrivedSize { id, size, is_cut } => {
+            store.record_arrived_size(&id, size, is_cut);
             publish_change(change_tx, Some(id), SessionChangeKind::SessionUpdated);
         }
 
@@ -1948,6 +1984,11 @@ mod tests {
         };
         sm.append_response_body("old", bytes::Bytes::from_static(b"ten bytes!"));
         sm.append_response_body("new", bytes::Bytes::from_static(b"ten bytes!"));
+        assert_eq!((kept("old").await, kept("new").await), (10, 10));
+        // The end of a reply brings the whole body again.
+        let mut whole = res("/live", 200);
+        whole.body = bytes::Bytes::from_static(b"ten bytes!");
+        sm.record_response("old".to_string(), whole, InspectionMetrics::default());
         assert_eq!((kept("old").await, kept("new").await), (10, 10));
         sm.append_response_body("new", bytes::Bytes::from_static(b"!"));
         assert_eq!((kept("old").await, kept("new").await), (0, 11));

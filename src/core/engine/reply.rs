@@ -238,8 +238,9 @@ impl ProxyEngine {
 ///
 /// If the client hangs up first, it is dropped, and the guard reports that.
 struct ReplyEnd {
-    observers: SharedObservers,
+    /// Dropped first, because observers add to what it reports.
     guard: Option<TerminalSessionGuard>,
+    observers: SharedObservers,
     /// Until it is written.
     log: Option<CompletionLog>,
 }

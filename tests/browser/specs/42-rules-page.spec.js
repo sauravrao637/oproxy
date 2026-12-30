@@ -65,6 +65,19 @@ test.describe('Rules page', () => {
     await expect(page.getByText(/Invalid regular expression/)).toBeVisible();
   });
 
+  test('the example of a query is one that the mode takes', async ({ page, request }) => {
+    await gotoRail(page, 'Rules');
+    await page.getByRole('button', { name: 'Add rule' }).click();
+    await page.getByRole('button', { name: /Advanced filters/ }).click();
+    const query = page.getByPlaceholder('key=value');
+    for (const mode of ['glob', 'regex']) {
+      await page.locator('select:has(option[value="regex"])').selectOption(mode);
+      const example = await query.getAttribute('placeholder');
+      expect(example).toBe({ glob: '*key=value*', regex: 'key=value' }[mode]);
+      await add(request, '/admin/access-rules', { name: mode, enabled: true, action: 'allow', location: { host: 'a.test', mode, query: example } });
+    }
+  });
+
   test('rules for a kind of traffic find it in replies, in any charset', async ({ request, baseURL }) => {
     const mark = (name, application_protocol, applies_to = 'response') => add(request, '/admin/rule-sets', {
       name, applies_to, location: { application_protocol },

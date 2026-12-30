@@ -109,8 +109,9 @@ fn own_names(config: &Config) -> Vec<String> {
 
 /// The name as certificates and TLS clients write it, which is ASCII only.
 fn certificate_name(host: &str) -> Option<String> {
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return Some(host.to_string());
+    let address = host.trim_matches(['[', ']']);
+    if address.parse::<std::net::IpAddr>().is_ok() {
+        return Some(address.to_string());
     }
     let url = reqwest::Url::parse(&format!("https://{host}/"));
     let name = url.ok().and_then(|url| url.host_str().map(String::from));
@@ -331,6 +332,7 @@ mod tests {
             ("büro.test", Some("xn--bro-hoa.test")),
             ("no name", None),
             ("fe80::1", Some("fe80::1")),
+            ("[fe80::1]", Some("fe80::1")),
         ] {
             let config = Config {
                 bind_host: "0.0.0.0".into(),

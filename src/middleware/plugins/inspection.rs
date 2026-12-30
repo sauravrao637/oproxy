@@ -156,6 +156,14 @@ impl InspectionObserver {
 impl Drop for InspectionObserver {
     fn drop(&mut self) {
         self.record_request();
+        if self.reply.is_some() {
+            let Copy { size, .. } = self.response;
+            self.session_manager.record_arrived_size(
+                &self.session_id,
+                size,
+                self.response.is_cut(),
+            );
+        }
     }
 }
 

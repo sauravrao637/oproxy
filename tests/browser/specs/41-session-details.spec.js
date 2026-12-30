@@ -192,6 +192,21 @@ test.describe('Session details', () => {
     await expect(warning).toHaveCount(0);
   });
 
+  test('a request that did not load is neither sent nor copied', async ({ page }) => {
+    await show(page, sampleSession({ method: 'POST', uri: 'http://127.0.0.1:9/upload', requestBody: 'all of it' }));
+    await page.route('**/api/sessions/*', route => route.fulfill({ status: 503, json: { error: 'try again' } }));
+    let sent = 0;
+    await page.route('**/admin/forward', route => { sent += 1; return route.fulfill({ json: {} }); });
+    const failure = page.getByText('The request could not be loaded: try again');
+    for (const name of ['Replay', 'cURL', 'Send to builder']) {
+      await panel(page).getByRole('button', { name, exact: true }).click();
+      await expect(failure).toBeVisible();
+      await expect(failure).toBeHidden({ timeout: 8000 });
+    }
+    expect(sent).toBe(0);
+    await expect(panel(page)).toBeVisible();
+  });
+
   test('replayed WebSockets send binary messages, and leave pings out', async ({ page }) => {
     const frame = (opcode, size, text, hex) => ({
       direction: 'ClientToServer', opcode, payload_len: size, payload_text: text, payload_hex: hex, timestamp: new Date().toISOString(),
@@ -201,7 +216,7 @@ test.describe('Session details', () => {
       uri: 'ws://chat.test/room',
       status: 101,
       protocol_context: { downstream: 'web_socket', application: 'http', body_mode: 'frames', scheme: 'ws' },
-      ws_frames: [frame(1, 2, 'hi', null), frame(9, 0, null, null), frame(2, 3, null, '00ff10'), frame(8, 0, null, null)],
+      ws_frames: [frame(1, 2, 'hi', null), frame(9, 4, null, null), frame(2, 3, null, '00ff10'), frame(8, 0, null, null)],
     }));
     const sent = page.waitForRequest('**/admin/forward/websocket');
     await page.route('**/admin/forward/websocket', route => route.fulfill({ json: {} }));
