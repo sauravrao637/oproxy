@@ -76,10 +76,11 @@ async fn bind_optional(
 /// Adds the certificate that clients of the HTTPS listener see.
 pub(super) async fn with_certificate(
     listener: Option<TcpListener>,
+    config: &Config,
     ca: &CertificateAuthority,
 ) -> Option<(TcpListener, tokio_rustls::TlsAcceptor)> {
     let listener = listener?;
-    match build_https_acceptor(ca).await {
+    match build_https_acceptor(config, ca).await {
         Ok(acceptor) => Some((listener, acceptor)),
         Err(error) => {
             tracing::warn!(%error, "Failed to prepare HTTPS listener");
@@ -88,13 +89,31 @@ pub(super) async fn with_certificate(
     }
 }
 
+/// What clients call oproxy. Those that use an address do not say so in the TLS
+/// handshake, so one certificate has to cover them all.
+fn own_names(config: &Config) -> Vec<String> {
+    let bound = config.bind_host.trim_matches(['[', ']']);
+    let everywhere = matches!(bound, "0.0.0.0" | "::");
+    let advertised = crate::setup::advertised_lan_ip(config.advertised_host.as_deref());
+    let mut names: Vec<_> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
+    names.extend(if everywhere {
+        advertised
+    } else {
+        Some(bound.to_string())
+    });
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    names
+}
+
 async fn build_https_acceptor(
+    config: &Config,
     ca: &CertificateAuthority,
 ) -> Result<tokio_rustls::TlsAcceptor, String> {
     let (certificate, key) = ca
-        .get_certificate_for_domain("localhost")
+        .get_certificate_for_names(&own_names(config))
         .await
-        .map_err(|error| format!("localhost certificate: {error}"))?;
+        .map_err(|error| format!("certificate: {error}"))?;
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
@@ -217,7 +236,9 @@ pub(super) async fn bind_http3_listener(
         return None;
     }
     let port = config.http3_port?;
-    match crate::transport::http3::bind_h3_listener(&config.bind_host, port, ca.clone()).await {
+    let own_names = own_names(config);
+    let host = &config.bind_host;
+    match crate::transport::http3::bind_h3_listener(host, port, ca.clone(), own_names).await {
         Ok(ep) => Some(ep),
         Err(e) => {
             tracing::warn!(error=%e, "Failed to bind HTTP/3 listener, continuing without it");

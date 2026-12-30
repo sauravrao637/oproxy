@@ -150,32 +150,40 @@ impl CertificateAuthority {
         Ok((params, cert_pem, key_pair))
     }
 
-    pub async fn get_certificate_for_domain(&self, domain: &str) -> CertResult<(Vec<u8>, Vec<u8>)> {
-        debug!(domain = %domain, "Getting certificate for domain");
-        if let Some(pair) = self.cached_certificate(domain).await {
-            debug!(domain = %domain, "Certificate cache hit");
+    /// A certificate for a server that clients may call by any of these names or
+    /// addresses. The first one identifies it.
+    pub async fn get_certificate_for_names(
+        &self,
+        names: &[String],
+    ) -> CertResult<(Vec<u8>, Vec<u8>)> {
+        let key = names.join(",");
+        if let Some(pair) = self.cached_certificate(&key).await {
             return Ok(pair);
         }
-        debug!(domain = %domain, "Certificate cache miss");
-
-        let pair = self.issue_domain_certificate(domain)?;
-        self.cache_certificate(domain, pair.clone()).await;
+        let pair = self.issue_certificate(names)?;
+        self.cache_certificate(&key, pair.clone()).await;
         Ok(pair)
+    }
+
+    pub async fn get_certificate_for_domain(&self, domain: &str) -> CertResult<(Vec<u8>, Vec<u8>)> {
+        self.get_certificate_for_names(&[domain.to_string()]).await
     }
 
     async fn cached_certificate(&self, domain: &str) -> Option<(Vec<u8>, Vec<u8>)> {
         self.cert_cache.read().await.get(domain).cloned()
     }
 
-    fn issue_domain_certificate(&self, domain: &str) -> CertResult<(Vec<u8>, Vec<u8>)> {
-        let mut params = CertificateParams::new(vec![domain.to_string()])?;
+    fn issue_certificate(&self, names: &[String]) -> CertResult<(Vec<u8>, Vec<u8>)> {
+        let mut params = CertificateParams::new(names)?;
         // Strict clients, such as Python 3.13+, need this and the root's key usage.
         params.use_authority_key_identifier_extension = true;
         // Apple's systems refuse servers without the second one.
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.distinguished_name = DistinguishedName::new();
-        params.distinguished_name.push(DnType::CommonName, domain);
+        if let Some(name) = names.first() {
+            params.distinguished_name.push(DnType::CommonName, name);
+        }
 
         // Keep leaf validity below Chrome's 398-day limits.
         let (not_before, not_after) = validity_window(LEAF_CERT_VALIDITY_DAYS);

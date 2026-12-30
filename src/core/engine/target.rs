@@ -144,7 +144,11 @@ impl ProxyEngine {
             if destination.is_none() && address.is_none() {
                 return Err((
                     StatusCode::NOT_FOUND,
-                    format!("This is oproxy itself, which has no page at {path}. Its UI is at /."),
+                    format!(
+                        "This is oproxy itself, which serves nothing at {path} under this address. \
+                         Its UI opens at localhost on the machine it runs on, and on others once \
+                         OPROXY_ALLOW_REMOTE_ADMIN and OPROXY_ADMIN_TOKEN are set."
+                    ),
                 ));
             }
             tracing::warn!(url = %loggable_url(&url), "Proxy loop detected");

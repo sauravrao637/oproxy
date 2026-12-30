@@ -422,9 +422,10 @@ mod tests {
             tokio::spawn(async move { axum::serve(origin_socket, upstream).await.unwrap() });
         let sessions = Arc::new(SessionManager::new(10_000));
         let engine = engine_with_inspection(sessions.clone()).await;
-        let server = crate::transport::http3::bind_h3_listener("127.0.0.1", 0, ca)
-            .await
-            .unwrap();
+        let server =
+            crate::transport::http3::bind_h3_listener("127.0.0.1", 0, ca, vec!["localhost".into()])
+                .await
+                .unwrap();
         let server_addr = server.local_addr().unwrap();
         let (shutdown, receiver) = tokio::sync::watch::channel(false);
         let listener = tokio::spawn(crate::transport::http3::run_h3_listener(

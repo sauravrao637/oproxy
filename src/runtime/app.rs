@@ -54,7 +54,7 @@ pub async fn run() -> Result<(), StartupError> {
 
     let listeners = BoundListeners {
         http: sockets.http,
-        https: with_certificate(sockets.https, &services.ca).await,
+        https: with_certificate(sockets.https, &config, &services.ca).await,
         socks5: sockets.socks5,
         #[cfg(feature = "http3")]
         http3: super::listeners::bind_http3_listener(&config, &services.ca).await,
@@ -208,17 +208,11 @@ fn security_summary_lines(
                 .to_string(),
         ));
     } else {
-        // Non-loopback bind with no token: config validation already warns
-        // for the wildcard case (0.0.0.0/::); this also covers a specific
-        // non-loopback interface (e.g. a LAN IP). Either way, this is the
-        // exposure that matters at a glance during startup.
         lines.push((
-            Severity::Warn,
-            format!(
-                "Admin auth     none - admin UI has no token and is reachable from the network \
-                 (bind_host={}) - set OPROXY_ADMIN_TOKEN",
-                config.bind_host
-            ),
+            Severity::Info,
+            "Admin auth     none - only this machine can open the admin UI; others need \
+             OPROXY_ALLOW_REMOTE_ADMIN=true and an OPROXY_ADMIN_TOKEN"
+                .to_string(),
         ));
     }
 
@@ -386,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn security_summary_warns_when_non_loopback_bind_has_no_admin_token() {
+    fn security_summary_says_who_can_open_the_ui_without_a_token() {
         let mut config = base_config();
         config.bind_host = "192.168.1.5".to_string();
         config.admin_token = None;
@@ -395,8 +389,11 @@ mod tests {
             .iter()
             .find(|(_, msg)| msg.starts_with("Admin auth"))
             .expect("admin auth line present");
-        assert_eq!(admin_line.0, Severity::Warn, "{}", admin_line.1);
-        assert!(admin_line.1.contains("reachable from the network"));
+        assert!(
+            admin_line.1.contains("only this machine"),
+            "{}",
+            admin_line.1
+        );
     }
 
     #[test]
