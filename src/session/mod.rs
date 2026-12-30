@@ -1840,7 +1840,11 @@ mod tests {
     #[tokio::test]
     async fn save_and_load_roundtrip() {
         let sm = SessionManager::new(10_000);
-        sm.record_request("id1".to_string(), req("/save-test"));
+        let request = RequestContext {
+            full_size: Some(9),
+            ..req("/save-test")
+        };
+        sm.record_request("id1".to_string(), request);
 
         let path = std::env::temp_dir().join("oproxy_session_roundtrip_test.json");
         sm.save_to_file(&path).await.expect("save failed");
@@ -1851,6 +1855,7 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "id1");
         assert_eq!(sessions[0].request.uri, "/save-test");
+        assert_eq!(sessions[0].request.full_size, Some(9));
 
         let _ = tokio::fs::remove_file(&path).await;
     }
@@ -1927,6 +1932,25 @@ mod tests {
         assert_eq!(old.request.full_size, Some(16));
         assert!(new.tags.is_empty());
         assert_eq!(new.request.body_text(), "body");
+    }
+
+    /// Replies that never end would otherwise fill the memory.
+    #[tokio::test]
+    async fn arriving_replies_count_towards_the_body_budget() {
+        let sm = SessionManager::with_body_budget(10, 20);
+        for id in ["old", "new"] {
+            sm.record_request(id.to_string(), RequestContext::default());
+            sm.begin_response(id, res("/live", 200));
+        }
+        let kept = async |id| {
+            sm.flush().await;
+            sm.get_session(id).unwrap().response.unwrap().body.len()
+        };
+        sm.append_response_body("old", bytes::Bytes::from_static(b"ten bytes!"));
+        sm.append_response_body("new", bytes::Bytes::from_static(b"ten bytes!"));
+        assert_eq!((kept("old").await, kept("new").await), (10, 10));
+        sm.append_response_body("new", bytes::Bytes::from_static(b"!"));
+        assert_eq!((kept("old").await, kept("new").await), (0, 11));
     }
 
     /// They count twice: once as a frame and once as an event.

@@ -191,6 +191,11 @@ mod tests {
         assert!(finds(&ex, "mia", false));
         assert!(!finds(&ex, "tom", false));
 
+        // Compose records this if no server answered.
+        ex.response.as_mut().unwrap().status = 0;
+        assert!(finds(&ex, "status:—", false));
+        assert!(!finds(&ex, "status:0", false));
+
         ex.response = None;
         assert!(finds(&ex, "status:pending", false));
         assert!(!finds(&ex, "status:4xx", false));

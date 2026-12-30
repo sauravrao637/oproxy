@@ -476,6 +476,12 @@ mod tests {
         let chunk2 = bytes::Bytes::from_static(b"world");
         assert_eq!(obs.on_chunk(chunk1.clone()).await, Some(chunk1));
         assert_eq!(obs.on_chunk(chunk2.clone()).await, Some(chunk2));
+        sm.flush().await;
+        let arriving = sm.get_session(&session_id).unwrap().response.unwrap();
+        assert!(
+            arriving.body.is_empty(),
+            "only live streams show their start"
+        );
         obs.finish(&StreamEnd {
             trailers: &crate::middleware::HeaderMap::new(),
             error: None,
