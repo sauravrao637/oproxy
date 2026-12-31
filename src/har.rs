@@ -1198,6 +1198,20 @@ mod tests {
         assert_eq!(comment, "oproxy did not keep all of the 7 bytes.");
     }
 
+    /// Such as a download that broke off, which has no tag if it was small.
+    #[test]
+    fn har_tells_lost_replies_from_empty_ones() {
+        let mut ex = make_exchange("GET", "https://example.com/", 200, "", "");
+        for (size, comment) in [
+            (0, None),
+            (9, Some("oproxy did not keep all of the 9 bytes.")),
+        ] {
+            ex.metrics.as_mut().unwrap().response_size_bytes = size;
+            let content = exchange_to_har_entry(&ex).response.content;
+            assert_eq!(content.comment.as_deref(), comment);
+        }
+    }
+
     /// A replay has to warn about them, wherever the session comes from.
     #[test]
     fn incomplete_requests_stay_so_when_they_are_imported() {

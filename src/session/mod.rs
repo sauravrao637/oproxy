@@ -378,6 +378,8 @@ pub const RESPONSE_CUT: &str = "response-cut";
 /// Tags sessions whose bodies made room for newer ones, as
 /// `max_retained_body_bytes` asks for.
 pub const BODIES_DROPPED: &str = "bodies-dropped";
+/// They tell which bodies are incomplete, so replacing the tags of a session keeps them.
+const BODY_TAGS: [&str; 3] = [REQUEST_CUT, RESPONSE_CUT, BODIES_DROPPED];
 
 impl Exchange {
     /// Whether it has ended. Until then, `response` holds what has arrived so far.
@@ -1273,7 +1275,12 @@ impl SessionStore<'_> {
             exchange.note = (!note.is_empty()).then_some(note);
         }
         if let Some(tags) = tags {
-            exchange.tags = tags;
+            let replaced = std::mem::replace(&mut exchange.tags, tags);
+            for tag in BODY_TAGS {
+                if replaced.iter().any(|old| old == tag) {
+                    exchange.add_tag(tag);
+                }
+            }
         }
         true
     }
@@ -2140,6 +2147,24 @@ mod tests {
         sm.annotate("id1", None, Some(vec![])).await;
         let ex = sm.get_session("id1").unwrap();
         assert!(ex.tags.is_empty());
+    }
+
+    #[tokio::test]
+    async fn annotate_keeps_the_tags_of_incomplete_bodies() {
+        for mark in BODY_TAGS {
+            let sm = SessionManager::new(10);
+            sm.record_request("id1".to_string(), req("/test"));
+            for (tags, expected) in [
+                (vec!["old", mark], vec!["old", mark]),
+                (vec!["new"], vec!["new", mark]),
+                (vec![mark], vec![mark]),
+                (vec![], vec![mark]),
+            ] {
+                let tags = tags.into_iter().map(String::from).collect();
+                sm.annotate("id1", None, Some(tags)).await;
+                assert_eq!(sm.get_session("id1").unwrap().tags, expected);
+            }
+        }
     }
 
     #[tokio::test]

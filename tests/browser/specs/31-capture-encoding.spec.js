@@ -26,6 +26,7 @@ test.describe('Encoded response captures', () => {
       expect(json.response.body).toBe(encoded);
       expect(json.response.headers).toEqual(session.response.headers);
       await page.goto('/');
+      await expect(page.locator('tbody .tag-badge.cut')).toHaveAttribute('title', /at most the beginning/);
       await page.locator('tbody tr').first().click();
       await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
       const panel = page.locator('.detail-panel');

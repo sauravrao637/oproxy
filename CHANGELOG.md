@@ -57,6 +57,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Compose and copied commands point it out. A request that cannot be loaded is not sent or copied
   without its body. Binary WebSocket messages are replayed too.
 - Sessions whose bodies made room for newer ones say so, also in HAR files, instead of looking empty.
+- Replacing the tags of a session keeps those that say its bodies are incomplete.
 - Browser tabs with Compose no longer overwrite each other's collections and variables. Compose says
   so when the browser cannot store them, that credentials are not saved, and asks before you leave
   the page with unsaved requests. Ctrl+Enter sends from any field.

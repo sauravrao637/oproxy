@@ -280,6 +280,7 @@ mod tests {
     /// The chunks are still on their way to the session when the client leaves.
     #[tokio::test]
     async fn a_reply_that_breaks_off_keeps_what_arrived() {
+        let a_second = std::time::Duration::from_secs(1);
         for chunks in [&[][..], &["one ", "two"]] {
             let sessions = Arc::new(SessionManager::new(10));
             let mut request = RequestContext::default();
@@ -287,7 +288,7 @@ mod tests {
             let guard = TerminalSessionGuard::new(
                 Some(sessions.clone()),
                 &request,
-                Instant::now(),
+                Instant::now() - a_second,
                 "The client left.",
             );
             let id = request.session_id.unwrap();
@@ -309,10 +310,9 @@ mod tests {
             assert_eq!(response.status, 499);
             assert_eq!(response.headers.get("x-reply").unwrap(), "yes");
             assert_eq!(response.body, chunks.concat());
-            assert_eq!(
-                session.metrics.unwrap().response_size_bytes,
-                response.body.len()
-            );
+            let metrics = session.metrics.unwrap();
+            assert_eq!(metrics.response_size_bytes, response.body.len());
+            assert!(metrics.latency_ms >= 1_000, "{}", metrics.latency_ms);
         }
     }
 }
