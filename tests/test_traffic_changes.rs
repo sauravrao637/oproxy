@@ -442,23 +442,7 @@ impl Proxy {
 
     /// The only session.
     async fn session(&self) -> Value {
-        self.sessions(1).await.remove(0)
-    }
-
-    /// The sessions, as the API returns them once they are complete. Recording
-    /// happens in the background, so it can finish after the reply arrives.
-    async fn sessions(&self, count: usize) -> Vec<Value> {
-        let list = "/admin/sessions?include_bodies=true";
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let mut answer = self.admin(Method::GET, list, Value::Null).await;
-            let sessions = answer["sessions"].as_array_mut().unwrap();
-            if sessions.len() == count && sessions.iter().all(|s| s["response"].is_object()) {
-                return std::mem::take(sessions);
-            }
-            assert!(tokio::time::Instant::now() < deadline, "{answer:#}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        self.app.finished_sessions(1).await.remove(0)
     }
 }
 
@@ -629,7 +613,7 @@ async fn replays_send_the_recorded_request_again() {
     let playback = "/admin/playback";
     proxy.admin(Method::POST, playback, Value::Null).await;
     assert_eq!(origin.received.recv().await.unwrap(), sent);
-    let sessions = proxy.sessions(2).await;
+    let sessions = proxy.app.finished_sessions(2).await;
     let of_kind = |kind| sessions.iter().find(|session| session["source"] == kind);
     let replay = of_kind("playback").expect("a replay");
     assert_eq!(recorded(replay), sent);
@@ -642,7 +626,7 @@ async fn replays_send_the_recorded_request_again() {
     let url = format!("http://127.0.0.1:{port}/");
     proxy.send(Sender::Client, &url).await;
     proxy.admin(Method::POST, playback, Value::Null).await;
-    for session in proxy.sessions(2).await {
+    for session in proxy.app.finished_sessions(2).await {
         assert_eq!(session["response"]["status"], 502);
     }
 }

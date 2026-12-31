@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use axum::http::StatusCode;
 use bytes::Bytes;
 use mlua::{Lua, VmState};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use crate::core::forward::BodyHint;
 use crate::middleware::{
     HeaderMap, Middleware, MiddlewareAction, RequestContext, ResponseContext, apply_message_edits,
 };
-use crate::session::{FlowRuleKind, RequestFlowEvent};
+use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 
 /// What one run of a script may use. `None` means no limit.
 #[derive(Debug, Clone, Copy)]
@@ -346,13 +347,14 @@ fn extract_response(
     Ok(())
 }
 
+#[derive(Clone)]
 struct RequestScriptOutcome {
     method: String,
     uri: String,
     body: Option<Vec<u8>>,
     headers: HashMap<String, String>,
     abort: Option<(u16, Vec<u8>)>,
-    failures: Vec<Failure>,
+    flow: Vec<RequestFlowEvent>,
 }
 
 impl Runner {
@@ -370,10 +372,11 @@ impl Runner {
             body,
             headers,
             abort: None,
-            failures: Vec::new(),
+            flow: Vec::new(),
         };
         for script in scripts {
             let size = outcome.body.as_ref().map_or(0, Vec::len);
+            let before = outcome.clone();
             let run = self.run(&script, Half::Request, size, |lua| {
                 let RequestScriptOutcome {
                     method,
@@ -391,10 +394,30 @@ impl Runner {
                 }
                 Ok(())
             });
-            outcome.failures.extend(run.err());
-            if outcome.abort.is_some() {
+            outcome.flow.extend(run.err().map(Into::into));
+            if let Some((status, _)) = outcome.abort {
+                outcome.flow.push(RequestFlowEvent::ShortCircuited {
+                    reason: FlowShortCircuitReason::LuaAbort,
+                    status,
+                    rule_id: Some(script.id),
+                    rule_name: Some(script.name),
+                });
                 break;
             }
+            let changes = changed([
+                ("method", before.method != outcome.method),
+                ("URL", before.uri != outcome.uri),
+                ("headers", before.headers != outcome.headers),
+                ("body", before.body != outcome.body),
+            ]);
+            outcome
+                .flow
+                .extend(changes.map(|summary| RequestFlowEvent::RuleApplied {
+                    rule_kind: FlowRuleKind::Lua,
+                    rule_id: script.id,
+                    rule_name: script.name,
+                    summary,
+                }));
         }
         outcome
     }
@@ -410,10 +433,11 @@ impl Runner {
             status,
             body,
             headers,
-            failures: Vec::new(),
+            flow: Vec::new(),
         };
         for script in scripts {
             let size = outcome.body.as_ref().map_or(0, Vec::len);
+            let before = outcome.clone();
             let run = self.run(&script, Half::Response, size, |lua| {
                 let ResponseScriptOutcome {
                     status,
@@ -425,7 +449,20 @@ impl Runner {
                 exec_within(self.limits.time, lua, &script.code)?;
                 extract_response(lua, status, body, headers)
             });
-            outcome.failures.extend(run.err());
+            outcome.flow.extend(run.err().map(Into::into));
+            let changes = changed([
+                ("status", before.status != outcome.status),
+                ("headers", before.headers != outcome.headers),
+                ("body", before.body != outcome.body),
+            ]);
+            outcome
+                .flow
+                .extend(changes.map(|summary| RequestFlowEvent::ResponseModified {
+                    rule_kind: FlowRuleKind::Lua,
+                    rule_id: script.id,
+                    rule_name: script.name,
+                    summary,
+                }));
         }
         outcome
     }
@@ -468,11 +505,20 @@ impl Runner {
     }
 }
 
+/// Says which parts of a message a script changed, if any.
+fn changed<const N: usize>(parts: [(&str, bool); N]) -> Option<String> {
+    let changed: Vec<_> = (parts.into_iter())
+        .filter_map(|(part, changed)| changed.then_some(part))
+        .collect();
+    (!changed.is_empty()).then(|| changed.join(", "))
+}
+
+#[derive(Clone)]
 struct ResponseScriptOutcome {
     status: u16,
     body: Option<Vec<u8>>,
     headers: HashMap<String, String>,
-    failures: Vec<Failure>,
+    flow: Vec<RequestFlowEvent>,
 }
 
 /// `log` and `print` take any values, as `print` does in Lua.
@@ -504,7 +550,10 @@ fn check_abort(lua: &Lua) -> Option<(u16, Vec<u8>)> {
     let status: Option<u16> = lua.globals().get("__abort_status__").ok();
     let body: Option<mlua::LuaString> = lua.globals().get("__abort_body__").ok();
     match (status, body) {
-        (Some(s), Some(b)) => Some((s, b.as_bytes().to_vec())),
+        (Some(status), Some(body)) => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+            Some((status.as_u16(), body.as_bytes().to_vec()))
+        }
         _ => None,
     }
 }
@@ -563,16 +612,14 @@ impl Middleware for LuaEngineMiddleware {
             }
         };
 
-        for failure in outcome.failures {
-            ctx.push_flow(failure.into());
+        for event in outcome.flow {
+            ctx.push_flow(event);
         }
         if let Some((status, body)) = outcome.abort {
-            let sc = axum::http::StatusCode::from_u16(status)
-                .unwrap_or(axum::http::StatusCode::FORBIDDEN);
             let mut headers = crate::middleware::HeaderMap::new();
             headers.insert("content-type".to_string(), "text/plain".to_string());
             ctx.mock_response = Some(crate::middleware::InterceptedResponse {
-                status: sc.as_u16(),
+                status,
                 headers,
                 body: Bytes::from(body),
                 ..Default::default()
@@ -622,8 +669,8 @@ impl Middleware for LuaEngineMiddleware {
             }
         };
 
-        for failure in outcome.failures {
-            ctx.push_flow(failure.into());
+        for event in outcome.flow {
+            ctx.push_flow(event);
         }
         ctx.status = outcome.status;
         ctx.response_body_observer_pending &= outcome.body.is_none();
@@ -637,6 +684,7 @@ impl Middleware for LuaEngineMiddleware {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn make_req(method: &str, uri: &str, body: &str) -> RequestContext {
         RequestContext {
@@ -693,6 +741,48 @@ mod tests {
             lua.on_request(&mut request).await;
         }
         assert_eq!(output.of("prints").len(), KEPT_LINES);
+    }
+
+    /// Without this, nobody could tell that a script made the change.
+    #[tokio::test]
+    async fn the_flow_says_what_scripts_did() {
+        let flow_of = |code: &'static str| async move {
+            let script = LuaScript {
+                id: "s".into(),
+                name: "script".into(),
+                code: code.into(),
+                enabled: true,
+            };
+            let lua = middleware(Arc::new(RwLock::new(vec![script])));
+            let mut request = make_req("GET", "/", "");
+            lua.on_request(&mut request).await;
+            let mut response = ResponseContext {
+                status: 200,
+                ..Default::default()
+            };
+            lua.on_response(&mut response).await;
+            [request.flow, response.flow].map(|flow| serde_json::to_value(flow).unwrap())
+        };
+        let [request, response] = flow_of("local seen = request").await;
+        assert_eq!([&request, &response], [&json!([]), &json!([])]);
+
+        let code = "if request then request.method = 'PUT'; request.body = 'new' end";
+        let [request, _] = flow_of(code).await;
+        assert_eq!(request[0]["type"], "rule_applied");
+        assert_eq!(request[0]["summary"], "method, body");
+
+        let [_, response] = flow_of("if response then response.status = 418 end").await;
+        assert_eq!(response[0]["type"], "response_modified");
+        assert_eq!(response[0]["summary"], "status");
+
+        let [request, _] = flow_of("if request then abort(451, 'no') end").await;
+        assert_eq!(request[0]["type"], "short_circuited");
+        assert_eq!(request[0]["reason"], "lua_abort");
+        assert_eq!(request[0]["status"], 451);
+
+        // No client could be told this, so it gets a 403.
+        let [request, _] = flow_of("if request then abort(0, 'no') end").await;
+        assert_eq!(request[0]["status"], 403);
     }
 
     const BINARY: &[u8] = &[0x89, b'P', b'N', b'G', 0xff, 0x00];

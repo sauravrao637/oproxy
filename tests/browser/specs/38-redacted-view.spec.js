@@ -52,6 +52,24 @@ test.describe('The redacted view hides secrets everywhere', () => {
     expect(shown).toEqual(expect.arrayContaining(['Overview', 'Frames', 'Inspector']));
   });
 
+  test('also at a depth that nobody writes by hand', async ({ page }) => {
+    const nested = (depth, inner) => '['.repeat(depth) + inner + ']'.repeat(depth);
+    const [shown, milliseconds] = await page.evaluate(body => {
+      const start = performance.now();
+      return [window.redactBodyText(body, 'application/json'), performance.now() - start];
+    }, `{"kept":${nested(5000, '1')},"password":${nested(20000, `"${SECRET}"`)}}`);
+    expect(shown).toContain('"kept"');
+    expect(shown).not.toContain(SECRET);
+    expect(milliseconds).toBeLessThan(1000);
+
+    // Some browsers cannot read such JSON at all.
+    expect(await page.evaluate(body => {
+      const { parse } = JSON;
+      JSON.parse = () => { throw new RangeError('too much recursion'); };
+      try { return window.redactBodyText(body, 'application/json'); } finally { JSON.parse = parse; }
+    }, `{"password":["${SECRET}"]}`)).not.toContain(SECRET);
+  });
+
   test('in what the Assistant sends to the provider', async ({ page }) => {
     let prompt = '';
     const provider = http.createServer((req, res) => {

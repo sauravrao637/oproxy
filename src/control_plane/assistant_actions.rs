@@ -24,7 +24,7 @@ use crate::middleware::plugins::map_remote::MapRemoteRule;
 use crate::middleware::plugins::mock::MockRule;
 use crate::middleware::plugins::routing::ThrottlingConfig;
 use crate::middleware::plugins::rules::RewriteRuleSet;
-use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
+use crate::security::enforce_admin_egress_policy;
 use crate::storage;
 use crate::webhooks::{WebhookConfig, sanitize_webhook_events};
 
@@ -943,7 +943,7 @@ async fn validate_webhook(state: &Arc<AppState>, hook: &mut WebhookConfig) -> Re
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("unsupported webhook URL scheme: {}", url.scheme()));
     }
-    enforce_admin_egress_policy(&url, AdminEgressPolicy::from_config(&state.config)).await
+    enforce_admin_egress_policy(&url, &state.egress_policy).await
 }
 
 #[derive(Deserialize)]
@@ -1355,6 +1355,25 @@ mod tests {
 
         assert_eq!(stable_value_hash(&left), stable_value_hash(&right));
         assert_ne!(stable_value_hash(&left), stable_value_hash(&json!({})));
+    }
+
+    #[tokio::test]
+    async fn webhooks_that_cannot_work_are_refused() {
+        let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
+        let state = AppState::for_tests(&directory).await;
+        for (url, events, reason) in [
+            ("ftp://a.test/", &["request_captured"][..], "scheme: ftp"),
+            ("http://a.test/", &[], "must include request_captured"),
+        ] {
+            let hook = json!({"url": url, "events": events});
+            let request = json!({"method": "POST", "endpoint": "/admin/webhooks", "payload": hook});
+            let action = propose_action(request).unwrap();
+            let refusal = execute_action_payload(&state, &action).await.unwrap_err();
+            assert!(refusal.contains(reason), "{refusal}");
+        }
+        assert!(state.webhooks.read().await.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     /// Creates, changes and deletes one of each, as after a click on Confirm.

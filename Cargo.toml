@@ -34,10 +34,6 @@ path = "src/lib.rs"
 default = []
 # HTTP/3 (QUIC) support.
 http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:webpki-roots"]
-# OpenTelemetry export of per-exchange protocol spans. Gates the
-# per-exchange emission; the OTLP exporter layer (opentelemetry-otlp /
-# tracing-opentelemetry) is attached at the logging layer when enabled.
-otel = []
 
 [dependencies]
 tokio = { version = "1.53.5", features = ["full"] }

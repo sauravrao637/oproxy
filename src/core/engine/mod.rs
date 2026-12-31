@@ -28,6 +28,7 @@ pub(crate) use send::{Patience, UpstreamReply};
 pub(crate) use target::PreparedUpstream;
 pub(crate) use tunnel_sessions::TunnelSession;
 pub(crate) use websocket::{NotOpened, UpstreamWebSocket, new_websocket};
+pub(crate) use wire::is_live_stream;
 pub use wire::{is_binary_content_type, protocol_label};
 
 use crate::middleware::{

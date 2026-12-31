@@ -9,7 +9,7 @@ use crate::core::forward::{ApplicationProtocol, ForwardClass, ProtocolContext};
 use crate::middleware::{HeaderMap, RequestContext, header_value};
 use crate::redaction::loggable_url;
 use crate::session::RequestFlowEvent;
-use crate::transport::http::{DownstreamConn, DownstreamPeer};
+use crate::transport::http::{ArrivedThrough, DownstreamConn, DownstreamPeer};
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -90,6 +90,7 @@ impl ProxyEngine {
         )
         .with_identity(connection_id.clone(), stream_id);
         let peer = request.extensions().get::<DownstreamPeer>();
+        let arrived_through = request.extensions().get::<ArrivedThrough>();
 
         let mut head = RequestContext {
             method: method.to_string(),
@@ -102,6 +103,8 @@ impl ProxyEngine {
             stream_id,
             downstream_protocol: Some(protocol_label(request.version()).to_string()),
             remote_addr: peer.map(|peer| peer.0.to_string()),
+            received_at: Some(chrono::Utc::now()),
+            tags: arrived_through.map_or_else(Vec::new, |through| through.tags()),
             protocol_context: Some(protocol),
             ..Default::default()
         };

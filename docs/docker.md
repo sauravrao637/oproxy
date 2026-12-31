@@ -54,7 +54,7 @@ check that lets the Web UI through on a bare-metal install can never pass here.
 Setting both of the flags above tells oproxy to trust `Host: 127.0.0.1`
 requests through the published port, gated by the token instead of by peer
 address. Without them, `http://127.0.0.1:8080/` and the rest of the admin
-UI/API 502 with "Proxy loop detected", even though proxying itself (`curl -x
+UI/API answer 404 and name these settings, even though proxying itself (`curl -x
 http://127.0.0.1:8080 http://example.com`) works fine. Open
 `http://127.0.0.1:8080/` and sign in with the token when prompted, or append
 `?token=change-me-to-a-strong-secret` to any admin URL to authenticate that
@@ -121,26 +121,25 @@ docker compose --profile fixtures up --build
 
 This starts `oproxy` plus stable local fixture origins:
 
-| Fixture | URL / target |
-| --- | --- |
-| HTTP/1.1 | `http://127.0.0.1:18080/` |
-| HTTP/2 TLS | `https://127.0.0.1:18443/` |
-| WebSocket echo | `ws://127.0.0.1:18081/` |
-| gRPC TLS echo | `127.0.0.1:19090`, service `echo.EchoService` |
+| Fixture | Through oproxy, and in Compose | Directly from the host |
+| --- | --- | --- |
+| HTTP/1.1 | `http://protocol-fixtures:18080/` | `http://127.0.0.1:18080/` |
+| HTTP/2 TLS | `https://protocol-fixtures:18443/` | `https://127.0.0.1:18443/` |
+| WebSocket echo | `ws://protocol-fixtures:18081/` | `ws://127.0.0.1:18081/` |
+| gRPC TLS echo, service `echo.EchoService` | `protocol-fixtures:19090` | `127.0.0.1:19090` |
+
+oproxy makes the connection, and inside its container `127.0.0.1` is the container
+itself. If you switch oproxy to `network_mode: host` (Linux only), use the
+`127.0.0.1` addresses throughout.
+
+Compose, replays and webhooks also need permission to reach private addresses, as
+the Compose file turns remote admin on. Allow it under Settings, Private addresses.
 
 The fixture container writes self-signed origin CAs to the
 `protocol-fixture-certs` Docker volume. When clients connect through oproxy with
 MITM enabled, install/trust the oproxy CA from `/admin/ca`. When clients connect
 directly to the HTTP/2 or gRPC fixture origins, trust the matching fixture CA
 from that volume instead.
-
-The fixture ports are published on host loopback, matching the oproxy service's
-own bridge-mode port publishing, so both containers, browser tests, and local
-CLI clients can all target the same `127.0.0.1:*` addresses regardless of
-which oproxy networking mode is active. If you switch oproxy to
-`network_mode: host` (Linux only), reach the fixtures via the same
-`127.0.0.1:*` addresses from the host, or via the `protocol-fixtures` service
-name from inside another bridge-networked container.
 
 ## Volumes
 

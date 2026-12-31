@@ -1,27 +1,44 @@
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Carries the admin token, so it never leaves oproxy, not even in a session.
 pub(crate) const ADMIN_TOKEN_HEADER: &str = "x-oproxy-admin-token";
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Where requests go that oproxy makes for admins: Compose, replays and webhooks.
+///
+/// Admins on other machines could use them to look around in the network of this
+/// one, so those reach private addresses only if somebody allows it. Clones share
+/// the choice, which can change at any time.
+#[derive(Clone, Debug)]
 pub struct AdminEgressPolicy {
-    pub block_private_targets: bool,
+    remote_admin: bool,
+    allow_private_targets: Arc<AtomicBool>,
 }
 
 impl AdminEgressPolicy {
-    pub fn from_config(config: &crate::config::Config) -> Self {
+    pub fn new(remote_admin: bool, allow_private_targets: bool) -> Self {
         Self {
-            block_private_targets: config.allow_remote_admin && !config.allow_private_admin_egress,
+            remote_admin,
+            allow_private_targets: Arc::new(allow_private_targets.into()),
         }
+    }
+
+    pub fn allows_private_targets(&self) -> bool {
+        !self.remote_admin || self.allow_private_targets.load(Ordering::Relaxed)
+    }
+
+    pub fn allow_private_targets(&self, allow: bool) {
+        self.allow_private_targets.store(allow, Ordering::Relaxed);
     }
 }
 
 pub async fn enforce_admin_egress_policy(
     url: &reqwest::Url,
-    policy: AdminEgressPolicy,
+    policy: &AdminEgressPolicy,
 ) -> Result<(), String> {
-    if !policy.block_private_targets {
+    if policy.allows_private_targets() {
         return Ok(());
     }
 
@@ -32,9 +49,7 @@ pub async fn enforce_admin_egress_policy(
     // URLs write IPv6 addresses in brackets.
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         if is_protected_admin_egress_ip(ip) {
-            return Err(format!(
-                "admin egress to protected address {ip} is blocked while remote admin is enabled"
-            ));
+            return Err(private_target(&ip.to_string()));
         }
         return Ok(());
     }
@@ -55,12 +70,17 @@ pub async fn enforce_admin_egress_policy(
     for addr in addrs {
         let ip = addr.ip();
         if is_protected_admin_egress_ip(ip) {
-            return Err(format!(
-                "admin egress target {host} resolved to protected address {ip}"
-            ));
+            return Err(private_target(&format!("{host} ({ip})")));
         }
     }
     Ok(())
+}
+
+fn private_target(target: &str) -> String {
+    format!(
+        "{target} is on a private network, which Compose, replays and webhooks may not reach while \
+         remote admin is on. Settings can allow it."
+    )
 }
 
 pub fn is_protected_admin_egress_ip(ip: IpAddr) -> bool {
@@ -120,9 +140,7 @@ mod tests {
 
     #[tokio::test]
     async fn ipv6_spellings_of_private_ipv4_addresses_are_blocked() {
-        let policy = AdminEgressPolicy {
-            block_private_targets: true,
-        };
+        let policy = AdminEgressPolicy::new(true, false);
         for (host, allowed) in [
             ("[::1]", false),
             ("[::ffff:127.0.0.1]", false),
@@ -133,27 +151,22 @@ mod tests {
             ("[2606:4700::1111]", true),
         ] {
             let url = reqwest::Url::parse(&format!("http://{host}/")).unwrap();
-            let result = enforce_admin_egress_policy(&url, policy).await;
+            let result = enforce_admin_egress_policy(&url, &policy).await;
             assert_eq!(result.is_ok(), allowed, "{host}: {result:?}");
         }
     }
 
     #[tokio::test]
     async fn remote_admin_egress_policy_blocks_loopback_without_explicit_opt_in() {
-        let policy = AdminEgressPolicy {
-            block_private_targets: true,
-        };
+        let policy = AdminEgressPolicy::new(true, false);
         let url = reqwest::Url::parse("http://127.0.0.1:8080/admin").unwrap();
 
-        assert!(enforce_admin_egress_policy(&url, policy).await.is_err());
+        let shared = policy.clone();
+        assert!(enforce_admin_egress_policy(&url, &shared).await.is_err());
+        policy.allow_private_targets(true);
+        assert!(enforce_admin_egress_policy(&url, &shared).await.is_ok());
 
-        let local_only_policy = AdminEgressPolicy {
-            block_private_targets: false,
-        };
-        assert!(
-            enforce_admin_egress_policy(&url, local_only_policy)
-                .await
-                .is_ok()
-        );
+        let local_only = AdminEgressPolicy::new(false, false);
+        assert!(enforce_admin_egress_policy(&url, &local_only).await.is_ok());
     }
 }

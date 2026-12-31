@@ -29,6 +29,8 @@ mod inner {
     /// `rustls::server::ResolvesServerCert` trait required by quinn.
     struct QuicCertResolver {
         ca: Arc<crate::certs::CertificateAuthority>,
+        /// What clients that name no server may have called oproxy.
+        own_names: Vec<String>,
     }
 
     impl std::fmt::Debug for QuicCertResolver {
@@ -42,10 +44,10 @@ mod inner {
             &self,
             client_hello: rustls::server::ClientHello<'_>,
         ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-            let sni = client_hello
-                .server_name()
-                .unwrap_or("localhost")
-                .to_string();
+            let names = match client_hello.server_name() {
+                Some(name) => vec![name.to_string()],
+                None => self.own_names.clone(),
+            };
             // Bridge async cert issuance to the synchronous rustls trait using
             // block_in_place — only safe on multi-thread tokio workers. On a
             // current-thread runtime block_in_place panics, so fail the handshake
@@ -61,7 +63,8 @@ mod inner {
                 return None;
             }
             let result = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(self.ca.get_certificate_for_domain(&sni))
+                tokio::runtime::Handle::current()
+                    .block_on(self.ca.get_certificate_for_names(&names))
             });
             let (cert_der, key_der) = result.ok()?;
             let cert = rustls::pki_types::CertificateDer::from(cert_der);
@@ -77,8 +80,9 @@ mod inner {
     /// Build a `quinn::ServerConfig` for MITM HTTP/3.
     pub fn build_quic_server_config(
         ca: Arc<crate::certs::CertificateAuthority>,
+        own_names: Vec<String>,
     ) -> Result<quinn::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
-        let resolver = Arc::new(QuicCertResolver { ca });
+        let resolver = Arc::new(QuicCertResolver { ca, own_names });
         let mut tls_cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(resolver);
@@ -94,8 +98,9 @@ mod inner {
         bind_host: &str,
         port: u16,
         ca: Arc<crate::certs::CertificateAuthority>,
+        own_names: Vec<String>,
     ) -> Result<quinn::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
-        let server_cfg = build_quic_server_config(ca)?;
+        let server_cfg = build_quic_server_config(ca, own_names)?;
         let addr: SocketAddr = format!("{}:{}", bind_host, port).parse()?;
         let endpoint = quinn::Endpoint::server(server_cfg, addr)?;
         Ok(endpoint)

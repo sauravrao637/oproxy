@@ -3,7 +3,7 @@
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
@@ -21,6 +21,18 @@ pub fn closed_port() -> ([TcpStream; 2], u16) {
     ([client, server], address.port())
 }
 
+/// A port for a program that binds it later. Systems hand out ports above 32767 to
+/// whoever asks for any, so another test could get such a port in the meantime.
+/// This one is lower, and holding its UDP twin keeps other tests from choosing it.
+pub fn free_port() -> u16 {
+    let is_free = |port: &u16| {
+        let address = ("127.0.0.1", *port);
+        let claim = UdpSocket::bind(address).map(std::mem::forget);
+        claim.is_ok() && TcpListener::bind(address).is_ok()
+    };
+    (12_000..32_768).find(is_free).expect("no port is free")
+}
+
 pub struct Application {
     pub child: Child,
     pub base: String,
@@ -34,9 +46,7 @@ impl Application {
     pub async fn with_settings(settings: Value) -> (Self, PathBuf) {
         let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
-        let free = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
+        let port = free_port();
         let mut config = json!({
             "port": port, "bind_host": "127.0.0.1", "advertised_host": "127.0.0.1",
             "storage_path": directory.join("storage"), "update_check": false,
@@ -98,6 +108,24 @@ impl Application {
             }
             assert!(tokio::time::Instant::now() < deadline, "startup timed out");
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The sessions, once there are `count` and all have ended. Recording happens in
+    /// the background, so it can finish after the reply arrives.
+    #[allow(dead_code, reason = "not every test that shares this file needs it")]
+    pub async fn finished_sessions(&self, count: usize) -> Vec<Value> {
+        let url = format!("{}/admin/sessions?include_bodies=true", self.base);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let answer = self.client.get(&url).send().await.unwrap();
+            let mut answer: Value = answer.json().await.unwrap();
+            let sessions = answer["sessions"].as_array_mut().unwrap();
+            if sessions.len() == count && sessions.iter().all(|s| s["metrics"].is_object()) {
+                return std::mem::take(sessions);
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{answer:#}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }

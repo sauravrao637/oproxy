@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64, plural, protoShort } = window;
+const { Icon, inOrder, onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64, plural, protoShort } = window;
 /* Additional surfaces: Mock / Lua / Webhooks / Settings / DNS / Capture / Shortcuts modal */
 
 function mockSummary(rule) {
@@ -13,13 +13,18 @@ function mockSummary(rule) {
 
 // ─── Mock Server ───────────────────────────────────────────────────────
 const INITIAL_MOCK_RULES = [];
+const MOCK_COLUMNS = { gridTemplateColumns: '36px minmax(120px, 2fr) 80px minmax(70px, 2fr) minmax(90px, 1fr) 70px 120px' };
 
 function MockSurface({ createFrom }) {
   const [rules, setRules] = React.useState(INITIAL_MOCK_RULES);
   const [expanded, setExpanded] = React.useState(null);
   const [mockEdit, setMockEdit] = React.useState(undefined); // undefined=closed, null=new, obj=editing
-  const load = React.useCallback(() => fetchJson('/admin/mock/rules', []).then(setRules), []);
-  React.useEffect(() => { load(); }, [load]);
+  const load = React.useMemo(() => inOrder(() => fetchJson('/admin/mock/rules', []), setRules), []);
+  React.useEffect(() => {
+    load();
+    // Requests count as calls.
+    return onSessionChanges(load);
+  }, [load]);
   // Pre-fill from create-from-session action
   React.useEffect(() => { if (createFrom) setMockEdit(createFrom); }, [createFrom]);
   const toggle = async (id) => {
@@ -57,7 +62,7 @@ function MockSurface({ createFrom }) {
                   actions={<>
                     <button className="btn primary" onClick={() => setMockEdit(null)}>＋ Add mock</button>
                   </>}>
-      <div className="rule-head" style={{ gridTemplateColumns: '36px 1fr 80px 220px 150px 80px 100px' }}>
+      <div className="rule-head" style={MOCK_COLUMNS}>
         <div></div><div>Name / scope</div><div>Methods</div><div>Path</div><div>Behavior</div><div style={{ textAlign: 'right' }}>Calls</div><div></div>
       </div>
       {rules.length === 0 && <div className="empty">No mock rules are configured.</div>}
@@ -67,7 +72,7 @@ function MockSurface({ createFrom }) {
         const firstMethod = loc.methods?.[0] || 'GET';
         return (
         <React.Fragment key={r.id}>
-          <div className={'rule-row' + (r.enabled ? '' : ' off')} style={{ gridTemplateColumns: '36px 1fr 80px 220px 150px 80px 100px' }}>
+          <div className={'rule-row' + (r.enabled ? '' : ' off')} style={MOCK_COLUMNS}>
             <div className="col-toggle"><Toggle label={`Toggle mock rule ${r.name}`} on={r.enabled} onChange={() => toggle(r.id)} /></div>
             <div className="col-match">
               <div style={{ color: 'var(--text-hi)', fontFamily: 'var(--font-sans)', fontSize: 12, fontWeight: 500 }}>{r.name}</div>
@@ -567,6 +572,15 @@ function SettingsSurface() {
     fetch('/admin/upstream-proxy').then(r => r.ok ? r.json() : null).then(setUpstream).catch(() => setUpstream(null));
   };
 
+  const allowPrivateTargets = async (allow) => {
+    try {
+      await sendJson('/admin/config/reload', 'POST', { allow_private_admin_egress: allow });
+      setCfg(prev => ({ ...prev, allow_private_admin_egress: allow }));
+    } catch (error) {
+      notifyError(error.message || error);
+    }
+  };
+
   const value = (v) => v === undefined || v === null || v === '' ? '—' : String(v);
   const exposedBind = cfg?.bind_host && !['127.0.0.1', 'localhost', '::1'].includes(cfg.bind_host);
   const clientProxy = cfg && window.location?.hostname
@@ -574,7 +588,7 @@ function SettingsSurface() {
     : (cfg ? `127.0.0.1:${cfg.port || 8080}` : '—');
 
   return (
-    <SurfaceShell title="Settings" sub="proxy runtime configuration · env vars override these">
+    <SurfaceShell title="Settings" sub="proxy runtime configuration">
       <div className="settings-grid">
         {Object.keys(errors).length > 0 && (
           <div className="warn-strip" style={{ gridColumn: '1 / -1' }}>
@@ -671,6 +685,19 @@ function SettingsSurface() {
           </div>
         </div>
 
+        <div className="insp-card" style={{ margin: 0 }}>
+          <div className="head"><h3>Private addresses</h3>
+            {cfg?.allow_remote_admin && (
+              <div className="right"><Toggle label="Allow private addresses" on={cfg.allow_private_admin_egress} onChange={allowPrivateTargets} /></div>
+            )}
+          </div>
+          <div className="body">
+            {!cfg ? '—' : cfg.allow_remote_admin
+              ? 'Lets Compose, replays and webhooks reach localhost and your private network. Everyone who can sign in here can then reach those addresses through oproxy.'
+              : 'Compose, replays and webhooks may reach localhost and your private network, because only this machine can open this page.'}
+          </div>
+        </div>
+
         <div className="insp-card" style={{ margin: 0, gridColumn: '1 / -1' }}>
           <div className="head"><h3>Logging</h3></div>
           <div className="body">
@@ -697,19 +724,18 @@ function ShortcutsModal({ onClose }) {
     { title: 'Search & filter', items: [
       ['⌘ / Ctrl + F',  'Focus search'],
       ['⌘ / Ctrl + K',  'Focus search'],
-      ['/ + .*',        'Toggle regex search (type .* in search box)'],
+      ['⌘ / Ctrl + /',  'Toggle regex search'],
     ]},
     { title: 'Actions', items: [
       ['Space',         'Pause / resume live refresh'],
     ]},
     { title: 'Compose', items: [
-      ['⌘ / Ctrl + T',  'New request tab'],
       ['⌘ / Ctrl + Enter', 'Send request'],
-      ['⌘ / Ctrl + W',  'Close tab'],
     ]},
     { title: 'View', items: [
       ['⌘ / Ctrl + D',  'Toggle theme'],
-      ['⌘ / Ctrl + B',  'Download Root CA certificate'],
+      ['⌘ / Ctrl + B',  'Open the Root CA page'],
+      ['⌘ / Ctrl + J',  'Open or close the assistant'],
       ['?',             'Open this dialog'],
     ]},
   ];

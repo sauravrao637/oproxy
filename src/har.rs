@@ -25,7 +25,9 @@ where
 /// oproxy-specific extension fields are prefixed with `_oproxy_` and are
 /// preserved on import so sessions roundtrip without data loss.
 use crate::core::forward::ProtocolContext;
-use crate::session::{Exchange, InspectionMetrics, SessionSource, WsDirection, WsFrame};
+use crate::session::{
+    Exchange, InspectionMetrics, RESPONSE_CUT, SessionSource, WsDirection, WsFrame,
+};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -272,6 +274,13 @@ pub struct HarPostData {
         skip_serializing_if = "Option::is_none"
     )]
     pub encoding: Option<String>,
+    /// The size of the whole body, if `text` is not all of it.
+    #[serde(
+        rename = "_oproxy_length",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub length: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }
@@ -307,7 +316,7 @@ pub struct HarCookie {
 // ── Conversion: Exchange → HarEntry ──────────────────────────────────────────
 
 pub fn exchange_to_har_entry(ex: &Exchange) -> HarEntry {
-    let request = exchange_request_to_har(&ex.request);
+    let request = exchange_request_to_har(ex);
     let (response, time, timings) = exchange_response_to_har(ex);
 
     HarEntry {
@@ -335,7 +344,33 @@ pub fn exchange_to_har_entry(ex: &Exchange) -> HarEntry {
     }
 }
 
-fn exchange_request_to_har(request: &RequestContext) -> HarRequest {
+/// Says that oproxy does not have all of a body, so nobody takes it for complete.
+/// Not how much it has: redaction may have changed the length.
+fn incomplete(size: usize) -> String {
+    format!("oproxy did not keep all of the {size} bytes.")
+}
+
+/// The size of a request body, and a comment if oproxy does not have all of it.
+fn request_extent(request: &RequestContext) -> (usize, Option<String>) {
+    let size = request.full_size.unwrap_or(request.body.len());
+    (size, request.full_size.map(incomplete))
+}
+
+/// The same for the reply.
+fn response_extent(ex: &Exchange) -> (usize, Option<String>) {
+    let kept = ex.response.as_ref().map_or(0, |reply| reply.body.len());
+    let recorded = ex.metrics.as_ref().map_or(0, |m| m.response_size_bytes);
+    let size = if recorded > 0 { recorded } else { kept };
+    let is_cut = ex.tags.iter().any(|tag| tag == RESPONSE_CUT);
+    (
+        size,
+        (is_cut || kept == 0 && size > 0).then(|| incomplete(size)),
+    )
+}
+
+fn exchange_request_to_har(ex: &Exchange) -> HarRequest {
+    let request = &ex.request;
+    let (size, comment) = request_extent(request);
     let headers = request
         .headers
         .iter()
@@ -345,7 +380,7 @@ fn exchange_request_to_har(request: &RequestContext) -> HarRequest {
             value: v.clone(),
         })
         .collect();
-    let post_data = if request.body.is_empty() {
+    let post_data = if size == 0 {
         None
     } else {
         let mime_type = request
@@ -358,19 +393,23 @@ fn exchange_request_to_har(request: &RequestContext) -> HarRequest {
             mime_type,
             text,
             encoding,
-            comment: None,
+            length: comment.is_some().then_some(size),
+            comment,
         })
     };
     HarRequest {
         method: request.method.clone(),
         url: request.uri.clone(),
-        http_version: "HTTP/1.1".to_string(),
+        // HAR requires a version, also of a request whose version is not known.
+        http_version: (ex.downstream_protocol.clone())
+            .filter(|protocol| protocol.starts_with("HTTP/"))
+            .unwrap_or_else(|| "HTTP/1.1".to_string()),
         cookies: extract_request_cookies(request),
         headers,
         query_string: parse_query_string(&request.uri),
         post_data,
         headers_size: -1,
-        body_size: request.body.len() as i64,
+        body_size: size as i64,
     }
 }
 
@@ -393,6 +432,7 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
         .cloned()
         .unwrap_or_else(|| "text/plain".to_string());
     let (text, encoding) = body::encode(&response.body, &response.headers);
+    let (size, comment) = response_extent(ex);
     let har_response = HarResponse {
         status: response.status,
         status_text: http_status_text(response.status),
@@ -404,11 +444,11 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
         cookies: extract_response_cookies(response),
         headers,
         content: HarContent {
-            size: response.body.len() as i64,
+            size: size as i64,
             mime_type,
             text: (!text.is_empty()).then_some(text),
             encoding,
-            comment: None,
+            comment,
         },
         redirect_url: response
             .headers
@@ -416,7 +456,7 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
             .cloned()
             .unwrap_or_default(),
         headers_size: -1,
-        body_size: response.body.len() as i64,
+        body_size: size as i64,
     };
     let (time, timings) = ex.metrics.as_ref().map_or_else(
         || (0.0, HarTimings::default()),
@@ -508,6 +548,11 @@ pub fn har_entry_to_exchange(entry: &HarEntry) -> Exchange {
         .or_else(|| is_web_socket.then(|| ProtocolContext::websocket(scheme)));
     let not_answered = entry.error.as_ref().filter(|_| response.is_none());
     let not_answered = not_answered.map(|error| format!("Not answered: {error}"));
+    let downstream_protocol = if is_ours(entry) {
+        entry.oproxy_downstream_protocol.clone()
+    } else {
+        protocol_name(&entry.request.http_version)
+    };
 
     Exchange {
         id,
@@ -518,6 +563,7 @@ pub fn har_entry_to_exchange(entry: &HarEntry) -> Exchange {
             uri: entry.request.url.clone(),
             headers,
             body,
+            full_size: entry.request.post_data.as_ref().and_then(|p| p.length),
             host,
             ..Default::default()
         },
@@ -533,9 +579,14 @@ pub fn har_entry_to_exchange(entry: &HarEntry) -> Exchange {
         paused_at: None,
         connection_id: entry.connection.clone(),
         stream_id: entry.oproxy_stream_id,
-        downstream_protocol: entry.oproxy_downstream_protocol.clone(),
+        downstream_protocol,
         protocol_context,
     }
+}
+
+/// Whether oproxy wrote the entry, and not a browser or another tool.
+fn is_ours(entry: &HarEntry) -> bool {
+    entry.oproxy_id.is_some()
 }
 
 fn har_response_to_context(entry: &HarEntry, session_id: &str) -> Option<ResponseContext> {
@@ -544,7 +595,7 @@ fn har_response_to_context(entry: &HarEntry, session_id: &str) -> Option<Respons
     }
     // HAR bodies are already decompressed; only our own exports keep the bytes
     // as captured. Other tools still list the original Content-Encoding.
-    let is_ours = entry.oproxy_id.is_some();
+    let is_ours = is_ours(entry);
     let headers = entry
         .response
         .headers
@@ -570,15 +621,25 @@ fn har_entry_metrics(entry: &HarEntry) -> Option<InspectionMetrics> {
     }
     Some(InspectionMetrics {
         latency_ms: entry.time as u64,
-        request_size_bytes: entry.request.body_size.max(0) as usize,
-        response_size_bytes: entry.response.body_size.max(0) as usize,
+        request_size_bytes: match entry.request.body_size {
+            // Browsers write -1 when they do not know.
+            ..=0 => {
+                (entry.request.post_data.as_ref()).map_or(0, |body| har_request_bytes(body).len())
+            }
+            size => size as usize,
+        },
+        // Sessions show the size of the body as people read it, not as it was sent.
+        response_size_bytes: match entry.response.content.size {
+            ..=0 => entry.response.body_size.max(0) as usize,
+            size => size as usize,
+        },
         status_code: entry.response.status,
         ttfb_ms: full_ttfb_ms(&entry.timings),
         body_ms: entry.timings.receive as u64,
         dns_ms: entry.timings.dns.map(|value| value as u64),
         tcp_connect_ms: entry.timings.connect.map(|value| value as u64),
         tls_ms: entry.timings.ssl.map(|value| value as u64),
-        protocol: non_empty_string(&entry.response.http_version),
+        protocol: protocol_name(&entry.response.http_version),
         ..Default::default()
     })
 }
@@ -593,9 +654,18 @@ fn from_hex(hex: &str) -> Vec<u8> {
     digits.iter().map_while(byte).collect()
 }
 
-fn non_empty_string(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
+/// What oproxy calls the protocol that a HAR file names, such as `h2` or `http/2.0`.
+fn protocol_name(version: &str) -> Option<String> {
+    let version = version.trim();
+    let name = match version.to_ascii_lowercase().as_str() {
+        "" | "unknown" => return None,
+        "http/1.0" => "HTTP/1.0",
+        "http/1.1" => "HTTP/1.1",
+        "h2" | "h2c" | "http/2" | "http/2.0" => "HTTP/2",
+        "h3" | "http/3" | "http/3.0" => "HTTP/3",
+        _ => version,
+    };
+    Some(name.to_string())
 }
 
 pub fn exchanges_to_har(exchanges: &IndexMap<String, Exchange>) -> Har {
@@ -635,12 +705,15 @@ pub fn har_to_exchanges(har: &Har) -> Vec<Exchange> {
 /// Credentials cannot be found in compressed or binary bodies, so those are
 /// left out rather than exported unchecked.
 fn redacted_har_entry(ex: &Exchange) -> HarEntry {
+    // Redaction changes the length of what is there.
+    let (request_size, request_comment) = request_extent(&ex.request);
+    let (response_size, response_comment) = response_extent(ex);
     let mut ex = ex.clone();
-    let request_size = take_unreadable(&mut ex.request.body, &ex.request.headers);
-    let response_size = ex
+    let request_omitted = take_unreadable(&mut ex.request.body, &ex.request.headers);
+    let response_omitted = ex
         .response
         .as_mut()
-        .and_then(|response| take_unreadable(&mut response.body, &response.headers));
+        .is_some_and(|response| take_unreadable(&mut response.body, &response.headers));
     let mime_type = ex.request.headers.get("content-type").cloned();
 
     let mut ex = crate::redaction::redact_exchange(ex);
@@ -649,26 +722,36 @@ fn redacted_har_entry(ex: &Exchange) -> HarEntry {
         strip_har_headers(&mut response.headers);
     }
     let mut entry = exchange_to_har_entry(&ex);
-    if let Some(size) = request_size {
-        entry.request.body_size = size;
+    entry.request.body_size = request_size as i64;
+    entry.response.body_size = response_size as i64;
+    entry.response.content.size = response_size as i64;
+    entry.response.content.comment = response_comment;
+    if let Some(body) = &mut entry.request.post_data {
+        body.length = request_comment.is_some().then_some(request_size);
+        body.comment = request_comment;
+    }
+    if request_omitted {
         entry.request.post_data = Some(HarPostData {
             mime_type: mime_type.unwrap_or_default(),
             text: String::new(),
             encoding: None,
+            length: Some(request_size),
             comment: Some(OMITTED.to_string()),
         });
     }
-    if let Some(size) = response_size {
-        entry.response.body_size = size;
-        entry.response.content.size = size;
+    if response_omitted {
         entry.response.content.comment = Some(OMITTED.to_string());
     }
     entry
 }
 
-/// Empties a body that is not text and returns the size it had.
-fn take_unreadable(bytes: &mut Bytes, headers: &HeaderMap) -> Option<i64> {
-    (!body::is_text(bytes, headers)).then(|| std::mem::take(bytes).len() as i64)
+/// Empties a body that is not text. Returns whether it did.
+fn take_unreadable(bytes: &mut Bytes, headers: &HeaderMap) -> bool {
+    let unreadable = !body::is_text(bytes, headers);
+    if unreadable {
+        bytes.clear();
+    }
+    unreadable
 }
 
 fn strip_har_headers(headers: &mut crate::middleware::HeaderMap) {
@@ -1072,6 +1155,14 @@ mod tests {
         assert_eq!(entry.timings.ssl, Some(25.0));
     }
 
+    /// HAR has -1 for what is not known.
+    #[test]
+    fn har_does_not_claim_to_know_the_size_of_headers() {
+        let entry = exchange_to_har_entry(&make_exchange("GET", "https://a.test/", 200, "", ""));
+        let sizes = [entry.request.headers_size, entry.response.headers_size];
+        assert_eq!(sizes, [-1, -1]);
+    }
+
     #[test]
     fn har_entry_preserves_oproxy_id() {
         let ex = make_exchange("GET", "https://example.com/", 200, "ok", "");
@@ -1088,6 +1179,111 @@ mod tests {
         }
         let entry = exchange_to_har_entry(&ex);
         assert_eq!(entry.response.http_version, "HTTP/2");
+    }
+
+    #[test]
+    fn har_says_which_bodies_are_incomplete() {
+        let mut ex = make_exchange("POST", "https://example.com/", 200, "part", "");
+        assert_eq!(exchange_to_har_entry(&ex).response.content.comment, None);
+        assert!(exchange_to_har_entry(&ex).request.post_data.is_none());
+
+        ex.metrics.as_mut().unwrap().response_size_bytes = 9;
+        ex.tags.push(RESPONSE_CUT.to_string());
+        ex.request.full_size = Some(7);
+        let entry = exchange_to_har_entry(&ex);
+        let comment = entry.response.content.comment.unwrap();
+        assert_eq!(comment, "oproxy did not keep all of the 9 bytes.");
+        assert_eq!(entry.response.content.size, 9);
+        let comment = entry.request.post_data.unwrap().comment.unwrap();
+        assert_eq!(comment, "oproxy did not keep all of the 7 bytes.");
+    }
+
+    /// Such as a download that broke off, which has no tag if it was small.
+    #[test]
+    fn har_tells_lost_replies_from_empty_ones() {
+        let mut ex = make_exchange("GET", "https://example.com/", 200, "", "");
+        for (size, comment) in [
+            (0, None),
+            (9, Some("oproxy did not keep all of the 9 bytes.")),
+        ] {
+            ex.metrics.as_mut().unwrap().response_size_bytes = size;
+            let content = exchange_to_har_entry(&ex).response.content;
+            assert_eq!(content.comment.as_deref(), comment);
+        }
+    }
+
+    /// A replay has to warn about them, wherever the session comes from.
+    #[test]
+    fn incomplete_requests_stay_so_when_they_are_imported() {
+        let mut ex = make_exchange("POST", "https://example.com/", 200, "ok", "part");
+        for full_size in [Some(7), None] {
+            ex.request.full_size = full_size;
+            let har = serde_json::to_string(&exchange_to_har_entry(&ex)).unwrap();
+            let imported = har_entry_to_exchange(&serde_json::from_str(&har).unwrap());
+            assert_eq!(imported.request.full_size, full_size);
+        }
+    }
+
+    /// Redaction makes text longer or shorter.
+    #[test]
+    fn redacted_har_tells_which_bodies_were_incomplete() {
+        let secret = r#"{"token":"a"}"#;
+        let long_secret = format!(r#"{{"token":"{}"}}"#, "a".repeat(100));
+        for (body, lost) in [(secret, 3), (secret, 0), (&*long_secret, 0)] {
+            let mut ex = make_exchange("POST", "https://example.com/", 200, body, body);
+            let size = body.len() + lost;
+            ex.request.full_size = (lost > 0).then_some(size);
+            ex.metrics.as_mut().unwrap().response_size_bytes = size;
+            if lost > 0 {
+                ex.tags.push(RESPONSE_CUT.to_string());
+            }
+            let comment =
+                (lost > 0).then(|| format!("oproxy did not keep all of the {size} bytes."));
+
+            let entry = redacted_har_entry(&ex);
+            assert_eq!(entry.response.content.size, size as i64);
+            assert_eq!(entry.request.body_size, size as i64);
+            let again = exchange_to_har_entry(&har_entry_to_exchange(&entry));
+            assert_eq!(again.response.content.comment, comment);
+            assert_eq!(again.request.post_data.unwrap().comment, comment);
+            assert_eq!(entry.response.content.comment, comment);
+            let sent = entry.request.post_data.unwrap();
+            assert!(sent.text.contains("[redacted]"), "{}", sent.text);
+            assert_eq!(sent.comment, comment);
+            assert_eq!(sent.length, ex.request.full_size);
+        }
+    }
+
+    /// Browsers write protocols and unknown sizes in their own way.
+    #[test]
+    fn browser_har_shows_protocols_and_sizes_as_oproxy_does() {
+        for (written, shown) in [
+            ("http/1.0", Some("HTTP/1.0")),
+            ("http/1.1", Some("HTTP/1.1")),
+            ("http/2.0", Some("HTTP/2")),
+            ("h2", Some("HTTP/2")),
+            ("h3", Some("HTTP/3")),
+            ("", None),
+            ("unknown", None),
+        ] {
+            let ex = make_exchange("POST", "https://example.com/", 200, "reply", "sent");
+            let mut entry = exchange_to_har_entry(&ex);
+            entry.request.http_version = written.to_string();
+            entry.request.body_size = -1;
+            entry.response.http_version = written.to_string();
+            entry.response.body_size = -1;
+            entry.oproxy_id = None;
+            let imported = har_entry_to_exchange(&entry);
+            assert_eq!(imported.downstream_protocol.as_deref(), shown);
+            let exported = exchange_to_har_entry(&imported);
+            assert_eq!(exported.request.http_version, shown.unwrap_or("HTTP/1.1"));
+            let again = har_entry_to_exchange(&exported);
+            assert_eq!(again.downstream_protocol.as_deref(), shown);
+            let metrics = imported.metrics.unwrap();
+            assert_eq!(metrics.protocol.as_deref(), shown);
+            assert_eq!(metrics.request_size_bytes, 4);
+            assert_eq!(metrics.response_size_bytes, 5);
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_yaml::Value;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -216,14 +217,6 @@ pub struct Config {
     /// explicitly (`alt-svc: h3=":<http3_port>"`). Disabled when None.
     #[serde(default)]
     pub http3_port: Option<u16>,
-    /// Export per-exchange protocol spans over OpenTelemetry. Requires
-    /// the `otel` build feature and `otel_endpoint`. Disabled by default.
-    #[serde(default)]
-    pub otel_enabled: bool,
-    /// OTLP collector endpoint (e.g. "http://localhost:4317"). The exporter layer
-    /// is attached at startup when `otel_enabled` and the `otel` feature are on.
-    #[serde(default)]
-    pub otel_endpoint: Option<String>,
     /// Base directory for map_local fixture files. When set, MapLocalRule.file_path
     /// is resolved relative to this directory. When unset, paths are absolute.
     /// In containerized deployments, set via OPROXY_MAP_LOCAL_BASE_PATH env var.
@@ -286,8 +279,6 @@ impl Default for Config {
             socks5_port: None,
             http3_enabled: false,
             http3_port: None,
-            otel_enabled: false,
-            otel_endpoint: None,
             map_local_base_path: default_map_local_base_path(),
             update_check: default_update_check(),
             advertised_host: None,
@@ -359,6 +350,7 @@ impl Config {
                 let parsed = serde_yaml::from_str::<Config>(&contents)
                     .unwrap_or_else(|e| panic!("Failed to parse config file '{path}': {e}"));
                 infos.push(format!("Loaded config from file: {path}"));
+                warnings.extend(unknown_settings(&contents));
                 parsed
             }
             Err(e) if !explicit => {
@@ -490,12 +482,6 @@ impl Config {
         if let Some(value) = env_value("OPROXY_LOG_DIR") {
             self.log.dir = PathBuf::from(value);
         }
-        if let Some(value) = env_value("OPROXY_OTEL_ENABLED") {
-            self.otel_enabled = parse_env_bool("OPROXY_OTEL_ENABLED", &value);
-        }
-        if let Some(value) = env_value("OPROXY_OTEL_ENDPOINT") {
-            self.otel_endpoint = non_empty(value);
-        }
         if let Some(value) = env_value("OPROXY_UPDATE_CHECK") {
             self.update_check = parse_env_bool("OPROXY_UPDATE_CHECK", &value);
         }
@@ -607,20 +593,6 @@ impl Config {
                 );
             }
         }
-        if self.otel_enabled {
-            if self.otel_endpoint.is_none() {
-                warnings.push(
-                    "otel_enabled is true but otel_endpoint is not set - no spans will be exported"
-                        .to_string(),
-                );
-            }
-            if !cfg!(feature = "otel") {
-                warnings.push(
-                    "otel_enabled is true but the binary was built without the `otel` feature - OpenTelemetry export is unavailable"
-                        .to_string(),
-                );
-            }
-        }
     }
 
     fn validate_admin_security(&self, warnings: &mut Vec<String>) {
@@ -653,6 +625,28 @@ impl Config {
             );
         }
     }
+}
+
+/// Names what a config file sets that oproxy does not know, such as a misspelled
+/// setting, which would have no effect.
+fn unknown_settings(contents: &str) -> Vec<String> {
+    fn compare(given: &Value, known: &Value, within: &str, unknown: &mut Vec<String>) {
+        let (Value::Mapping(given), Value::Mapping(known)) = (given, known) else {
+            return;
+        };
+        for (name, value) in given {
+            let shown = format!("{within}{}", name.as_str().unwrap_or("?"));
+            match known.get(name) {
+                Some(known) => compare(value, known, &format!("{shown}."), unknown),
+                None => unknown.push(format!("'{shown}' is not a setting - it has no effect")),
+            }
+        }
+    }
+    let given = serde_yaml::from_str(contents).unwrap_or_default();
+    let known = serde_yaml::to_value(Config::default()).unwrap_or_default();
+    let mut unknown = Vec::new();
+    compare(&given, &known, "", &mut unknown);
+    unknown
 }
 
 fn env_value(name: &str) -> Option<String> {
@@ -851,46 +845,21 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_do_not_exist_are_named() {
+        let unknown = unknown_settings("prot: 9000\nport: 9001\nmitm:\n  enabeld: false\n");
+        assert_eq!(unknown.len(), 2, "{unknown:?}");
+        assert!(unknown[0].starts_with("'prot' "), "{unknown:?}");
+        assert!(unknown[1].starts_with("'mitm.enabeld' "), "{unknown:?}");
+
+        let shipped = std::fs::read_to_string(DEFAULT_CONFIG_PATH).unwrap();
+        assert_eq!(unknown_settings(&shipped), Vec::<String>::new());
+    }
+
+    #[test]
     fn http3_disabled_by_default() {
         let cfg = Config::default();
         assert!(!cfg.http3_enabled);
         assert_eq!(cfg.http3_port, None);
-    }
-
-    #[test]
-    fn otel_env_vars_override_enabled_and_endpoint() {
-        let mut env = EnvGuard::new();
-        env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
-        env.set("OPROXY_OTEL_ENABLED", "true");
-        env.set("OPROXY_OTEL_ENDPOINT", "http://localhost:4317");
-        let cfg = Config::load();
-        env.remove("OPROXY_CONFIG");
-        env.remove("OPROXY_OTEL_ENABLED");
-        env.remove("OPROXY_OTEL_ENDPOINT");
-        assert!(cfg.otel_enabled);
-        assert_eq!(cfg.otel_endpoint.as_deref(), Some("http://localhost:4317"));
-    }
-
-    #[test]
-    fn otel_enabled_without_endpoint_warns() {
-        let cfg = Config {
-            otel_enabled: true,
-            otel_endpoint: None,
-            ..Default::default()
-        };
-        assert!(
-            cfg.validate()
-                .iter()
-                .any(|w| w.contains("otel_endpoint is not set")),
-            "must warn when otel is enabled without an endpoint"
-        );
-    }
-
-    #[test]
-    fn otel_disabled_by_default() {
-        let cfg = Config::default();
-        assert!(!cfg.otel_enabled);
-        assert_eq!(cfg.otel_endpoint, None);
     }
 
     #[test]

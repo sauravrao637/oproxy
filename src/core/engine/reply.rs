@@ -135,6 +135,9 @@ impl ProxyEngine {
                 .on_response_head(&response, exchange.started_at)
                 .await;
         }
+        if let Some(guard) = &mut exchange.guard {
+            guard.body_started_at = Some(Instant::now());
+        }
         let mut end = ReplyEnd {
             observers,
             guard: exchange.guard,
@@ -235,8 +238,9 @@ impl ProxyEngine {
 ///
 /// If the client hangs up first, it is dropped, and the guard reports that.
 struct ReplyEnd {
-    observers: SharedObservers,
+    /// Dropped first, because observers add to what it reports.
     guard: Option<TerminalSessionGuard>,
+    observers: SharedObservers,
     /// Until it is written.
     log: Option<CompletionLog>,
 }

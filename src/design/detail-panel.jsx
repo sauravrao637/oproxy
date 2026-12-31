@@ -1,9 +1,8 @@
 import React from 'react';
-const { Icon, plural, statusTone, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues, copyText } = window;
+const { Icon, plural, statusTone, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues, copyText, highlightJson } = window;
 /* Detail panel — tabs: Overview, Headers, Request, Response, Timing, Inspector, Cookies */
 
 const STATUS_TEXT = {
-  0: 'Pending',
   101: 'Switching Protocols',
   200: 'OK',
   201: 'Created',
@@ -28,59 +27,15 @@ const STATUS_TEXT = {
   503: 'Service Unavailable',
   504: 'Gateway Timeout',
 };
-
-function syntaxJson(value, indent = 0) {
-  // Recursive JSON tokenizer rendering colored spans.
-  if (value === null) return <span className="null">null</span>;
-  if (typeof value === 'boolean') return <span className="bool">{String(value)}</span>;
-  if (typeof value === 'number') return <span className="num">{value}</span>;
-  if (typeof value === 'string') return <span className="str">"{value}"</span>;
-  if (Array.isArray(value)) {
-    if (value.length === 0) return <span className="punct">[]</span>;
-    return (
-      <>
-        <span className="punct">[</span>
-        {value.map((v, i) => (
-          <span key={i}>
-            {'\n' + '  '.repeat(indent + 1)}
-            {syntaxJson(v, indent + 1)}
-            {i < value.length - 1 ? <span className="punct">,</span> : null}
-          </span>
-        ))}
-        {'\n' + '  '.repeat(indent)}<span className="punct">]</span>
-      </>
-    );
-  }
-  if (typeof value === 'object') {
-    const keys = Object.keys(value);
-    if (keys.length === 0) return <span className="punct">{'{}'}</span>;
-    return (
-      <>
-        <span className="punct">{'{'}</span>
-        {keys.map((k, i) => (
-          <span key={k}>
-            {'\n' + '  '.repeat(indent + 1)}
-            <span className="key">"{k}"</span>
-            <span className="punct">: </span>
-            {syntaxJson(value[k], indent + 1)}
-            {i < keys.length - 1 ? <span className="punct">,</span> : null}
-          </span>
-        ))}
-        {'\n' + '  '.repeat(indent)}<span className="punct">{'}'}</span>
-      </>
-    );
-  }
-  return <span>{String(value)}</span>;
-}
+const statusText = s => (s.pending ? 'Pending' : STATUS_TEXT[s.status]);
 
 // Browsers paint nothing of a line that is a few million characters long.
 const LONGEST_LINE = 1_000_000;
 
 function CodeBlock({ title, lang, content }) {
-  const isObj = content && typeof content === 'object';
-  const text = isObj ? JSON.stringify(content, null, 2) : (content || '');
+  const text = content || '';
   const lines = text.split('\n');
-  const wraps = !isObj && lines.some(line => line.length > LONGEST_LINE);
+  const wraps = lines.some(line => line.length > LONGEST_LINE);
   const copy = () => copyText(text);
   const download = () => downloadText(text, `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'body'}.txt`, lang || 'text/plain');
   return (
@@ -103,7 +58,7 @@ function CodeBlock({ title, lang, content }) {
           </div>
         )}
         <div className="src">
-          {isObj ? syntaxJson(content) : text}
+          {lang === 'json' ? highlightJson(text) : text}
         </div>
       </div>
     </div>
@@ -312,13 +267,12 @@ function OverviewTab({ s, raw }) {
     </div>
   );
   const tone = s.status >= 500 || s.grpcFailure ? 'bad' : s.status >= 400 ? 'warn' : s.status >= 200 ? 'ok' : '';
-  const incomplete = s.paused || s.pending;
   return (
     <>
       <div className="overview-grid">
-        {m('Status', s.paused ? 'PAUSED' : s.pending ? '···' : s.status, tone)}
-        {m('Latency', incomplete ? '—' : (s.total < 1000 ? s.total : (s.total / 1000).toFixed(2)), '', s.total < 1000 ? ' ms' : ' s')}
-        {m('TTFB', incomplete ? '—' : s.ttfb, '', ' ms')}
+        {m('Status', s.paused ? 'PAUSED' : s.pending ? '···' : s.status || '—', tone)}
+        {m('Latency', s.unfinished ? '—' : (s.total < 1000 ? s.total : (s.total / 1000).toFixed(2)), '', s.total < 1000 ? ' ms' : ' s')}
+        {m('TTFB', s.unfinished ? '—' : s.ttfb, '', ' ms')}
         {m('Request',  fmtBytes(s.reqSize), '')}
         {m('Response', fmtBytes(s.resSize), '')}
         {m('App', s.appProtocol || s.proto, '')}
@@ -334,7 +288,7 @@ function OverviewTab({ s, raw }) {
             <div className="k">Application</div><div className="v">{s.appProtocol || s.proto}</div>
             <div className="k">Wire Protocol</div><div className="v">{s.wireProtocol || '—'}</div>
             <div className="k">Capture Source</div><div className="v">{s.sourceLabel || 'Proxy'}</div>
-            <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusTone(s)}>{s.status || '—'}</span> {STATUS_TEXT[s.status]}</div>
+            <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusTone(s)}>{s.status || '—'}</span> {statusText(s)}</div>
             {s.grpcFailure && <><div className="k">gRPC Result</div><div className="v grpc-failed">{shownGrpcFailure(s, raw)}</div></>}
             {s.encoding && <><div className="k">Compression</div><div className="v">{s.encoding}, {fmtBytes(s.encodedSize)} for {fmtBytes(s.resSize)}</div></>}
             {s.remote && <><div className="k">Client Address</div><div className="v">{s.remote}</div></>}
@@ -393,8 +347,11 @@ function BodyNotice({ s, side }) {
   );
 }
 
-function NoBody({ size, children }) {
-  return <span className="mute">{size ? `body not saved with this session (${fmtBytes(size)} reported)` : children}</span>;
+function NoBody({ s, size, children }) {
+  const missing = s.tags.includes('bodies-dropped')
+    ? `This body (${fmtBytes(size)}) made room for newer ones, because max_retained_body_bytes limits what all sessions keep.`
+    : `body not saved with this session (${fmtBytes(size)} reported)`;
+  return <span className="mute">{size ? missing : children}</span>;
 }
 
 function DownloadBody({ capture }) {
@@ -438,7 +395,7 @@ function RequestTab({ s, raw, view }) {
   }
   const body = raw ? (s.reqBodyRaw || s.reqBody) : s.reqBody;
   if (!body) {
-    return <div style={{ padding: 14 }}><NoBody size={s.reqSize}>(no request body)</NoBody></div>;
+    return <div style={{ padding: 14 }}><NoBody s={s} size={s.reqSize}>(no request body)</NoBody></div>;
   }
   const lang = bodyMime(s.reqHeadersRaw);
   return (
@@ -460,7 +417,7 @@ function ResponseTab({ s, raw, view }) {
       <div className="section">
         <h4>Response Body <span className="meta">{fmtBytes(s.resSize)}</span></h4>
         <div className="sec-body">
-          <NoBody size={s.resSize}>(empty body)</NoBody>
+          <NoBody s={s} size={s.resSize}>(empty body)</NoBody>
         </div>
       </div>
     );
@@ -607,10 +564,14 @@ function grpcResult({ status, statusMessage }) {
 
 window.grpcResult = grpcResult;
 
+/** Keeps numbers as they are written, in browsers that can. */
+const exactNumber = (_, value, context) =>
+  (typeof value === 'number' && JSON.rawJSON ? JSON.rawJSON(context.source) : value);
+
 /** One request may carry several operations. */
 function graphqlOperations(body) {
   try {
-    return [].concat(JSON.parse(body)).filter(operation => typeof operation?.query === 'string');
+    return [].concat(JSON.parse(body, exactNumber)).filter(operation => typeof operation?.query === 'string');
   } catch {
     return [];
   }
@@ -646,7 +607,7 @@ function InspectorTab({ s, raw }) {
         {operations.map(({ query, variables }, idx) => (
           <React.Fragment key={idx}>
             <CodeBlock title={operations.length > 1 ? `Query ${idx + 1}` : 'Query'} lang="graphql" content={query} />
-            {variables && Object.keys(variables).length > 0 && <CodeBlock title="Variables" lang="json" content={variables} />}
+            {variables && Object.keys(variables).length > 0 && <CodeBlock title="Variables" lang="json" content={JSON.stringify(variables, null, 2)} />}
           </React.Fragment>
         ))}
       </>
@@ -728,7 +689,14 @@ function hidesAnything(s) {
     || frames.some(f => hides(redactBodyText(f.payload_text)));
 }
 
+/** Whether a session holds less of a message than was sent. */
+function isFrameCut({ payload_text: text, payload_hex: hex, payload_len: size }) {
+  return (text == null ? (hex || '').length / 2 : new TextEncoder().encode(text).length) < size;
+}
+window.isFrameCut = isFrameCut;
+
 function framePayload(frame, raw) {
+  if (frame.payload_text == null && frame.payload_hex == null) return '';
   if (frame.payload_text == null) {
     return raw ? frame.payload_hex : 'Binary frame withheld in redacted view, because it cannot be checked for secrets.';
   }
@@ -755,7 +723,7 @@ function FramesTab({ s, raw }) {
             const op = WS_OPCODES[f.opcode] ?? ('0x' + Number(f.opcode).toString(16));
             const ctrl = f.opcode === 8 || f.opcode === 9 || f.opcode === 10;
             const isOpen = open.has(idx);
-            const hasPayload = f.payload_text != null || f.payload_hex != null;
+            const hasPayload = f.payload_len > 0 && f.opcode !== 8;
             return (
               <div key={idx} className={'grpc-msg ' + (out ? 'sent' : 'recv')}>
                 <div className="grpc-msg-head" onClick={() => hasPayload && toggle(idx)} style={{ cursor: hasPayload ? 'pointer' : 'default' }}>
@@ -769,6 +737,7 @@ function FramesTab({ s, raw }) {
                 {isOpen && hasPayload && (
                   <pre className="grpc-fields">
                     {framePayload(f, raw)}
+                    {isFrameCut(f) && <span className="mute">{`\n… sessions keep only the beginning of a message, and this one has ${fmtBytes(f.payload_len)}`}</span>}
                   </pre>
                 )}
               </div>
@@ -945,7 +914,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
             {s.method}
           </span>
           <span className="cell-status" data-c={statusTone(s)} title={s.grpcFailure && shownGrpcFailure(s, rawView)} style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
-            {s.paused ? 'PAUSED' : s.pending ? '···' : (s.status || '—')} {STATUS_TEXT[s.status] && <span className="dim">{STATUS_TEXT[s.status]}</span>}
+            {s.paused ? 'PAUSED' : s.pending ? '···' : (s.status || '—')} {statusText(s) && <span className="dim">{statusText(s)}</span>}
           </span>
           <span className="url" title={address.url}>
             <span className="scheme">{s.scheme}://</span>
@@ -987,7 +956,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
           <div className="item"><span className="k">SOURCE</span><span className="v">{s.sourceLabel || 'Proxy'}</span></div>
           {s.remote && <div className="item"><span className="k">CLIENT</span><span className="v">{s.remote}</span></div>}
           <div className="item"><span className="k">STARTED</span><span className="v">{fmtTime(s.ts)}</span></div>
-          <div className="item"><span className="k">TOTAL</span><span className="v">{(s.paused || s.pending) ? '—' : fmtMs(s.total)}</span></div>
+          <div className="item"><span className="k">TOTAL</span><span className="v">{s.unfinished ? '—' : fmtMs(s.total)}</span></div>
         </div>
         <div className="detail-tabs">
           {tabs.map(t => (
@@ -1005,7 +974,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
         </div>
       </div>
 
-      {(s.paused || s.pending) && (
+      {s.unfinished && (
         <div className="paused-banner">
           <Icon name={s.paused ? 'pauseRail' : 'clock'} size={16} stroke={1.6} />
           <div>
@@ -1013,7 +982,9 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
             <div className="mute" style={{ fontSize: 11 }}>
               {s.paused
                 ? (s.note || 'Use the Breakpoints panel to resume or abort this request.')
-                : 'Waiting for response — details will appear when the request completes.'}
+                : s.pending
+                  ? 'Waiting for response — details will appear when the request completes.'
+                  : 'The reply is still arriving. This is what oproxy has of it so far.'}
             </div>
           </div>
         </div>

@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles.css';
 
 await import('./tweaks-panel.jsx');
+await import('./json.jsx');
 await import('./redaction.jsx');
 await import('./commands.jsx');
 await import('./icons.jsx');

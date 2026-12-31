@@ -1,3 +1,4 @@
+const { formatJson } = window;
 // Hides credentials in the redacted view. Exports apply the same rules in
 // `src/redaction.rs`; `tests/redaction-cases.json` keeps them in step.
 
@@ -113,13 +114,25 @@ function redactJsonValue(value, key = '') {
   return value;
 }
 
+/** The same for the first token of a value, which stays if the value may be seen. */
+function redactJsonText(text, key) {
+  if (isSensitiveKey(key)) return JSON.stringify(REDACTED);
+  if (text[0] !== '"') return text;
+  const value = JSON.parse(text);
+  const shown = redactText(value);
+  return shown === value ? text : JSON.stringify(shown);
+}
+
 function redactBodyText(body, contentType = '') {
   if (!body) return body || '';
   const text = String(body);
   if (contentType.toLowerCase().includes('json') || /^\s*[\[{]/.test(text)) {
     try {
-      return JSON.stringify(redactJsonValue(JSON.parse(text)), null, 2);
-    } catch {}
+      return formatJson(text, redactJsonText);
+    } catch (error) {
+      // A browser that cannot cope with the JSON cannot find its secrets either.
+      if (!(error instanceof SyntaxError)) return REDACTED;
+    }
   }
   return redactText(text);
 }

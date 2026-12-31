@@ -43,10 +43,12 @@ Configuration precedence is:
 | `advertised_host` | `OPROXY_ADVERTISED_HOST` | unset (auto-detect) | unset |
 | `http3_enabled` | `OPROXY_HTTP3_ENABLED` | `false` | unset (commented out) |
 | `http3_port` | `OPROXY_HTTP3_PORT` | unset | unset (commented out) |
-| `otel_enabled` | `OPROXY_OTEL_ENABLED` | `false` | unset |
-| `otel_endpoint` | `OPROXY_OTEL_ENDPOINT` | unset | unset |
 | `update_check` | `OPROXY_UPDATE_CHECK` | `true` | unset |
 | none (env-only) | `OPROXY_INSECURE_UPSTREAM` | `0` (verification on) | unset |
+
+Settings, Private addresses in the web UI changes `allow_private_admin_egress` while oproxy runs. The choice is kept in `hot_config.json` and wins over the file and the environment.
+
+Settings in the YAML file that do not exist are named in a warning at startup.
 
 `OPROXY_CONFIG` selects the YAML file itself.
 
@@ -96,10 +98,8 @@ local HTTP/2/gRPC TLS fixtures with certificates from a temporary `trustme` CA.
 Those fixture certificates are untrusted by the upstream client. These QA
 settings are deliberate test exceptions, not production defaults.
 
-`otel_enabled`/`otel_endpoint` only take effect in binaries built with the
-`otel` Cargo feature; `http3_enabled`/`http3_port` require the `http3`
-feature (the Docker image is built with `--all-features`, so both are
-available there).
+`http3_enabled`/`http3_port` only take effect in binaries built with the `http3`
+Cargo feature, such as the one in the Docker image.
 
 ### Timeouts and shutdown
 

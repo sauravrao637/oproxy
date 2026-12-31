@@ -76,10 +76,11 @@ async fn bind_optional(
 /// Adds the certificate that clients of the HTTPS listener see.
 pub(super) async fn with_certificate(
     listener: Option<TcpListener>,
+    config: &Config,
     ca: &CertificateAuthority,
 ) -> Option<(TcpListener, tokio_rustls::TlsAcceptor)> {
     let listener = listener?;
-    match build_https_acceptor(ca).await {
+    match build_https_acceptor(config, ca).await {
         Ok(acceptor) => Some((listener, acceptor)),
         Err(error) => {
             tracing::warn!(%error, "Failed to prepare HTTPS listener");
@@ -88,13 +89,46 @@ pub(super) async fn with_certificate(
     }
 }
 
+/// What clients call oproxy. Those that use an address do not say so in the TLS
+/// handshake, so one certificate has to cover them all.
+fn own_names(config: &Config) -> Vec<String> {
+    let bound = config.bind_host.trim_matches(['[', ']']);
+    let everywhere = matches!(bound, "0.0.0.0" | "::");
+    let advertised = crate::setup::advertised_lan_ip(config.advertised_host.as_deref());
+    let mut names: Vec<_> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
+    let host = if everywhere {
+        advertised
+    } else {
+        Some(bound.to_string())
+    };
+    names.extend(host.and_then(|host| certificate_name(&host)));
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    names
+}
+
+/// The name as certificates and TLS clients write it, which is ASCII only.
+fn certificate_name(host: &str) -> Option<String> {
+    let address = host.trim_matches(['[', ']']);
+    if address.parse::<std::net::IpAddr>().is_ok() {
+        return Some(address.to_string());
+    }
+    let url = reqwest::Url::parse(&format!("https://{host}/"));
+    let name = url.ok().and_then(|url| url.host_str().map(String::from));
+    if name.is_none() {
+        tracing::warn!(host, "The certificate of the web UI cannot cover this host");
+    }
+    name
+}
+
 async fn build_https_acceptor(
+    config: &Config,
     ca: &CertificateAuthority,
 ) -> Result<tokio_rustls::TlsAcceptor, String> {
     let (certificate, key) = ca
-        .get_certificate_for_domain("localhost")
+        .get_certificate_for_names(&own_names(config))
         .await
-        .map_err(|error| format!("localhost certificate: {error}"))?;
+        .map_err(|error| format!("certificate: {error}"))?;
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
@@ -217,7 +251,9 @@ pub(super) async fn bind_http3_listener(
         return None;
     }
     let port = config.http3_port?;
-    match crate::transport::http3::bind_h3_listener(&config.bind_host, port, ca.clone()).await {
+    let own_names = own_names(config);
+    let host = &config.bind_host;
+    match crate::transport::http3::bind_h3_listener(host, port, ca.clone(), own_names).await {
         Ok(ep) => Some(ep),
         Err(e) => {
             tracing::warn!(error=%e, "Failed to bind HTTP/3 listener, continuing without it");
@@ -282,4 +318,31 @@ pub fn spawn_socks5_listener(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn any_advertised_host_leaves_https_on() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let ca = CertificateAuthority::new(&directory).await.unwrap();
+        for (host, name) in [
+            ("büro.test", Some("xn--bro-hoa.test")),
+            ("no name", None),
+            ("fe80::1", Some("fe80::1")),
+            ("[fe80::1]", Some("fe80::1")),
+        ] {
+            let config = Config {
+                bind_host: "0.0.0.0".into(),
+                advertised_host: Some(host.into()),
+                ..Default::default()
+            };
+            let names = own_names(&config);
+            assert_eq!(names.get(3).map(String::as_str), name);
+            assert!(build_https_acceptor(&config, &ca).await.is_ok(), "{host}");
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
 }

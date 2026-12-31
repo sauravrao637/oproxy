@@ -39,6 +39,9 @@ test.describe('SSL / CA cert', () => {
       const text = await res.text();
       expect(text).toContain('Mobile Device Setup');
       expect(text).toContain('/admin/setup/network-info');
+      // Node ignores it once it runs.
+      expect(text).not.toContain('process.env');
+      expect(text).toContain('NODE_EXTRA_CA_CERTS=oproxy-ca.crt node');
     }
   });
 });

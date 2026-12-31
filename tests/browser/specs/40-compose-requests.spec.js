@@ -214,4 +214,79 @@ test.describe('Compose requests', () => {
     await page.locator('.cmp-req', { hasText: 'odd' }).click();
     await expect(url(page)).toHaveValue('ws://a.test/');
   });
+
+  const save = async (page, name) => {
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByLabel('Save request name').fill(name);
+    await page.getByLabel('Save request name').press('Enter');
+  };
+
+  test('two browser tabs share collections and variables', async ({ page, context }) => {
+    const other = await context.newPage();
+    await gotoRail(other, 'Compose');
+    await open(page, 'http://a.test/one');
+    await save(page, 'one');
+    await expect(other.locator('.cmp-req')).toHaveText([/one/]);
+    await open(other, 'http://a.test/two');
+    await save(other, 'two');
+    await addVariable(page, 'host', 'a.test');
+    for (const tab of [page, other]) {
+      await expect(tab.locator('.cmp-req')).toHaveText([/one/, /two/]);
+      await expect(tab.getByLabel('Variable name')).toHaveValue('host');
+    }
+  });
+
+  test('says so when the browser cannot store collections', async ({ page }) => {
+    await page.evaluate(() => { Storage.prototype.setItem = () => { throw new Error('quota exceeded'); }; });
+    await open(page, 'http://a.test/kept');
+    await save(page, 'kept');
+    await expect(page.locator('.ui-toast')).toContainText('quota exceeded');
+    await open(page, 'http://a.test/second');
+    await save(page, 'second');
+    await expect(page.locator('.cmp-req')).toHaveText([/kept/, /second/]);
+
+    const other = await page.context().newPage();
+    await gotoRail(other, 'Compose');
+    await open(other, 'http://a.test/other');
+    await save(other, 'other');
+    await expect(other.locator('.cmp-req')).toHaveText([/other/]);
+    await expect(page.locator('.cmp-req')).toHaveText([/kept/, /second/]);
+  });
+
+  test('says that saving leaves out credentials', async ({ page }) => {
+    await open(page, 'http://a.test/');
+    await pane(page, 'Auth');
+    const note = page.getByText('Saving the request leaves these out');
+    await expect(note).toHaveCount(0);
+    await page.getByLabel('Authentication type').selectOption('bearer');
+    await expect(note).toBeVisible();
+  });
+
+  test('Beautify changes nothing but the spacing', async ({ page }) => {
+    await open(page, 'http://a.test/', 'POST');
+    const body = page.getByLabel('Request body', { exact: true });
+    await body.fill('{"id":12345678901234567890,"price":1.0,"a":1,"a":2}');
+    await page.getByRole('button', { name: 'Beautify' }).click();
+    await expect(body).toHaveValue('{\n  "id": 12345678901234567890,\n  "price": 1.0,\n  "a": 1,\n  "a": 2\n}');
+  });
+
+  test('Ctrl+Enter sends from any field', async ({ page }) => {
+    await withServer(echo, async port => {
+      await open(page, `http://127.0.0.1:${port}/keys`, 'POST');
+      await page.getByLabel('Request body', { exact: true }).fill('typed');
+      await page.keyboard.press('Control+Enter');
+      await expect(reply(page)).toContainText('typed');
+    });
+  });
+
+  test('leaving the page asks about unsaved requests', async ({ page }) => {
+    const questions = [];
+    page.on('dialog', dialog => { questions.push(dialog.type()); return dialog.accept(); });
+    await page.reload();
+    expect(questions).toEqual([]);
+    await page.getByRole('button', { name: 'Compose', exact: true }).click();
+    await open(page, 'http://a.test/unsaved');
+    await page.reload();
+    expect(questions).toEqual(['beforeunload']);
+  });
 });

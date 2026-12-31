@@ -45,6 +45,7 @@ pub(crate) struct AppState {
     pub(crate) workspace: crate::control_plane::SharedWorkspaceState,
     pub(crate) update_status: crate::control_plane::SharedUpdateStatus,
     pub(crate) config: crate::config::Config,
+    pub(crate) egress_policy: crate::security::AdminEgressPolicy,
     pub(crate) webhooks: crate::webhooks::SharedWebhooks,
     pub(crate) mock_rules: crate::middleware::plugins::mock::SharedMockRules,
     pub(crate) lua_scripts: crate::middleware::plugins::lua_engine::SharedLuaScripts,
@@ -96,12 +97,13 @@ impl RuntimeComponents {
     ) -> MiddlewareChain {
         let mut chain = MiddlewareChain::new();
 
-        let mut access = AccessControlMiddleware::new(vec![]);
-        access.rules = self.access_rules.clone();
-        chain.add_middleware(Arc::new(access));
+        // It comes first, because it also decides whether a blocked request is shown.
         chain.add_middleware(Arc::new(CaptureFilterMiddleware::new(
             self.capture_filter.clone(),
         )));
+        let mut access = AccessControlMiddleware::new(vec![]);
+        access.rules = self.access_rules.clone();
+        chain.add_middleware(Arc::new(access));
         let mut map_remote = MapRemoteMiddleware::new(vec![]);
         map_remote.rules = self.map_remote_rules.clone();
         chain.add_middleware(Arc::new(map_remote));
@@ -258,14 +260,18 @@ pub(super) async fn build_runtime_services(
         components.breakpoints.clone(),
     ));
 
+    let egress_policy = crate::security::AdminEgressPolicy::new(
+        config.allow_remote_admin,
+        storage::load_hot_config(&storage_path)
+            .allow_private_admin_egress
+            .unwrap_or(config.allow_private_admin_egress),
+    );
     let webhooks_shared = {
         let hooks = storage::load_webhooks(&storage_path);
         let shared = Arc::new(tokio::sync::RwLock::new(hooks));
-        let dispatcher = crate::webhooks::WebhookDispatcher::new(
-            shared.clone(),
-            crate::security::AdminEgressPolicy::from_config(config),
-        )
-        .map_err(|e| StartupError::ServiceInit(format!("webhook dispatcher: {e}")))?;
+        let dispatcher =
+            crate::webhooks::WebhookDispatcher::new(shared.clone(), egress_policy.clone())
+                .map_err(|e| StartupError::ServiceInit(format!("webhook dispatcher: {e}")))?;
         dispatcher.spawn(session_manager.subscribe(), session_manager.clone());
         shared
     };
@@ -310,6 +316,7 @@ pub(super) async fn build_runtime_services(
         workspace: control_plane::new_workspace_state(),
         update_status: control_plane::new_update_status(),
         config: config.clone(),
+        egress_policy,
         webhooks: webhooks_shared,
         mock_rules: mock_rules_shared,
         lua_scripts: lua_scripts_shared,

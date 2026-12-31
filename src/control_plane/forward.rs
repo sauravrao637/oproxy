@@ -19,7 +19,7 @@ use crate::middleware::plugins::grpc_inspector::{
 };
 use crate::middleware::{HeaderMap, RequestContext, ResponseContext, body, is_grpc};
 use crate::redaction::loggable_url;
-use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
+use crate::security::enforce_admin_egress_policy;
 use crate::session::{InspectionMetrics, SessionSource, WsDirection, WsFrame};
 
 use super::admin_egress_policy_response;
@@ -297,7 +297,7 @@ async fn send_for_user(
         let message = format!("Unsupported URL scheme: {}", url.scheme());
         return Err(ForwardFailure::BadRequest(message));
     }
-    enforce_admin_egress_policy(&url, AdminEgressPolicy::from_config(&state.config))
+    enforce_admin_egress_policy(&url, &state.egress_policy)
         .await
         .map_err(ForwardFailure::EgressBlocked)?;
 
@@ -429,12 +429,10 @@ async fn whole_reply(
                 .instead
                 .as_ref()
                 .is_none_or(|instead| url.set_ip_host(instead.address).is_ok())
+            && let Err(reason) = enforce_admin_egress_policy(&url, &state.egress_policy).await
         {
-            let policy = AdminEgressPolicy::from_config(&state.config);
-            if let Err(reason) = enforce_admin_egress_policy(&url, policy).await {
-                exchange.refuse(&reason);
-                return Err(NoReply::Blocked(reason));
-            }
+            exchange.refuse(&reason);
+            return Err(NoReply::Blocked(reason));
         }
         upstream
     } else {
@@ -570,7 +568,7 @@ async fn prepare_websocket_forward(
         // Check where the connection really goes.
         let _ = policy_url.set_host(Some(&address));
     }
-    enforce_admin_egress_policy(&policy_url, AdminEgressPolicy::from_config(&state.config))
+    enforce_admin_egress_policy(&policy_url, &state.egress_policy)
         .await
         .map_err(ForwardWsFailure::EgressBlocked)?;
 

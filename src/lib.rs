@@ -14,8 +14,8 @@
 //! - [`transport`] — connection handling: CONNECT/MITM, WebSocket, HTTP/3, SOCKS5.
 //! - [`session`], [`storage`], [`har`], [`export`], [`diff`], [`webhooks`] —
 //!   capture, persistence, and traffic export.
-//! - [`config`], [`certs`], [`security`], [`redaction`], [`setup`],
-//!   [`telemetry`] — startup configuration and cross-cutting concerns.
+//! - [`config`], [`certs`], [`security`], [`redaction`], [`setup`] —
+//!   startup configuration and cross-cutting concerns.
 //! - [`api`] — REST handlers of the control plane.
 //!
 //! The program is [`run`]: it adds the web UI, the REST router and process
@@ -38,7 +38,6 @@ pub mod security;
 pub mod session;
 pub mod setup;
 pub mod storage;
-pub mod telemetry;
 pub mod transport;
 pub mod webhooks;
 

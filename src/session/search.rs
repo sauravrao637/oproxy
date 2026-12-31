@@ -86,19 +86,17 @@ fn any_text(ex: &Exchange, matches: impl Fn(&str) -> bool) -> bool {
 
 fn shown_status(ex: &Exchange) -> Cow<'static, str> {
     match &ex.response {
-        Some(response) => response.status.to_string().into(),
+        Some(response) if response.status > 0 => response.status.to_string().into(),
+        None if ex.source != SessionSource::Imported => "pending".into(),
         // It will not get a reply any more.
-        None if ex.source == SessionSource::Imported => "—".into(),
-        None => "pending".into(),
+        _ => "—".into(),
     }
 }
 
 /// The tags of an exchange, and what the list shows like tags.
 fn labels(ex: &Exchange) -> impl Iterator<Item = Cow<'_, str>> {
     let data = ex.inspector_data.as_ref();
-    let decrypted = ex.request.uri.starts_with("https://") || ex.request.uri.starts_with("wss://");
     let shown = [
-        decrypted.then_some("mitm"),
         data.and_then(|data| data.jwt.as_ref()).map(|_| "jwt"),
         data.and_then(|data| data.graphql.as_ref())
             .map(|_| "graphql"),
@@ -148,7 +146,7 @@ mod tests {
                 body: "Nothing Here".into(),
                 ..Default::default()
             }),
-            tags: vec!["Replay".into()],
+            tags: vec!["Replay".into(), "mitm".into()],
             ..Default::default()
         };
         let finds =
@@ -193,10 +191,19 @@ mod tests {
         assert!(finds(&ex, "mia", false));
         assert!(!finds(&ex, "tom", false));
 
+        // Compose records this if no server answered.
+        ex.response.as_mut().unwrap().status = 0;
+        assert!(finds(&ex, "status:—", false));
+        assert!(!finds(&ex, "status:0", false));
+
         ex.response = None;
         assert!(finds(&ex, "status:pending", false));
         assert!(!finds(&ex, "status:4xx", false));
         ex.source = SessionSource::Imported;
         assert!(!finds(&ex, "status:pending", false));
+
+        // Not every https request was decrypted. Compose sends some, too.
+        ex.tags.clear();
+        assert!(!finds(&ex, "mitm", false));
     }
 }

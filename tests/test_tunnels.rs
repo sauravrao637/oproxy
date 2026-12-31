@@ -38,9 +38,7 @@ struct Proxy {
 
 impl Proxy {
     async fn start(mitm: bool) -> Self {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socks5_port = free.local_addr().unwrap().port();
-        drop(free);
+        let socks5_port = application::free_port();
         let mut settings = json!({"socks5_port": socks5_port});
         if !mitm {
             settings["mitm"] = json!({"enabled": false, "root_ca_path": "certs"});
@@ -78,7 +76,7 @@ impl Proxy {
         tunnels::open(via, ("127.0.0.1", entry), ("127.0.0.1", port)).await
     }
 
-    /// Waits until the only session has a reply.
+    /// Waits until the only session is finished.
     async fn session(&self) -> Value {
         for _ in 0..100 {
             let sessions = self
@@ -90,7 +88,7 @@ impl Proxy {
                 .await;
             let sessions = sessions["sessions"].as_array().unwrap().clone();
             if let [session] = &sessions[..]
-                && session["response"]["status"].is_u64()
+                && session["metrics"].is_object()
             {
                 return session.clone();
             }
@@ -200,6 +198,12 @@ async fn http_in_a_tunnel_goes_through_the_rules() {
             session["request"]["uri"],
             format!("http://127.0.0.1:{port}/a")
         );
+        // Nothing else says how it got here.
+        let tags = match via {
+            Via::Connect => json!([]),
+            Via::Socks5 => json!(["socks5"]),
+        };
+        assert_eq!(session["tags"], tags);
         proxy.forget().await;
     }
     proxy.block("127.0.0.1").await;
@@ -291,16 +295,20 @@ async fn websockets_in_a_tunnel_show_their_messages() {
     .await;
     let proxy = Proxy::start(true).await;
 
-    let stream = proxy.tunnel(Via::Connect, plain).await.unwrap();
     let url = format!("ws://127.0.0.1:{plain}/live");
-    let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
-    let hello = socket.next().await.unwrap().unwrap();
-    assert_eq!(hello.into_text().unwrap(), "hello");
-    let session = proxy.session().await;
-    assert_eq!(session["request"]["uri"], url);
-    assert_eq!(session["response"]["status"], 101);
-    drop(socket);
-    proxy.forget().await;
+    for via in [Via::Connect, Via::Socks5] {
+        let stream = proxy.tunnel(via, plain).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
+        let hello = socket.next().await.unwrap().unwrap();
+        assert_eq!(hello.into_text().unwrap(), "hello");
+        let session = proxy.session().await;
+        assert_eq!(session["request"]["uri"], url);
+        assert_eq!(session["response"]["status"], 101);
+        let tags = session["tags"].as_array().unwrap();
+        assert_eq!(tags.contains(&json!("socks5")), via == Via::Socks5);
+        drop(socket);
+        proxy.forget().await;
+    }
 
     // The server's certificate is not one that anybody trusts.
     let request = json!({

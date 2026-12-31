@@ -108,7 +108,7 @@ docker run --rm \
 The last two settings let the UI open through a published port. Sign in with the token;
 [Docker](docker.md) explains why they are needed.
 
-The checked-in Compose file uses host networking and sets `OPROXY_BIND_HOST=0.0.0.0`.
+The checked-in Compose file publishes the ports in the same way and has these settings.
 
 ## SOCKS5 Is Not Listening
 
@@ -120,15 +120,12 @@ curl http://127.0.0.1:8080/admin/socks5/status
 
 SOCKS5 is enabled only when `socks5_port` is set (via YAML or the `OPROXY_SOCKS5_PORT` env var, which overrides YAML). The built-in default is disabled; `configs/default.yaml` sets `socks5_port: 1080`.
 
-## Admin API Returns 403 On Forwarding Or Webhooks
+## Compose, Replays Or Webhooks Return 403
 
 When remote admin is enabled, admin-initiated egress to private, loopback, link-local, multicast, and unspecified IP ranges is blocked unless `allow_private_admin_egress` is true.
 
-Check:
-
-```bash
-curl http://127.0.0.1:8080/admin/config
-```
+Turn on Settings, Private addresses. That takes effect at once and stays on after a
+restart. See [Security](security.md) for what it opens up.
 
 ## Diagnostic Commands
 

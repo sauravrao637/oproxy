@@ -135,8 +135,7 @@ impl Proxy {
     }
 
     async fn finished(&self) -> Value {
-        self.session(|session| session["response"].is_object())
-            .await
+        self.session(|session| session["metrics"].is_object()).await
     }
 }
 
@@ -349,6 +348,47 @@ async fn small_replies_pass_as_they_arrive() {
     let mut client = proxy.request("GET /", &origin, "").await;
     skip_head(&mut client).await;
     assert_eq!(read_line(&mut client).await, "half");
+}
+
+/// A stream may never end, so people have to see it while it is open.
+#[tokio::test]
+async fn live_streams_are_shown_while_they_are_open() {
+    let origin = origin(|mut stream| async move {
+        skip_head(&mut stream).await;
+        let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: 1\n\n";
+        stream.write_all(head).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        stream.write_all(b"data: 2\n\n").await.unwrap();
+        let _ = stream.read(&mut [0]).await;
+    })
+    .await;
+    let proxy = Proxy::start().await;
+    let client = proxy.request("GET /", &origin, "").await;
+    const BOTH: &str = "data: 1\n\ndata: 2\n\n";
+    let session = proxy.session(|s| s["response"]["body"] == BOTH).await;
+    assert_eq!(session["response"]["status"], 200);
+    assert_eq!(session["metrics"], Value::Null, "it has not ended");
+
+    drop(client);
+    let session = proxy.finished().await;
+    assert_eq!(session["response"]["body"], BOTH);
+    let ending = session["flow"].as_array().unwrap().last().unwrap();
+    assert_eq!(ending["type"], "failed", "the client left");
+}
+
+/// A delay is not a slow download.
+#[tokio::test]
+async fn delays_do_not_count_as_download_time() {
+    let proxy = Proxy::start().await;
+    let origin = origin(count).await;
+    let delay = json!({"enabled": true, "latency_ms": 400, "bandwidth_limit_kbps": 0});
+    proxy.post("/admin/throttling", &delay).await;
+    let mut client = proxy.request("GET /", &origin, "").await;
+    skip_head(&mut client).await;
+    let metrics = proxy.finished().await["metrics"].take();
+    let ms = |name: &str| metrics[name].as_u64().unwrap();
+    assert!(ms("latency_ms") >= 400, "{metrics}");
+    assert!(ms("body_ms") < 200, "{metrics}");
 }
 
 /// Such calls look like any other JSON until their body is known.

@@ -92,6 +92,6 @@ test.describe('Traffic view', () => {
 
     await page.getByTitle('Clear all sessions').click();
     await page.getByRole('button', { name: 'Clear', exact: true }).click();
-    expect(called).toBe(true);
+    await expect.poll(() => called).toBe(true);
   });
 });

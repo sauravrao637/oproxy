@@ -379,6 +379,10 @@ pub struct RequestContext {
     /// Populated from the TCP DownstreamPeer extension; serialised into recordings
     /// so the UI can show "Remote Address" in the session detail panel.
     pub remote_addr: Option<String>,
+    /// When it arrived. Rules may hold it for a while before it is recorded.
+    pub received_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// What its session is tagged with from the start.
+    pub tags: Vec<String>,
     /// Typed protocol identity for matching/planning. This is the canonical
     /// in-memory protocol side channel; the legacy flattened fields above remain
     /// for current UI/API compatibility.
@@ -391,7 +395,7 @@ pub struct RequestContext {
     pub rewritten: bool,
     /// Whether the body passes on as it arrives, so that rules cannot see it.
     pub body_passes: bool,
-    /// How large the body was, if only its beginning is kept.
+    /// How large the body was, if a session keeps only its beginning or none of it.
     pub full_size: Option<usize>,
     /// Concise decision trace accumulated during request handling and persisted
     /// by inspection/session recording. In-memory only until the session record
@@ -638,6 +642,8 @@ struct RequestContextWire {
     host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    full_size: Option<usize>,
 }
 
 impl From<RequestContext> for RequestContextWire {
@@ -651,6 +657,7 @@ impl From<RequestContext> for RequestContextWire {
             host: ctx.host,
             headers: ctx.headers,
             remote_addr: ctx.remote_addr,
+            full_size: ctx.full_size,
         }
     }
 }
@@ -666,6 +673,7 @@ impl TryFrom<RequestContextWire> for RequestContext {
             body: body::decode(wire.body, wire.body_encoding.as_deref())?,
             host: wire.host,
             remote_addr: wire.remote_addr,
+            full_size: wire.full_size,
             ..Default::default()
         })
     }

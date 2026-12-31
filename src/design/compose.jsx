@@ -1,7 +1,7 @@
 import React from 'react';
 const {
   Icon, SurfaceShell, notifyError, confirmAction, Toggle, headerEntries, headerValues, headersFromEntries,
-  decodeTextCapture, curlCommand, websocatCommand, copyText, downloadBytes, fmtBytes,
+  decodeTextCapture, curlCommand, websocatCommand, copyText, downloadBytes, fmtBytes, formatJson,
 } = window;
 /* Compose workspace — Postman-like, multi-tab, collections + variables. */
 
@@ -41,14 +41,6 @@ function loadComposeState() {
     return composeState(JSON.parse(localStorage.getItem(COMPOSE_STORAGE_KEY)));
   } catch {
     return COMPOSE_INITIAL;
-  }
-}
-
-function saveComposeState(state) {
-  try {
-    localStorage.setItem(COMPOSE_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Browser storage can be disabled or full; Compose still works in-memory.
   }
 }
 
@@ -120,9 +112,9 @@ function normalizeComposeRequest(req = {}) {
 
 /** What a collection keeps of an open tab. Credentials stay out of storage. */
 function savedRequest(tab, id, name) {
-  const { kind, method, url, headers, params, body, bodyEncoding, bodyMode, contentType, applyProxyRules, wsFrames } = tab;
+  const { kind, method, url, headers, params, body, bodyEncoding, bodyMode, contentType, applyProxyRules, wsFrames, incomplete } = tab;
   return normalizeComposeRequest({
-    id, name, kind, method, url, headers, params, body, bodyEncoding, bodyMode, contentType, applyProxyRules, wsFrames,
+    id, name, kind, method, url, headers, params, body, bodyEncoding, bodyMode, contentType, applyProxyRules, wsFrames, incomplete,
   });
 }
 
@@ -152,6 +144,44 @@ function makeTab(overrides = {}) {
 function suggestedName({ name, url }) {
   return name !== UNTITLED ? name : url.replace(/^\w+:\/\//, '') || UNTITLED;
 }
+
+/**
+ * Collections and variables. Other browser tabs change them too, so every change
+ * starts from what is stored.
+ */
+const library = {
+  state: loadComposeState(),
+  isStored: true,
+  listeners: new Set(),
+  subscribe(listener) {
+    library.listeners.add(listener);
+    return () => library.listeners.delete(listener);
+  },
+  show(state) {
+    library.state = state;
+    library.listeners.forEach(listener => listener());
+  },
+  change(apply) {
+    const state = apply(library.isStored ? loadComposeState() : library.state);
+    try {
+      localStorage.setItem(COMPOSE_STORAGE_KEY, JSON.stringify(state));
+      library.isStored = true;
+    } catch (error) {
+      if (library.isStored) {
+        notifyError(`Your browser cannot store this, so it is gone once you close this tab. Export your collections to keep them. (${error.message})`);
+      }
+      library.isStored = false;
+    }
+    library.show(state);
+  },
+};
+
+window.addEventListener('storage', ({ key }) => {
+  // What this tab could not store is only here.
+  if (!library.isStored) return;
+  // It is null if everything was removed.
+  if (key === COMPOSE_STORAGE_KEY || key === null) library.show(loadComposeState());
+});
 
 /**
  * The open tabs. They outlive the page, so leaving it loses nothing and a reply
@@ -189,6 +219,13 @@ const openTabs = {
     openTabs.set({ tabs: left, activeId: next });
   },
 };
+
+/** Whether closing a tab would lose something that was typed. */
+const losesWork = ({ dirty, url, body }) => dirty && !!(url || body);
+
+window.addEventListener('beforeunload', (event) => {
+  if (openTabs.state.tabs.some(losesWork)) event.preventDefault();
+});
 
 function openInCompose(request) {
   const initialBodyTab = { websocket: 'frames', grpc: 'message' }[request.kind] || 'headers';
@@ -380,7 +417,7 @@ function downloadText(text, filename, type = 'application/json') {
 function beautifyBody(tab, updateActive) {
   if (tab.body) {
     try {
-      updateActive({ body: JSON.stringify(JSON.parse(tab.body), null, 2) });
+      updateActive({ body: formatJson(tab.body) });
     } catch {
       notifyError('Body is not valid JSON.');
     }
@@ -388,7 +425,7 @@ function beautifyBody(tab, updateActive) {
 }
 
 function ComposeSurface() {
-  const [state, setState] = React.useState(loadComposeState);
+  const state = React.useSyncExternalStore(library.subscribe, () => library.state);
   const { tabs, activeId } = React.useSyncExternalStore(openTabs.subscribe, () => openTabs.state);
   const active = tabs.find(t => t.id === activeId);
   const importInput = React.useRef(null);
@@ -405,7 +442,7 @@ function ComposeSurface() {
 
   const commitCollRename = () => {
     if (editingCollName.trim()) {
-      setState(prev => ({...prev, collections: prev.collections.map(c => c.id === editingCollId ? {...c, name: editingCollName.trim()} : c)}));
+      library.change(prev => ({...prev, collections: prev.collections.map(c => c.id === editingCollId ? {...c, name: editingCollName.trim()} : c)}));
     }
     setEditingCollId(null);
   };
@@ -424,18 +461,20 @@ function ComposeSurface() {
 
   /** Adds the open request to a collection, as a new entry. */
   const saveAs = () => {
-    const collections = state.collections.length > 0
-      ? state.collections
-      : [{ id: newId('c'), name: 'Collection 1', open: true, requests: [] }];
-    const target = collections.find(c => c.id === saving.collectionId) || collections[0];
     const name = saving.name.trim() || suggestedName(active);
     const savedId = newId('r');
-    setState(prev => ({
-      ...prev,
-      collections: collections.map(c => c.id === target.id
-        ? { ...c, open: true, requests: [...c.requests, savedRequest(active, savedId, name)] }
-        : c),
-    }));
+    library.change(prev => {
+      const collections = prev.collections.length > 0
+        ? prev.collections
+        : [{ id: newId('c'), name: 'Collection 1', open: true, requests: [] }];
+      const target = collections.find(c => c.id === saving.collectionId) || collections[0];
+      return {
+        ...prev,
+        collections: collections.map(c => c.id === target.id
+          ? { ...c, open: true, requests: [...c.requests, savedRequest(active, savedId, name)] }
+          : c),
+      };
+    });
     updateActive({ savedId, name, dirty: false });
     setSaving(null);
   };
@@ -443,7 +482,7 @@ function ComposeSurface() {
   /** Updates the saved request that is open. */
   const save = () => {
     const request = savedRequest(active, active.savedId, active.name);
-    setState(prev => ({
+    library.change(prev => ({
       ...prev,
       collections: prev.collections.map(c => ({
         ...c, requests: c.requests.map(r => r.id === request.id ? request : r),
@@ -454,7 +493,7 @@ function ComposeSurface() {
 
   const removeRequest = async (request) => {
     if (!await confirmAction(`Delete the saved request “${request.name}”?`, 'Delete', 'danger')) return;
-    setState(prev => ({
+    library.change(prev => ({
       ...prev,
       collections: prev.collections.map(c => ({ ...c, requests: c.requests.filter(r => r.id !== request.id) })),
     }));
@@ -463,16 +502,15 @@ function ComposeSurface() {
   const removeCollection = async ({ id, name, requests }) => {
     const contents = requests.length ? ` and its ${requests.length} saved request${requests.length === 1 ? '' : 's'}` : '';
     if (!await confirmAction(`Delete “${name}”${contents}?`, 'Delete', 'danger')) return;
-    setState(prev => ({ ...prev, collections: prev.collections.filter(c => c.id !== id) }));
+    library.change(prev => ({ ...prev, collections: prev.collections.filter(c => c.id !== id) }));
   };
 
-  React.useEffect(() => {
-    saveComposeState(state);
-  }, [state]);
+  const updateActive = (patch) => {
+    const replaced = 'body' in patch || 'wsFrames' in patch;
+    openTabs.patch(activeId, { dirty: true, ...(replaced && { incomplete: false }), ...patch });
+  };
 
-  const updateActive = (patch) => openTabs.patch(activeId, { dirty: true, ...patch });
-
-  const toggleCollection = (cid) => setState(prev => ({
+  const toggleCollection = (cid) => library.change(prev => ({
     ...prev,
     collections: prev.collections.map(c => c.id === cid ? { ...c, open: !c.open } : c),
   }));
@@ -483,11 +521,10 @@ function ComposeSurface() {
     else openTabs.add({ ...request, savedId });
   };
   const newTab = () => openTabs.add();
-  const closeTab = async ({ id, name, url, body, dirty }, e) => {
+  const closeTab = async (tab, e) => {
     e.stopPropagation();
-    const losesWork = dirty && (url || body);
-    if (losesWork && !await confirmAction(`Close “${name}” without saving it?`, 'Close', 'danger')) return;
-    openTabs.close(id);
+    if (losesWork(tab) && !await confirmAction(`Close “${tab.name}” without saving it?`, 'Close', 'danger')) return;
+    openTabs.close(tab.id);
   };
 
   const importCollections = async (e) => {
@@ -495,7 +532,7 @@ function ComposeSurface() {
     e.target.value = '';
     try {
       const added = readCollections(await file.text());
-      setState(prev => {
+      library.change(prev => {
         const known = new Set(prev.variables.map(v => v.key));
         return {
           collections: [...prev.collections, ...added.collections],
@@ -508,14 +545,14 @@ function ComposeSurface() {
   };
 
   const addCollection = () => {
-    setState(prev => ({
+    library.change(prev => ({
       ...prev,
       collections: [...prev.collections, { id: newId('c'), name: `Collection ${prev.collections.length + 1}`, open: true, requests: [] }],
     }));
   };
 
   const addVariable = () => {
-    setState(prev => ({
+    library.change(prev => ({
       ...prev,
       variables: [...prev.variables, { id: newId('v'), enabled: true, key: `var_${prev.variables.length + 1}`, value: '' }],
     }));
@@ -593,10 +630,10 @@ function ComposeSurface() {
             <div className="cmp-vars">
               {state.variables.map(v => (
                 <div key={v.id} className={'cmp-var' + (v.enabled ? '' : ' off')}>
-                  <Toggle label={`Toggle variable ${v.key}`} on={v.enabled} onChange={(on) => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, enabled: on} : x)}))} />
-                  <div className="cmp-var-k"><input aria-label="Variable name" value={v.key} onChange={e => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, key: e.target.value} : x)}))} /></div>
-                  <div className="cmp-var-v"><input aria-label="Variable value" value={v.value} title={v.value} onChange={e => setState(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, value: e.target.value} : x)}))} placeholder="value" /></div>
-                  <RemoveButton label={`Delete variable ${v.key}`} onClick={() => setState(p => ({...p, variables: p.variables.filter(x => x.id !== v.id)}))} />
+                  <Toggle label={`Toggle variable ${v.key}`} on={v.enabled} onChange={(on) => library.change(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, enabled: on} : x)}))} />
+                  <div className="cmp-var-k"><input aria-label="Variable name" value={v.key} onChange={e => library.change(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, key: e.target.value} : x)}))} /></div>
+                  <div className="cmp-var-v"><input aria-label="Variable value" value={v.value} title={v.value} onChange={e => library.change(p => ({...p, variables: p.variables.map(x => x.id === v.id ? {...x, value: e.target.value} : x)}))} placeholder="value" /></div>
+                  <RemoveButton label={`Delete variable ${v.key}`} onClick={() => library.change(p => ({...p, variables: p.variables.filter(x => x.id !== v.id)}))} />
                 </div>
               ))}
             </div>
@@ -760,8 +797,15 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
     }
   };
 
+  const sendWithKeys = (event) => {
+    const asks = event.target.matches('.cmp-url') || event.ctrlKey || event.metaKey;
+    if (event.key !== 'Enter' || !asks || validationError || tab.sending) return;
+    event.preventDefault();
+    send();
+  };
+
   return (
-    <>
+    <div style={{ display: 'contents' }} onKeyDown={sendWithKeys}>
       <div className="cmp-req-line">
         <div className="segctl cmp-kind" role="tablist" aria-label="Compose protocol">
           {COMPOSE_KINDS.map(k => (
@@ -788,7 +832,6 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
                placeholder={tab.kind === 'websocket' ? 'wss://{{base}}/socket' : tab.kind === 'grpc' ? 'https://{{base}}/pkg.Service/Method' : 'https://{{base}}/api/resource'}
                value={tab.url}
                onChange={e => updateActive({ url: e.target.value })}
-               onKeyDown={e => { if (e.key === 'Enter' && !validationError && !tab.sending) send(); }}
                onPaste={handleUrlPaste} />
         {tab.sending
           ? <button className="btn" onClick={() => tab.sending.abort()} title="Stop waiting for the reply">Cancel</button>
@@ -822,6 +865,11 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
       {validationError && (
         <div className="cmp-error">
           {validationError}
+        </div>
+      )}
+      {tab.incomplete && (
+        <div className="cmp-error">
+          oproxy kept only part of what was sent, so this request is incomplete. Complete its {tab.kind === 'websocket' ? 'frames' : 'body'} before you send it.
         </div>
       )}
       {unknown.length > 0 && (
@@ -880,6 +928,11 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
                 </div>
               </>
             )}
+            {tab.authType !== 'none' && (
+              <p className="mute" style={{ fontSize: 11 }}>
+                Saving the request leaves these out, because the browser would store them unprotected.
+              </p>
+            )}
           </div>
         )}
         {bodyTab === 'frames' && (
@@ -906,7 +959,7 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
             </div>
             {tab.bodyMode !== 'none' && tab.bodyEncoding && (
               <div className="mute" style={{ padding: 14 }}>
-                <p>Binary body, {fmtBytes(base64Size(tab.body))}. It is sent exactly as captured and cannot be edited as text.</p>
+                <p>Binary body, {fmtBytes(base64Size(tab.body))}. It is sent as it is here and cannot be edited as text.</p>
                 <button className="btn sm" onClick={() => downloadBytes(tab.body, 'body.bin')}>Download body</button>
                 {' '}
                 <button className="btn sm ghost" onClick={() => updateActive({ body: '', bodyEncoding: null })}>Replace with text</button>
@@ -927,7 +980,7 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
       {tab.response && !tab.sending && (
         <ResponsePane key={tab.response.when} response={tab.response} onClose={() => openTabs.patch(tab.id, { response: null })} />
       )}
-    </>
+    </div>
   );
 }
 

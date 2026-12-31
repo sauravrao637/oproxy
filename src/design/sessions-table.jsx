@@ -329,7 +329,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                 {hasBulk && (
                   <td className="cell-check" onClick={(e) => e.stopPropagation()}>
                     <input type="checkbox"
-                           aria-label={`Select session ${s.displayMethod || s.method} ${s.status || 'pending'} ${s.host}${s.shownPath}`}
+                           aria-label={`Select session ${s.displayMethod || s.method} ${s.pending ? 'pending' : s.status || 'no reply'} ${s.host}${s.shownPath}`}
                            checked={bulkSel?.has(s.id) || false}
                            onChange={() => onBulkToggle(s.id)} />
                   </td>
@@ -348,10 +348,13 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                   {s.tags.includes('rewrite')  && <span className="tag-badge rewrite">REWRITE</span>}
                   {s.tags.includes('bp')       && <span className="tag-badge bp">BP</span>}
                   {s.tags.includes('mitm')     && <span className="tag-badge mitm">MITM</span>}
+                  {s.tags.includes('socks5')   && <span className="tag-badge" title="Came through the SOCKS5 port">SOCKS</span>}
                   {s.tags.includes('ws')       && <span className="tag-badge ws">WS</span>}
                   {s.tags.includes('sse')      && <span className="tag-badge sse">SSE</span>}
                   {(s.tags.includes('request-cut') || s.tags.includes('response-cut'))
-                    && <span className="tag-badge cut" title="Passed on in full, but only the beginning of a body is kept">CUT</span>}
+                    && <span className="tag-badge cut" title="Passed on as it came, but at most the beginning of a body is kept">CUT</span>}
+                  {s.tags.includes('bodies-dropped')
+                    && <span className="tag-badge cut" title="Its bodies made room for those of newer sessions">NO BODY</span>}
                 </td>
                 <td>
                   {(s.paused || s.pending) ? <span className="dim">—</span>
@@ -365,9 +368,9 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                 <td className="cell-type" title={s.sourceLabel}>{s.sourceLabel}</td>
                 <td><span className={'tls-cell ' + tls}>{tls === 'ok' ? '🔒' : tls === 'tunnel' ? '⇿' : '○'}</span></td>
                 <td className="cell-num">{fmtBytes(shownSize(s))}</td>
-                <td className="cell-num">{(s.paused || s.pending) ? '—' : fmtMs(s.total)}</td>
+                <td className="cell-num">{s.unfinished ? '—' : fmtMs(s.total)}</td>
                 <td>
-                  {!s.paused && !s.pending && <MiniWaterfall timing={s.timing} max={maxTotal} />}
+                  {!s.unfinished && <MiniWaterfall timing={s.timing} max={maxTotal} />}
                 </td>
                 <td className="cell-num" style={{ fontSize: '10.5px' }}>{fmtTime(s.ts)}</td>
               </tr>
