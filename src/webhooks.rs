@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::{RwLock, broadcast};
 use tracing::{info, warn};
 
-use crate::core::engine::ProxyEngine;
+use crate::core::engine::{ProxyEngine, explain};
 use crate::session::{SessionChange, SessionChangeKind, SessionManager};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -179,7 +179,7 @@ impl WebhookDispatcher {
 }
 
 async fn fire_webhook(
-    client: &reqwest::Client,
+    (client, next): &(reqwest::Client, &str),
     policy: &crate::security::AdminEgressPolicy,
     url: &str,
     payload: &str,
@@ -199,14 +199,7 @@ async fn fire_webhook(
             }
             Err(error) if attempt == WEBHOOK_ATTEMPTS => {
                 warn!("webhook {url} failed after {WEBHOOK_ATTEMPTS} attempts: {error}");
-                let reason = if error.is_timeout() {
-                    "it did not answer in time"
-                } else if error.is_connect() {
-                    "it could not be reached"
-                } else {
-                    "the call broke off"
-                };
-                return DeliveryOutcome::Error(reason.into());
+                return DeliveryOutcome::Error(explain(&error, next));
             }
             Err(_) => tokio::time::sleep(WEBHOOK_RETRY_BASE * (1 << attempt)).await,
         }
@@ -286,13 +279,13 @@ mod tests {
             }))
             .unwrap()
         };
-        let client = reqwest::Client::new();
+        let client = (reqwest::Client::new(), "upstream server");
         let policy = crate::security::AdminEgressPolicy::new(false, false);
         let outcome = fire_webhook(&client, &policy, "http://127.0.0.1:1/", "{}", None).await;
-        assert_eq!(
-            outcome,
-            DeliveryOutcome::Error("it could not be reached".into())
-        );
+        let DeliveryOutcome::Error(reason) = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(reason.contains("refused the connection"), "{reason}");
 
         let mut hook = new_hook("http://a.test/");
         assert!(hook.last_delivery.is_none(), "clients cannot set it");
@@ -301,7 +294,7 @@ mod tests {
         hook.change_to(new_hook("http://b.test/"));
         assert_eq!(hook.url, "http://b.test/");
         let shown = serde_json::to_value(&hook).unwrap();
-        assert_eq!(shown["last_delivery"]["error"], "it could not be reached");
+        assert!(shown["last_delivery"]["error"].is_string());
     }
 
     #[test]
@@ -335,7 +328,7 @@ mod tests {
             policy.allow_private_targets(false);
             listener.accept().await
         };
-        let client = reqwest::Client::new();
+        let client = (reqwest::Client::new(), "upstream server");
         let outcome = tokio::select! {
             outcome = fire_webhook(&client, &policy, &url, "{}", None) => outcome,
             _ = refuse => panic!("it was called again"),

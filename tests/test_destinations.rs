@@ -257,6 +257,25 @@ async fn failures_of_the_upstream_proxy_name_it() {
         assert_eq!(reply.status(), 502, "{url}");
         let text = reply.text().await.unwrap();
         assert!(text.contains(reason), "{url}: {text}");
+        let hook =
+            json!({"url": "https://hook.test/", "events": ["request_captured"], "enabled": true});
+        let hooks = format!("{}/admin/webhooks", app.base);
+        let reply = app.client.post(&hooks).json(&hook).send().await.unwrap();
+        assert!(reply.status().is_success());
+        client_of(&app).get(url).send().await.unwrap();
+        let called = async {
+            loop {
+                let reply = app.client.get(&hooks).send().await.unwrap();
+                let listed: Value = reply.json().await.unwrap();
+                if let Some(error) = listed[0]["last_delivery"]["error"].as_str() {
+                    return error.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let error = tokio::time::timeout(Duration::from_secs(20), called).await;
+        let error = error.expect("no webhook was tried");
+        assert!(error.contains(reason), "{error}");
         drop(app);
         let _ = std::fs::remove_dir_all(directory);
     }

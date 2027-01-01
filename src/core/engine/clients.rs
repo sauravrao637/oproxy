@@ -111,10 +111,7 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
                 let Some(proxy) = upstream_proxy else {
                     return builder;
                 };
-                let proxy = with_scheme(proxy);
-                let checked = check_upstream_proxy(&proxy);
-                match checked.and_then(|()| reqwest::Proxy::all(&*proxy).map_err(|e| e.to_string()))
-                {
+                match parse_upstream_proxy(proxy) {
                     Ok(proxy) => builder.proxy(proxy),
                     Err(error) => {
                         tracing::error!("Sending requests without an upstream proxy: {error}");
@@ -170,6 +167,13 @@ fn with_scheme(proxy: &str) -> Cow<'_, str> {
     } else {
         format!("http://{proxy}").into()
     }
+}
+
+/// The upstream proxy that the settings name, or why it cannot be used.
+pub(crate) fn parse_upstream_proxy(proxy: &str) -> Result<reqwest::Proxy, String> {
+    let proxy = with_scheme(proxy);
+    check_upstream_proxy(&proxy)?;
+    reqwest::Proxy::all(&*proxy).map_err(|error| error.to_string())
 }
 
 /// Accepts what the HTTP client can use as an upstream proxy.

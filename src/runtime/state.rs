@@ -5,7 +5,7 @@ use tokio::sync::RwLock;
 
 use crate::api::ApiHandler;
 use crate::control_plane;
-use crate::core::engine::{ProxyEngine, ProxyEngineConfig};
+use crate::core::engine::{ProxyEngine, ProxyEngineConfig, parse_upstream_proxy};
 use crate::middleware::chain::MiddlewareChain;
 use crate::middleware::plugins::access_control::{AccessControlMiddleware, SharedAccessRules};
 use crate::middleware::plugins::breakpoints::{BreakpointManager, BreakpointMiddleware};
@@ -157,11 +157,16 @@ async fn build_proxy_engine(
     ca: Arc<crate::certs::CertificateAuthority>,
     session_manager: crate::session::SharedSessionManager,
     dns_overrides: SharedDnsOverrides,
-) -> Arc<ProxyEngine> {
+) -> Result<Arc<ProxyEngine>, StartupError> {
     let hot_config = storage::load_hot_config(storage_path);
     let max_body_bytes = hot_config.max_body_bytes.unwrap_or(config.max_body_bytes);
     let stored_proxy = storage::load_upstream_proxy(storage_path);
-    let upstream_proxy = stored_proxy.or_else(|| config.upstream_proxy.clone());
+    let upstream_proxy = (stored_proxy.or_else(|| config.upstream_proxy.clone()))
+        .filter(|proxy| !proxy.trim().is_empty());
+    if let Some(proxy) = &upstream_proxy {
+        // Traffic that should take a proxy must not go out directly instead.
+        parse_upstream_proxy(proxy).map_err(StartupError::UpstreamProxy)?;
+    }
     if upstream_proxy.is_none()
         && let Some(variable) = proxy_variable(|name| std::env::var_os(name).is_some())
     {
@@ -192,7 +197,7 @@ async fn build_proxy_engine(
     {
         engine.set_alt_svc_header(format!("h3=\":{port}\"; ma=86400"));
     }
-    engine
+    Ok(engine)
 }
 
 /// The variable, if any, that tells other programs to use a proxy.
@@ -275,7 +280,7 @@ pub(super) async fn build_runtime_services(
         session_manager.clone(),
         components.dns.clone(),
     )
-    .await;
+    .await?;
 
     let api_handler = Arc::new(ApiHandler::new(
         session_manager.clone(),

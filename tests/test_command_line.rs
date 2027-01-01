@@ -1,6 +1,7 @@
 //! What the program says when it is not started as a proxy.
 
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn oproxy(argument: &str) -> (Output, String, String) {
     let run = Command::new(env!("CARGO_BIN_EXE_oproxy"))
@@ -47,6 +48,12 @@ fn it_says_why_it_cannot_start() {
     let port = taken.local_addr().unwrap().port().to_string();
     let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("a-file"), "").unwrap();
+    std::fs::write(
+        directory.join("upstream_proxy.json"),
+        r#""socks5://proxy.test""#,
+    )
+    .unwrap();
     for (name, value, reason) in [
         ("OPROXY_CONFIG", "no-such-file.yaml", "no-such-file.yaml"),
         (
@@ -56,6 +63,12 @@ fn it_says_why_it_cannot_start() {
         ),
         ("OPROXY_BIND_HOST", "my house", "Invalid bind address"),
         ("OPROXY_PORT", &port, "Failed to bind listener"),
+        (
+            "OPROXY_LOG_DIR",
+            "a-file",
+            "Failed to write logs to 'a-file'",
+        ),
+        ("OPROXY_STORAGE_PATH", ".", "from upstream_proxy.json"),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_oproxy"));
         for (name, _) in std::env::vars_os() {
@@ -63,8 +76,18 @@ fn it_says_why_it_cannot_start() {
                 command.env_remove(name);
             }
         }
-        let run = command.current_dir(&directory).env(name, value).output();
-        let output = run.unwrap();
+        command.current_dir(&directory).env(name, value);
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut run = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while run.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                run.kill().unwrap();
+                panic!("it started with {name}={value}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = run.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{name}={value}");
         let err = String::from_utf8(output.stderr).unwrap();
         assert!(err.starts_with("oproxy could not start: "), "{err}");

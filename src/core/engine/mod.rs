@@ -22,9 +22,10 @@ mod websocket;
 mod wire;
 
 pub use clients::check_upstream_proxy;
+pub(crate) use clients::parse_upstream_proxy;
 pub(crate) use in_flight::{Ended, InFlight, RequestBody};
 pub(crate) use recording::{TerminalSessionGuard, end_of_response};
-pub(crate) use send::{Patience, UpstreamReply};
+pub(crate) use send::{Patience, UpstreamReply, explain};
 pub(crate) use target::PreparedUpstream;
 pub(crate) use tunnel_sessions::TunnelSession;
 pub(crate) use websocket::{NotOpened, UpstreamWebSocket, new_websocket};
@@ -199,9 +200,11 @@ impl ProxyEngine {
         *self.short_circuit_session_manager.write().await = Some(session_manager);
     }
 
-    /// The client for requests of oproxy's own that no DNS override applies to.
-    pub(crate) async fn http_client(&self) -> reqwest::Client {
-        self.clients.read().await.default.timed.clone()
+    /// The client for requests of oproxy's own that no DNS override applies to, and
+    /// who it connects to, as [`explain`] wants to know.
+    pub(crate) async fn http_client(&self) -> (reqwest::Client, &'static str) {
+        let next = self.next_hop(None).await;
+        (self.clients.read().await.default.timed.clone(), next)
     }
 
     /// How long to wait for the reply to a request that oproxy makes now.

@@ -525,6 +525,12 @@ impl Config {
     }
 
     fn validate_limits(&self, warnings: &mut Vec<String>) {
+        if self.log.level.parse::<tracing::Level>().is_err() {
+            warnings.push(format!(
+                "log.level '{}' is none of error, warn, info, debug and trace - using info",
+                self.log.level
+            ));
+        }
         if self.port == 0 {
             warnings.push("port is 0 - OS will assign an ephemeral port".to_string());
         }
@@ -1204,6 +1210,15 @@ mod tests {
         let error = Config::load_from_path(path.to_str().unwrap(), false).unwrap_err();
         let _ = std::fs::remove_file(path);
         assert!(error.to_string().contains("Failed to read config file"));
+    }
+
+    #[test]
+    fn log_levels_that_do_not_exist_are_named() {
+        let mut config = Config::default();
+        config.log.level = "loud".into();
+        assert!(config.validate().iter().any(|w| w.contains("'loud'")));
+        config.log.level = "DEBUG".into();
+        assert!(!config.validate().iter().any(|w| w.contains("log.level")));
     }
 
     #[test]
