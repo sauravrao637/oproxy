@@ -65,7 +65,7 @@ impl ProxyEngine {
         exchange: &mut InFlight,
         patience: Patience,
     ) -> Result<PreparedUpstream, Ended> {
-        let resolving = self.resolve(&mut exchange.request);
+        let resolving = self.resolve(&mut exchange.request, exchange.is_bare);
         let resolved = match patience {
             Patience::Unlimited => resolving.await,
             Patience::Until(deadline) => {
@@ -96,6 +96,7 @@ impl ProxyEngine {
     async fn resolve(
         &self,
         request: &mut RequestContext,
+        is_bare: bool,
     ) -> Result<PreparedUpstream, (StatusCode, String)> {
         if let Some(coding) = unknown_transfer_coding(&request.headers) {
             let message = format!("Bodies with the transfer coding {coding} are not supported");
@@ -140,14 +141,20 @@ impl ProxyEngine {
                 rule_name: None,
             });
         }
-        if self.leads_back(&url, address).await {
-            if destination.is_none() && address.is_none() {
+        let is_as_asked = destination.is_none() && address.is_none();
+        // Clients of a proxy send a full URL, so a bare path is for oproxy. Its `Host`
+        // may be a name that leads here through a port mapping, which oproxy cannot
+        // see: passing the request on would bring it back again and again.
+        let is_for_oproxy = is_as_asked && is_bare;
+        if is_for_oproxy || self.leads_back(&url, address).await {
+            if is_as_asked {
                 return Err((
                     StatusCode::NOT_FOUND,
                     format!(
                         "This is oproxy itself, which serves nothing at {path} under this address. \
                          Its UI opens at localhost on the machine it runs on, and on others once \
-                         OPROXY_ALLOW_REMOTE_ADMIN and OPROXY_ADMIN_TOKEN are set."
+                         OPROXY_ALLOW_REMOTE_ADMIN and OPROXY_ADMIN_TOKEN are set. In a container, \
+                         OPROXY_ADVERTISED_HOST tells it by which other name it is reached."
                     ),
                 ));
             }
@@ -210,6 +217,25 @@ impl ProxyEngine {
         match known {
             Some(set) => set,
             None => self.clients.write().await.connecting_to(host, *address),
+        }
+    }
+
+    /// The client to send a prepared request with, unless it opens a WebSocket.
+    pub(super) async fn client_for(&self, upstream: &PreparedUpstream) -> reqwest::Client {
+        let clients = self.clients_for(upstream).await;
+        if upstream.needs_http1() {
+            clients.http1
+        } else {
+            clients.streaming
+        }
+    }
+
+    /// Who a connection for a prepared request is made to, in words for the client.
+    pub(super) async fn next_hop(&self, instead: Option<&Override>) -> &'static str {
+        if instead.is_none() && self.clients.read().await.uses_upstream_proxy() {
+            "upstream proxy"
+        } else {
+            "upstream server"
         }
     }
 

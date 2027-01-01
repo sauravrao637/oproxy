@@ -568,3 +568,19 @@ async fn failures_are_recorded_as_the_client_got_them() {
     drop(app);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[tokio::test]
+async fn files_that_a_crash_left_unfinished_are_no_fixtures() {
+    let (app, directory) = Application::with_settings(json!({})).await;
+    let fixtures = directory.join("storage/map-local");
+    std::fs::write(fixtures.join(".oproxy-unfinished-1"), "half").unwrap();
+    std::fs::write(fixtures.join("mine.txt.1.tmp"), "whole").unwrap();
+    let url = format!("{}/admin/map-local-rules/fixtures", app.base);
+    let listed = app.client.get(url).send().await.unwrap();
+    let listed: Value = listed.json().await.unwrap();
+    let listed = listed.to_string();
+    assert!(listed.contains("mine.txt.1.tmp"), "{listed}");
+    assert!(!listed.contains("unfinished"), "{listed}");
+    drop(app);
+    let _ = std::fs::remove_dir_all(directory);
+}

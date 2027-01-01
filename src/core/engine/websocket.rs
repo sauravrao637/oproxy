@@ -1,7 +1,7 @@
 //! Opens WebSockets to upstream servers, with the same certificates, DNS overrides
 //! and upstream proxy as any other request.
 
-use super::{PreparedUpstream, ProxyEngine, wire};
+use super::{PreparedUpstream, ProxyEngine, send::explain, wire};
 use crate::middleware::HeaderMap;
 use axum::{body::Body, http::StatusCode};
 use bytes::Bytes;
@@ -40,14 +40,14 @@ pub(crate) enum NotOpened {
 
 impl ProxyEngine {
     /// Opens a WebSocket at a `ws://` or `wss://` URL, and returns it with the
-    /// headers of the server's reply.
+    /// headers of the server's reply. `is_bare` says that the client sent no URL, only
+    /// a path and a `Host`, as it does to a server.
     pub(crate) async fn open_websocket(
         &self,
         url: &str,
         headers: &HeaderMap,
+        is_bare: bool,
     ) -> Result<(UpstreamWebSocket, HeaderMap), NotOpened> {
-        let failed = |error: reqwest::Error| NotOpened::Failed(super::send::explain(&error));
-
         let mut url = url.replacen("ws", "http", 1);
         let mut headers = headers.clone();
         wire::sanitize_forwarded_request_headers(&mut headers);
@@ -64,9 +64,12 @@ impl ProxyEngine {
             .await
             .map_err(NotOpened::Failed)?;
         let address = instead.as_ref().map(|instead| instead.address);
-        if self.leads_back(&url, address).await {
+        let is_for_oproxy = is_bare && address.is_none();
+        if is_for_oproxy || self.leads_back(&url, address).await {
             return Err(NotOpened::Failed("It leads back to oproxy".to_string()));
         }
+        let next = self.next_hop(instead.as_ref()).await;
+        let failed = |error: reqwest::Error| NotOpened::Failed(explain(&error, next));
         let upstream = PreparedUpstream {
             url,
             headers,

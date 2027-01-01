@@ -145,7 +145,7 @@ async fn assert_intercepted_tls(
         } else {
             proxy_ca.get_root_cert_pem()
         };
-        let client = Client::builder()
+        let client = reqwest::Client::builder()
             .tls_certs_only([reqwest::Certificate::from_pem(trusted_pem.as_bytes()).unwrap()])
             .no_proxy()
             .http1_only()
@@ -401,14 +401,9 @@ async fn downstream_tls_rejects_unknown_ca_and_wrong_hostname_without_capture() 
 fn http3_configuration_is_isolated() {
     const CASE: &str = "OPROXY_HTTP3_TEST_CASE";
     if let Ok(case) = std::env::var(CASE) {
-        let result = std::panic::catch_unwind(crate::config::Config::load);
+        let result = crate::config::Config::load();
         if matches!(case.as_str(), "invalid-bool" | "invalid-port") {
-            let panic = result.expect_err("invalid HTTP/3 configuration must fail");
-            let message = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or_default();
+            let message = result.unwrap_err().to_string();
             let expected = if case == "invalid-bool" {
                 "OPROXY_HTTP3_ENABLED"
             } else {

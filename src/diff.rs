@@ -65,7 +65,6 @@ const UNSEEN: &str = "Differs only in hidden values or formatting\n";
 struct Side<'a> {
     headers: &'a HeaderMap,
     body: &'a [u8],
-    shown_headers: &'a HeaderMap,
     shown_body: Cow<'a, str>,
 }
 
@@ -74,7 +73,6 @@ impl<'a> Side<'a> {
         Self {
             headers: &captured.headers,
             body: &captured.body,
-            shown_headers: &shown.headers,
             shown_body: shown.body_text(),
         }
     }
@@ -83,7 +81,6 @@ impl<'a> Side<'a> {
         Self {
             headers: &captured.headers,
             body: &captured.body,
-            shown_headers: &shown.headers,
             shown_body: shown.body_text(),
         }
     }
@@ -151,18 +148,22 @@ fn joined(headers: &HeaderMap, name: &str) -> String {
     values.join(", ")
 }
 
-fn diff_headers(a: &Side, b: &Side) -> (Vec<String>, Vec<String>, Vec<HeaderChange>) {
+/// Each side is a pair: as captured, and as it may be shown.
+fn diff_headers(
+    (a, shown_a): (&HeaderMap, &HeaderMap),
+    (b, shown_b): (&HeaderMap, &HeaderMap),
+) -> (Vec<String>, Vec<String>, Vec<HeaderChange>) {
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut changed = Vec::new();
-    let names: BTreeSet<&String> = a.headers.iter().chain(b.headers).map(|(k, _)| k).collect();
+    let names: BTreeSet<&String> = a.iter().chain(b).map(|(k, _)| k).collect();
     for name in names {
-        let old_value = joined(a.shown_headers, name);
-        let new_value = joined(b.shown_headers, name);
-        match (a.headers.contains_key(name), b.headers.contains_key(name)) {
+        let old_value = joined(shown_a, name);
+        let new_value = joined(shown_b, name);
+        match (a.contains_key(name), b.contains_key(name)) {
             (false, _) => added.push(format!("{name}: {new_value}")),
             (_, false) => removed.push(format!("{name}: {old_value}")),
-            _ if joined(a.headers, name) != joined(b.headers, name) => changed.push(HeaderChange {
+            _ if joined(a, name) != joined(b, name) => changed.push(HeaderChange {
                 name: name.clone(),
                 old_value,
                 new_value,
@@ -184,7 +185,10 @@ pub fn diff_exchanges(a: &Exchange, b: &Exchange, redact: bool) -> SessionDiff {
 
     let side_a = Side::request(&a.request, &shown_a.request);
     let side_b = Side::request(&b.request, &shown_b.request);
-    let (headers_added, headers_removed, headers_changed) = diff_headers(&side_a, &side_b);
+    let (headers_added, headers_removed, headers_changed) = diff_headers(
+        (&a.request.headers, &shown_a.request.headers),
+        (&b.request.headers, &shown_b.request.headers),
+    );
     let request_diff = ContextDiff {
         method_changed: a.request.method != b.request.method,
         uri_diff: (a.request.uri != b.request.uri)
@@ -200,7 +204,17 @@ pub fn diff_exchanges(a: &Exchange, b: &Exchange, redact: bool) -> SessionDiff {
     let response_diff = responses.map(|((a, shown_a), (b, shown_b))| {
         let side_a = Side::response(a, shown_a);
         let side_b = Side::response(b, shown_b);
-        let (headers_added, headers_removed, headers_changed) = diff_headers(&side_a, &side_b);
+        let (mut headers_added, mut headers_removed, mut headers_changed) = diff_headers(
+            (&a.headers, &shown_a.headers),
+            (&b.headers, &shown_b.headers),
+        );
+        let (added, removed, changed) = diff_headers(
+            (&a.trailers, &shown_a.trailers),
+            (&b.trailers, &shown_b.trailers),
+        );
+        headers_added.extend(added);
+        headers_removed.extend(removed);
+        headers_changed.extend(changed);
         ResponseDiff {
             status_changed: (a.status != b.status).then_some((a.status, b.status)),
             headers_added,
@@ -393,6 +407,23 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "content-type")
         );
+    }
+
+    #[test]
+    fn trailers_are_compared_like_headers() {
+        let mut a = make_exchange("a", "GET", "/api", "", 200, "");
+        let mut b = make_exchange("b", "GET", "/api", "", 200, "");
+        let trailers = |exchange: &mut Exchange, status: &str| {
+            let response = exchange.response.as_mut().unwrap();
+            response.trailers.insert("grpc-status", status);
+        };
+        trailers(&mut a, "0");
+        trailers(&mut b, "5");
+        let changed = diff_exchanges(&a, &b, true).response_diff.unwrap();
+        let [change] = &changed.headers_changed[..] else {
+            panic!("{changed:?}");
+        };
+        assert_eq!((&*change.old_value, &*change.new_value), ("0", "5"));
     }
 
     #[test]

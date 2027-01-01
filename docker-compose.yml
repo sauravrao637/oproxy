@@ -101,9 +101,9 @@ services:
       # OPROXY_INSPECT_WS_FRAMES: "true"
 
       # ── Timeouts ──────────────────────────────────────────────────────────────
-      # TCP connect timeout for upstream dials, seconds. (default: 10)
+      # TCP connect timeout for upstream dials, seconds; 0 = never. (default: 0)
       # OPROXY_CONNECT_TIMEOUT_SECS: "10"
-      # SOCKS5/TLS handshake phase timeout, seconds. (default: 10)
+      # SOCKS5/TLS handshake phase timeout, seconds; 0 = never. (default: 0)
       # OPROXY_HANDSHAKE_TIMEOUT_SECS: "10"
       # Close client connections idle this long, seconds; 0 = never. (default: 0)
       # OPROXY_IDLE_TIMEOUT_SECS: "0"

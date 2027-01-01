@@ -36,6 +36,8 @@ pub(crate) struct InFlight {
     pub(super) started_at: Instant,
     /// Whether rules, scripts, breakpoints and mocks see this exchange.
     pub(crate) applies_rules: bool,
+    /// Whether the client named no server, but only a path, as it does to a server.
+    pub(super) is_bare: bool,
     /// Whether the client sent a body without saying how long it is.
     pub(super) open_ended: bool,
     /// What followed a held request body.
@@ -62,6 +64,7 @@ impl InFlight {
             request,
             started_at,
             applies_rules: true,
+            is_bare: false,
             open_ended: false,
             trailers: HeaderMap::new(),
             rules_skipped: false,

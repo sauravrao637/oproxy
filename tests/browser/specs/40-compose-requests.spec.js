@@ -270,6 +270,69 @@ test.describe('Compose requests', () => {
     await expect(body).toHaveValue('{\n  "id": 12345678901234567890,\n  "price": 1.0,\n  "a": 1,\n  "a": 2\n}');
   });
 
+  test('headers that are added while a file is read stay', async ({ page }) => {
+    await open(page, 'http://a.test/', 'POST');
+    await page.evaluate(() => {
+      const read = FileReader.prototype.readAsDataURL;
+      FileReader.prototype.readAsDataURL = function (file) { window.finishReading = () => read.call(this, file); };
+    });
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'From file' }).click()]);
+    await chooser.setFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from([0, 255]) });
+    await pane(page, 'Headers');
+    await addRow(page, 'Header', 'x-added', 'meanwhile');
+    await page.evaluate(() => window.finishReading());
+    await expect(page.getByLabel('Header', { exact: true }).last()).toHaveValue('content-type');
+    const names = await page.getByLabel('Header', { exact: true }).evaluateAll(rows => rows.map(row => row.value));
+    expect(names).toContain('x-added');
+  });
+
+  test('a body can come from a file, byte for byte', async ({ page }) => {
+    const bytes = Buffer.from([0, 255, 10, 13, 128]);
+    const received = [];
+    const collect = (req, res) => {
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => { received.push({ type: req.headers['content-type'], body: Buffer.concat(chunks) }); res.end('ok'); });
+    };
+    await withServer(collect, async port => {
+      await open(page, `http://127.0.0.1:${port}/file`, 'POST');
+      const choose = async () => {
+        const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'From file' }).click()]);
+        await chooser.setFiles({ name: 'a.png', mimeType: 'image/png', buffer: bytes });
+        await expect(page.getByText('Binary body, 5 B')).toBeVisible();
+        await page.getByRole('button', { name: 'Send', exact: true }).click();
+      };
+      // A row that is off says nothing about the type.
+      await pane(page, 'Headers');
+      await addRow(page, 'Header', 'content-type', 'text/plain');
+      await page.locator('.kvedit-row').last().getByRole('button', { name: 'Toggle header row' }).click();
+      await pane(page, 'Body');
+      await choose();
+      await expect.poll(() => received.length).toBe(1);
+      expect(received[0]).toEqual({ type: 'image/png', body: bytes });
+
+      await open(page, `http://127.0.0.1:${port}/shop.Orders/Get`);
+      await page.getByRole('button', { name: 'gRPC', exact: true }).click();
+      await choose();
+      await expect.poll(() => received.length).toBe(2);
+      // gRPC puts five bytes before a message: whether it is compressed, and its length.
+      expect(received[1]).toEqual({ type: 'application/grpc+proto', body: Buffer.concat([Buffer.from([0, 0, 0, 0, 5]), bytes]) });
+    });
+  });
+
+  test('the command for a WebSocket sends its messages', async ({ page }) => {
+    await page.getByLabel('New request tab').click();
+    await page.getByRole('button', { name: 'WS', exact: true }).click();
+    await url(page).fill('ws://a.test/chat');
+    const copied = async () => {
+      await page.getByRole('button', { name: /websocat/ }).click();
+      return page.evaluate(() => navigator.clipboard.readText());
+    };
+    expect(await copied()).toBe("printf '%s\\n' 'hello' | websocat --no-close 'ws://a.test/chat'");
+    await page.getByLabel('WebSocket opcode').selectOption('ping');
+    expect(await copied()).toBe("websocat 'ws://a.test/chat'");
+  });
+
   test('Ctrl+Enter sends from any field', async ({ page }) => {
     await withServer(echo, async port => {
       await open(page, `http://127.0.0.1:${port}/keys`, 'POST');

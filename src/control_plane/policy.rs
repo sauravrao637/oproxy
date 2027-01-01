@@ -278,7 +278,8 @@ fn validate_map_local_path(
 
 /// Reduce a user-supplied fixture name to a single safe path component.
 /// Rejects empty names, absolute paths, `..`, and any nested path so uploads
-/// can never escape `storage/map-local/`.
+/// can never escape `storage/map-local/`. So are names of unfinished files, which
+/// the list leaves out.
 fn sanitize_fixture_name(name: &str) -> Option<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -289,6 +290,7 @@ fn sanitize_fixture_name(name: &str) -> Option<String> {
         (Some(std::path::Component::Normal(c)), None) => c
             .to_str()
             .filter(|name| super::storage_paths::is_portable_file_name(name))
+            .filter(|name| !name.starts_with(storage::TEMPORARY))
             .map(|s| s.to_string()),
         _ => None,
     }
@@ -331,7 +333,7 @@ async fn materialize_inline_fixture(
     tokio::fs::create_dir_all(fixtures_dir)
         .await
         .map_err(MaterializeFixtureError::Storage)?;
-    tokio::fs::write(fixtures_dir.join(&safe), body.as_bytes())
+    storage::write_atomic(&fixtures_dir.join(&safe), body)
         .await
         .map_err(MaterializeFixtureError::Storage)?;
     rule.file_path = safe;
@@ -361,7 +363,9 @@ pub(super) async fn list_map_local_fixtures(
                 continue;
             }
             let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
-            if let Some(name) = entry.file_name().to_str() {
+            if let Some(name) = entry.file_name().to_str()
+                && !name.starts_with(storage::TEMPORARY)
+            {
                 out.push(FixtureInfo {
                     name: name.to_string(),
                     size,
@@ -418,7 +422,7 @@ pub(super) async fn upload_map_local_fixture(
         return storage_error_response(e);
     }
     let path = dir.join(&safe);
-    if let Err(e) = tokio::fs::write(&path, &body).await {
+    if let Err(e) = storage::write_atomic(&path, &body).await {
         return storage_error_response(e);
     }
     (
@@ -576,14 +580,13 @@ pub(super) async fn delete_map_remote_rule(
     axum::http::StatusCode::OK.into_response()
 }
 
-/// Quick connectivity probe for a Map Remote destination.
-/// Fires a HEAD request (falling back to GET) and returns reachability info.
+/// Says whether the destination of a Map Remote rule answers.
 pub(super) async fn test_map_remote(
     State(state): State<Arc<AppState>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let destination = match body.get("destination").and_then(|v| v.as_str()) {
-        Some(d) => d.trim_end_matches('/').to_string(),
+        Some(destination) => destination,
         None => {
             return (
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -592,28 +595,11 @@ pub(super) async fn test_map_remote(
                 .into_response();
         }
     };
-    let client = state.proxy_engine.http_client().await;
-    let probe_url = format!("{destination}/");
-    // Try HEAD first, fall back to GET
-    let result = client
-        .head(&probe_url)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|_| reqwest::Client::new().get(&probe_url).build().unwrap_err());
-
-    match result {
-        Ok(resp) => axum::Json(serde_json::json!({
-            "ok": true,
-            "status": resp.status().as_u16(),
-        }))
-        .into_response(),
-        Err(e) => axum::Json(serde_json::json!({
-            "ok": false,
-            "error": e.to_string(),
-        }))
-        .into_response(),
-    }
+    let answer = match state.proxy_engine.probe(destination).await {
+        Ok(status) => serde_json::json!({ "ok": true, "status": status }),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }),
+    };
+    axum::Json(answer).into_response()
 }
 
 // ── Capture filter ─────────────────────────────────────────────────────────────
@@ -853,6 +839,12 @@ mod tests {
         materialize_inline_fixture(&mut rule, &dir).await.unwrap();
         assert_eq!(rule.file_path, "users.json");
         assert!(rule.inline_body.is_none(), "inline_body must be cleared");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::metadata(dir.join(&rule.file_path)).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
         let written = tokio::fs::read_to_string(dir.join("users.json"))
             .await
             .unwrap();
@@ -917,5 +909,6 @@ mod tests {
         assert!(sanitize_fixture_name("a/b.json").is_none());
         assert!(sanitize_fixture_name("/etc/passwd").is_none());
         assert!(sanitize_fixture_name("./x").is_none());
+        assert!(sanitize_fixture_name(".oproxy-unfinished-report.json").is_none());
     }
 }

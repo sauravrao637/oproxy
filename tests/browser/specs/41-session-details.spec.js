@@ -77,6 +77,16 @@ test.describe('Session details', () => {
     await expect(panel(page)).toContainText('no such order');
   });
 
+  test('what follows a reply is shown', async ({ page }) => {
+    const session = sampleSession({ uri: 'http://a.test/' });
+    session.response.trailers = { 'x-checksum': 'abc', 'x-api-key': 'hush' };
+    await show(page, session);
+    await tab(page, 'Headers');
+    const trailers = panel(page).locator('.section', { hasText: 'Response Trailers' });
+    await expect(trailers).toContainText('x-checksum');
+    await expect(trailers).not.toContainText('hush');
+  });
+
   test('GraphQL shows the query as text, for every operation of a batch', async ({ page }) => {
     const batch = [{ query: 'query A {\n  a\n}', variables: { id: 7 } }, { query: 'mutation B { b }' }];
     await show(page, sampleSession({
@@ -189,6 +199,14 @@ test.describe('Session details', () => {
     await expect(warning).toBeVisible();
     await page.locator('.cmp-body-tabs .tab', { hasText: 'Body' }).click();
     await page.getByLabel('Request body', { exact: true }).fill('all of it');
+    await expect(warning).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+    await panel(page).getByRole('button', { name: 'Send to builder' }).click();
+    await expect(warning).toBeVisible();
+    await page.locator('.cmp-body-tabs .tab', { hasText: 'Body' }).click();
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'From file' }).click()]);
+    await chooser.setFiles({ name: 'all.txt', mimeType: 'text/plain', buffer: Buffer.from('all of it') });
     await expect(warning).toHaveCount(0);
   });
 

@@ -787,6 +787,32 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
     updateActive(patch);
   };
 
+  const bodyFromFile = () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.onchange = async () => {
+      const [file] = input.files;
+      // The reader writes `data:<type>;base64,<content>`.
+      const reader = new FileReader();
+      reader.onload = () => {
+        // It may have been edited while the file was read.
+        const { headers, kind } = openTabs.state.tabs.find(t => t.id === tab.id) || tab;
+        const isNamed = enabledPairs(headers).some(h => resolveVars(h.key).trim().toLowerCase() === 'content-type');
+        const type = { id: newId('n'), on: true, key: 'content-type', value: file.type };
+        openTabs.patch(tab.id, {
+          dirty: true,
+          incomplete: false,
+          body: reader.result.split(',')[1] || '',
+          bodyEncoding: 'base64',
+          ...(kind === 'http' && file.type && !isNamed && { headers: [...headers, type] }),
+        });
+      };
+      reader.onerror = () => notifyError(reader.error.message);
+      reader.readAsDataURL(file);
+    };
+    input.click();
+  };
+
   /** A body that was typed for another method stays here, but is not sent. */
   const switchMethod = (method) => {
     if (METHODS_WITH_BODY.includes(method)) {
@@ -955,6 +981,7 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
                 </select>
               )}
               <div className="spacer" />
+              {tab.bodyMode !== 'none' && <button className="copy-btn" onClick={bodyFromFile} title="Send the exact bytes of a file, such as an encoded protobuf message">From file</button>}
               {tab.bodyMode !== 'none' && !tab.bodyEncoding && tab.contentType.includes('json') && <button className="copy-btn" onClick={() => beautifyBody(tab, updateActive)}>Beautify</button>}
             </div>
             {tab.bodyMode !== 'none' && tab.bodyEncoding && (

@@ -1,3 +1,5 @@
+use std::process::ExitCode;
+
 const HELP: &str = "\
 Shows, records and changes the HTTP traffic that passes through it.
 
@@ -12,18 +14,23 @@ Settings come from environment variables and a YAML file:
 All of them: https://github.com/sauravrao637/oproxy/blob/master/docs/configuration.md";
 
 #[tokio::main]
-async fn main() -> Result<(), oproxy::StartupError> {
+async fn main() -> ExitCode {
     let argument = std::env::args_os().nth(1);
     match argument.as_ref().map(|argument| argument.to_string_lossy()) {
-        None => return oproxy::run().await,
+        None => {
+            if let Err(error) = oproxy::run().await {
+                eprintln!("oproxy could not start: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         Some(argument) => match &*argument {
             "-h" | "--help" => println!("oproxy {}\n{HELP}", env!("CARGO_PKG_VERSION")),
             "-V" | "--version" => println!("oproxy {}", env!("CARGO_PKG_VERSION")),
             unknown => {
                 eprintln!("oproxy has no option {unknown}.\n\n{HELP}");
-                std::process::exit(2);
+                return ExitCode::from(2);
             }
         },
     }
-    Ok(())
+    ExitCode::SUCCESS
 }

@@ -17,7 +17,7 @@ The Assistant is an OpenAI-compatible control-plane client: it can inspect curre
 ## Highlights
 
 - Capture HTTP and HTTPS traffic, with MITM support for HTTPS.
-- Inspect headers, bodies, status, timing, tags, notes, JWTs, GraphQL, gRPC metadata, and WebSocket frames.
+- Inspect headers, bodies, trailers, status, timing, tags, JWTs, GraphQL, gRPC metadata, and WebSocket frames.
 - Replay captured requests or edit them in Compose.
 - Compare two sessions, and save sessions to load them again later.
 - Export captures as HAR (redacted by default, or raw), cURL, Fetch, or Python snippets.
@@ -50,6 +50,8 @@ Open `http://127.0.0.1:8080` and sign in with the token.
 
 Docker bridge networking needs `OPROXY_BIND_HOST=0.0.0.0`. The command above still publishes ports only on host loopback. Change `OPROXY_ADMIN_TOKEN` before real use.
 
+`latest` is the newest release. To try a branch, [build the image](docs/docker.md#build) from it.
+
 ### Docker Compose
 
 ```bash
@@ -66,7 +68,8 @@ Requirements: [rustup](https://rustup.rs) and Node.js 22.12+. Rustup installs th
 cargo run --release
 ```
 
-The first build also builds the UI, which is why it needs Node.js.
+The first build also builds the UI, which is why it needs Node.js. HTTP/3 is left out unless you
+add `--all-features`.
 
 Open `http://127.0.0.1:8080`.
 
@@ -86,6 +89,10 @@ curl --cacert oproxy-ca.crt -x http://127.0.0.1:8080 https://example.com
 ```
 
 For browser HTTPS capture, configure the browser or OS to use `127.0.0.1:8080` as the HTTP and HTTPS proxy, then import the CA from `http://127.0.0.1:8080/admin/ca`.
+
+If your server has a self-signed certificate, oproxy answers `502`. Start it with
+`OPROXY_INSECURE_UPSTREAM=1` to
+[accept such certificates](docs/configuration.md#local-https-upstreams-with-untrusted-certificates).
 
 ## Demo
 

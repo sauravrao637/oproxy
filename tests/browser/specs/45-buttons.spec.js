@@ -53,6 +53,14 @@ test.describe('Buttons', () => {
     await expect(selection).toHaveCount(0);
   });
 
+  test('a mock count that cannot be reset says so', async ({ page, request }) => {
+    await add(request, '/admin/mock/rules', { location: { host: 'mock.test', mode: 'glob' }, responses: [{ status: 200, headers: {}, body: '' }] });
+    await page.route('**/admin/mock/rules/*/reset', route => route.fulfill({ status: 500, json: { error: 'not now' } }));
+    await gotoRail(page, 'Mock Server');
+    await button(page, 'Reset mock call count for pushed').click();
+    await expect(page.getByText('not now')).toBeVisible();
+  });
+
   test('delete a script, a rule and a DNS override', async ({ page, request }) => {
     await add(request, '/admin/scripts', { code: '-- noop' });
     await gotoRail(page, 'Lua Scripts', 'Lua scripts');

@@ -235,6 +235,12 @@ pub struct HarResponse {
     pub cookies: Vec<HarCookie>,
     pub headers: Vec<HarNameValue>,
     pub content: HarContent,
+    #[serde(
+        rename = "_oproxy_trailers",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub oproxy_trailers: Vec<HarNameValue>,
     #[serde(rename = "redirectURL")]
     pub redirect_url: String,
     #[serde(rename = "headersSize")]
@@ -426,6 +432,10 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
             value: v.clone(),
         })
         .collect();
+    let trailers = response.trailers.iter().map(|(name, value)| HarNameValue {
+        name: name.clone(),
+        value: value.clone(),
+    });
     let mime_type = response
         .headers
         .get("content-type")
@@ -450,6 +460,7 @@ fn exchange_response_to_har(ex: &Exchange) -> (HarResponse, f64, HarTimings) {
             encoding,
             comment,
         },
+        oproxy_trailers: trailers.collect(),
         redirect_url: response
             .headers
             .get("location")
@@ -495,6 +506,7 @@ fn empty_har_response() -> HarResponse {
             encoding: None,
             comment: None,
         },
+        oproxy_trailers: vec![],
         redirect_url: String::new(),
         headers_size: -1,
         body_size: -1,
@@ -603,10 +615,14 @@ fn har_response_to_context(entry: &HarEntry, session_id: &str) -> Option<Respons
         .filter(|header| is_ours || !header.name.eq_ignore_ascii_case("content-encoding"))
         .map(|header| (header.name.clone(), header.value.clone()))
         .collect();
+    let trailers = entry.response.oproxy_trailers.iter();
     Some(ResponseContext {
         status: entry.response.status,
         headers,
         body: har_response_bytes(&entry.response.content),
+        trailers: trailers
+            .map(|trailer| (trailer.name.clone(), trailer.value.clone()))
+            .collect(),
         request_uri: entry.request.url.clone(),
         session_id: Some(session_id.to_string()),
         ttfb_ms: full_ttfb_ms(&entry.timings),
@@ -1305,6 +1321,9 @@ mod tests {
         let mut ex = make_exchange("GET", "https://example.com/", 200, "ok", "");
         ex.connection_id = Some("conn-h2-1".to_string());
         ex.stream_id = Some(7);
+        let trailers = &mut ex.response.as_mut().unwrap().trailers;
+        trailers.insert("grpc-status", "0");
+        trailers.insert("x-api-key", "secret");
         ex.downstream_protocol = Some("HTTP/2".to_string());
         ex.protocol_context = Some(
             crate::core::forward::ProtocolContext::http(
@@ -1324,6 +1343,14 @@ mod tests {
         let restored = har_entry_to_exchange(&entry);
         assert_eq!(restored.connection_id.as_deref(), Some("conn-h2-1"));
         assert_eq!(restored.stream_id, Some(7));
+        let trailers = |exchange: &Exchange| exchange.response.as_ref().unwrap().trailers.clone();
+        assert_eq!(trailers(&restored), trailers(&ex));
+        let redacted = trailers(&har_entry_to_exchange(&redacted_har_entry(&ex)));
+        assert_eq!(
+            redacted.get("x-api-key").unwrap(),
+            crate::redaction::REDACTED
+        );
+        assert_eq!(redacted.get("grpc-status").unwrap(), "0");
         assert_eq!(restored.downstream_protocol.as_deref(), Some("HTTP/2"));
         assert_eq!(
             restored.protocol_context.as_ref().map(|ctx| ctx.downstream),

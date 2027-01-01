@@ -53,7 +53,19 @@ allow_private_admin_egress: false
 
 Set a token. The server warns if remote admin is enabled without one.
 
+### Where the token goes
+
+Once a token is set, the UI and API ask everyone for it, also on this machine. They take it as:
+
+- the header `x-oproxy-admin-token: <token>`
+- the header `Authorization: Bearer <token>`
+- the query parameter `?token=<token>` or `?admin_token=<token>`, which also signs a browser in.
+  URLs end up in histories and logs, so prefer a header in scripts.
+- the cookie `oproxy_admin_token`, which the login page sets
+
 When remote admin is enabled, `/admin/forward`, playback, and webhooks cannot target private, loopback, link-local, multicast, or unspecified IP ranges unless `allow_private_admin_egress` is true. The switch under Settings, Private addresses, changes this while oproxy runs, and `hot_config.json` in the storage directory remembers it over the config file and the environment.
+
+With an `upstream_proxy`, that proxy looks up the names. oproxy still refuses those that it finds to be private itself, but cannot tell for names that only the proxy knows.
 
 Allow it if you debug services on your own network. Everyone with the admin token can then reach all addresses that oproxy can, including metadata services of cloud providers such as `169.254.169.254`. Since they can also turn it on themselves, the setting guards against accidents and not against people who have the token.
 
@@ -72,15 +84,15 @@ to this loopback-family case too: once both are set, a loopback-family Host
 header is accepted as management traffic regardless of peer address, and the
 token is still required for anything beyond the small public-path allowlist
 (`/`, `/login`, `/health`, `/admin/ca`, `/setup`, `/setup/mobile`,
-`/admin/setup/network-info`, static assets). This only changes behavior for
-non-loopback peers; a real loopback peer is still trusted without a token, as
-before. Don't enable `allow_remote_admin` without a strong `admin_token`, and
+`/admin/setup/network-info`, static assets). Don't enable `allow_remote_admin` without a strong `admin_token`, and
 don't publish the port beyond host loopback (`-p 127.0.0.1:8080:8080`, not
 `-p 8080:8080`) unless you intend the admin UI to be reachable from the LAN.
 
 ## Storage Considerations
 
 Server-side `storage_path` persists rule and control-plane state. Live sessions are in memory unless explicitly saved or exported.
+
+On Unix, only the user that runs oproxy can read the files that it writes there. Files from versions before 0.1.12 keep their permissions until they are written again, so check them with `ls -lR` after an upgrade. On Windows, files have the permissions of their folder.
 
 Sensitive locations:
 
@@ -99,7 +111,7 @@ Default exports redact common credentials in URLs, headers and text bodies. Comp
 
 ## Lua Scripts
 
-Lua scripts are stored in `lua_scripts.json` and run for each request/response while enabled.
+Lua scripts are stored in `lua_scripts.json` and run for each request/response while enabled. New ones start disabled in the UI. While a script that mentions `response` is on, replies are held until they are complete.
 
 The Lua environment removes selected globals such as `io`, `os`, `package`, `require`, `load`, `loadfile`, `dofile`, `debug`, and `coroutine`. Scripts still can modify traffic and abort requests, so only enable scripts you trust.
 
@@ -114,5 +126,7 @@ Bodies reach scripts as Lua strings holding the exact bytes, so binary traffic i
 Webhooks can be configured for `request_captured` and `response_captured`. Payloads include event type, session id, timestamp, request method, URI, and response status if present.
 
 The Webhooks page shows when each one was last called and what the receiver answered. Calls that do not get through are tried three times.
+
+Calls take the upstream proxy if there is one, and do not follow redirects.
 
 If a webhook secret is set, oproxy sends an `x-oproxy-signature` HMAC-SHA256 header over the JSON payload.

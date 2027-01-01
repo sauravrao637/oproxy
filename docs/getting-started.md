@@ -12,8 +12,11 @@ docker run --rm \
   --name oproxy \
   -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:1080:1080 \
+  -p 127.0.0.1:8443:8443/udp \
   -e OPROXY_BIND_HOST=0.0.0.0 \
   -e OPROXY_MITM_ENABLED=true \
+  -e OPROXY_HTTP3_ENABLED=true \
+  -e OPROXY_HTTP3_PORT=8443 \
   -e OPROXY_ALLOW_REMOTE_ADMIN=true \
   -e OPROXY_ADMIN_TOKEN=change-me-to-a-strong-secret \
   -v oproxy-certs:/app/certs \
@@ -31,6 +34,7 @@ cargo run --release
 ```
 
 This needs [rustup](https://rustup.rs) and Node.js 22.12+; the first build also builds the UI.
+Add `--all-features` for [HTTP/3](docker.md#http3-quic).
 
 If `configs/default.yaml` is present, the source run uses it by default. That checked-in file enables MITM and SOCKS5.
 
@@ -59,6 +63,20 @@ curl --cacert oproxy-ca.crt -x http://127.0.0.1:8080 https://example.com
 ```
 
 For browsers, configure a manual HTTP and HTTPS proxy at `127.0.0.1:8080`, then import the CA from `/admin/ca` into the browser or OS trust store.
+
+## Find Sessions
+
+The search box takes words. A session has to contain all of them, in its address, headers,
+trailers, bodies, tags or messages. These look in one place only:
+
+| Search | Finds |
+| --- | --- |
+| `host:api` | hosts that contain `api` |
+| `method:post` | `POST` requests |
+| `status:404`, `status:4xx`, `status:pending` | one status, a class, or requests without a reply yet |
+| `tag:mock` | tags that contain `mock`; also protocols and what the inspectors found, such as `tag:jwt` |
+
+With `.*` beside the box turned on, it takes one regular expression instead.
 
 ## Export and Share
 

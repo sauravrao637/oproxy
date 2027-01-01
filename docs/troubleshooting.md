@@ -120,6 +120,13 @@ curl http://127.0.0.1:8080/admin/socks5/status
 
 SOCKS5 is enabled only when `socks5_port` is set (via YAML or the `OPROXY_SOCKS5_PORT` env var, which overrides YAML). The built-in default is disabled; `configs/default.yaml` sets `socks5_port: 1080`.
 
+## Requests Through An Upstream Proxy Fail
+
+- A message about a username and password means that the upstream proxy answered `407`. Put them
+  into its address: `http://user:password@proxy.example:3128`.
+- oproxy does not follow `HTTP_PROXY` and its like. Set the proxy under
+  [`upstream_proxy`](configuration.md#upstream_proxy).
+
 ## Compose, Replays Or Webhooks Return 403
 
 When remote admin is enabled, admin-initiated egress to private, loopback, link-local, multicast, and unspecified IP ranges is blocked unless `allow_private_admin_egress` is true.
@@ -129,13 +136,19 @@ restart. See [Security](security.md) for what it opens up.
 
 ## Diagnostic Commands
 
+If you set an admin token, all but the first need it, as do the other commands on this page
+that read `/admin` or `/api`, except `/admin/ca`. Leave out the header otherwise.
+
 ```bash
 curl http://127.0.0.1:8080/health
-curl http://127.0.0.1:8080/admin/config
-curl http://127.0.0.1:8080/admin/metrics
-curl http://127.0.0.1:8080/admin/plugins
-curl http://127.0.0.1:8080/admin/socks5/status
+curl -H 'x-oproxy-admin-token: <token>' http://127.0.0.1:8080/admin/config
+curl -H 'x-oproxy-admin-token: <token>' http://127.0.0.1:8080/admin/metrics
+curl -H 'x-oproxy-admin-token: <token>' http://127.0.0.1:8080/admin/plugins
+curl -H 'x-oproxy-admin-token: <token>' http://127.0.0.1:8080/admin/socks5/status
 ```
+
+`/admin/metrics` has counts and timings of the sessions in memory, and `/admin/plugins` names the
+built-in traffic features. Both are for scripts; the UI has no page for them.
 
 Run tests:
 

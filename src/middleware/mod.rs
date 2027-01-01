@@ -532,7 +532,6 @@ pub struct ResponseContext {
     #[serde(skip)]
     pub flow: Vec<RequestFlowEvent>,
     /// Headers that follow the body, such as the `grpc-status` of a call.
-    #[serde(skip)]
     pub trailers: HeaderMap,
     /// How the body arrives from the server, if it came from one.
     #[serde(skip)]
@@ -687,6 +686,8 @@ struct ResponseContextWire {
     /// Encoding of retained bytes, independent of the original HTTP headers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "HeaderMap::is_empty")]
+    trailers: HeaderMap,
     request_uri: String,
     #[serde(default)]
     session_id: Option<String>,
@@ -704,6 +705,7 @@ impl From<ResponseContext> for ResponseContextWire {
             headers: ctx.headers,
             body,
             body_encoding,
+            trailers: ctx.trailers,
             request_uri: ctx.request_uri,
             session_id: ctx.session_id,
             ttfb_ms: ctx.ttfb_ms,
@@ -729,6 +731,7 @@ impl TryFrom<ResponseContextWire> for ResponseContext {
             status: wire.status,
             headers,
             body,
+            trailers: wire.trailers,
             request_uri: wire.request_uri,
             session_id: wire.session_id,
             ttfb_ms: wire.ttfb_ms,

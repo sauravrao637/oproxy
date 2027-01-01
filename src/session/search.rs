@@ -78,7 +78,7 @@ fn any_text(ex: &Exchange, matches: impl Fn(&str) -> bool) -> bool {
             .iter()
             .any(|frame| frame.payload_text.as_deref().is_some_and(&matches))
         || in_headers(&ex.request.headers)
-        || ex.response.as_ref().is_some_and(|r| in_headers(&r.headers))
+        || ex.response.as_ref().is_some_and(|r| in_headers(&r.headers) || in_headers(&r.trailers))
         // Bodies come last, as they can take long to decode.
         || matches(&ex.request.body_text())
         || ex.response.as_ref().is_some_and(|r| matches(&r.body_text()))
@@ -144,6 +144,9 @@ mod tests {
             response: Some(ResponseContext {
                 status: 404,
                 body: "Nothing Here".into(),
+                trailers: [("x-checksum".to_string(), "def".to_string())]
+                    .into_iter()
+                    .collect(),
                 ..Default::default()
             }),
             tags: vec!["Replay".into(), "mitm".into()],
@@ -158,6 +161,7 @@ mod tests {
             "mitm",
             "replay",
             "X-Trace",
+            "x-checksum: def",
             "nothing",
             "id=7",
             "status:",

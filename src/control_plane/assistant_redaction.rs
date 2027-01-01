@@ -88,7 +88,18 @@ pub(crate) fn redact_string(input: &str) -> String {
     if looks_like_jwt(&out) {
         out = "[REDACTED]".to_string();
     }
-    shorten(out)
+    shorten(hide_as_in_redacted_view(out))
+}
+
+fn hide_as_in_redacted_view(text: String) -> String {
+    let hidden = crate::redaction::redact_body_text(&text);
+    let parse = |json: &str| serde_json::from_str::<Value>(json).ok();
+    // It lays out JSON anew, which would misquote a body that holds no secret.
+    if parse(&text).is_some_and(|before| parse(&hidden) == Some(before)) {
+        text
+    } else {
+        hidden
+    }
 }
 
 fn shorten(mut text: String) -> String {
@@ -109,14 +120,12 @@ pub(crate) fn redact_uri(input: &str) -> String {
 }
 
 fn is_sensitive_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key.contains("authorization")
-        || key.contains("cookie")
-        || key.contains("token")
-        || key.contains("secret")
-        || key.contains("api_key")
-        || key.contains("apikey")
-        || key.contains("password")
+    let lower = key.to_ascii_lowercase();
+    // A model of someone else reads it, so this hides more than the redacted view.
+    ["authorization", "cookie", "token"]
+        .iter()
+        .any(|word| lower.contains(word))
+        || crate::redaction::is_sensitive_key(key)
 }
 
 fn redact_uri_query_secrets(input: &str) -> String {
@@ -239,12 +248,24 @@ mod tests {
                 "authorization": "Bearer sk-test",
                 "x-ok": "visible"
             },
-            "nested": [{ "api_key": "sk-test" }]
+            "nested": [{ "api_key": "sk-test", "x-api-key": "k", "private-key": "k" }],
+            "body": r#"{"user":"ann","password":"hunter2"}"#
         });
         let redacted = redact_value(&value);
         assert_eq!(redacted["headers"]["authorization"], "[REDACTED]");
         assert_eq!(redacted["headers"]["x-ok"], "visible");
-        assert_eq!(redacted["nested"][0]["api_key"], "[REDACTED]");
+        for key in ["api_key", "x-api-key", "private-key"] {
+            assert_eq!(redacted["nested"][0][key], "[REDACTED]", "{key}");
+        }
+        let harmless = r#"{"b": 1, "a": [2]}"#;
+        assert_eq!(redact_string(harmless), harmless);
+        let listed = redact_string(r#"{"user":"ann","password":["hunter2","hunter3"]}"#);
+        assert!(
+            listed.contains("ann") && !listed.contains("hunter"),
+            "{listed}"
+        );
+        let body = redacted["body"].as_str().unwrap();
+        assert!(body.contains("ann") && !body.contains("hunter2"), "{body}");
     }
 
     #[test]

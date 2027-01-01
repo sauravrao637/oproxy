@@ -213,7 +213,7 @@ function formField(field) {
       return `<div class="ui-field">${label}<div class="ui-cb-group">${items.join('')}</div></div>`;
     }
     default:
-      return `<label class="ui-field">${label}<input class="cmp-input" name="${name}" value="${escapeHtml(field.value)}" placeholder="${escapeHtml(field.placeholder)}" /></label>`;
+      return `<label class="ui-field">${label}<input class="cmp-input" type="${field.type || 'text'}" autocomplete="off" name="${name}" value="${escapeHtml(field.value)}" placeholder="${escapeHtml(field.placeholder)}" /></label>`;
   }
 }
 
@@ -881,8 +881,12 @@ function MapLocalPathField({ value, onChange, onInline, inlineBody, hint, placeh
     setBusy(true);
     try {
       const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`, { cache: 'no-store' });
-      onInline(res.ok ? await res.text() : '');
-    } catch { onInline(''); }
+      if (res.status === 404) { onInline(''); return; }
+      if (!res.ok) throw new Error(await errorText(res));
+      const content = await res.arrayBuffer();
+      try { onInline(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(content)); }
+      catch { notifyError(`${name} is not text, so it can only be replaced by an upload`); }
+    } catch (err) { notifyError(err.message || err); }
     finally { setBusy(false); }
   };
 
@@ -1028,7 +1032,7 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
   };
   const del = async (r) => {
     if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await fetch(`/admin/rule-sets/${r.id}`, { method: 'DELETE' }); await onReload(); }
+    try { await sendJson(`/admin/rule-sets/${r.id}`, 'DELETE'); await onReload(); }
     catch (e) { notifyError(e.message || e); }
   };
 
@@ -1119,7 +1123,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget, showDisabled
   };
   const del = async (r) => {
     if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await fetch(`/admin/map-remote-rules/${r.id}`, { method: 'DELETE' }); await onReload(); }
+    try { await sendJson(`/admin/map-remote-rules/${r.id}`, 'DELETE'); await onReload(); }
     catch (e) { notifyError(e.message || e); }
   };
   const saveRule = async (data) => {
@@ -1192,7 +1196,7 @@ function MapLocalTab({ rules, onReload, editTarget, setEditTarget, showDisabled 
   };
   const del = async (r) => {
     if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await fetch(`/admin/map-local-rules/${r.id}`, { method: 'DELETE' }); await onReload(); }
+    try { await sendJson(`/admin/map-local-rules/${r.id}`, 'DELETE'); await onReload(); }
     catch (e) { notifyError(e.message || e); }
   };
   const saveRule = async (data) => {
@@ -1278,7 +1282,7 @@ function FixturesTab({ onReload }) {
   const deleteFixture = async (name) => {
     if (!await confirmAction(`Delete fixture "${name}"?`, 'Delete', 'danger')) return;
     try {
-      await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      await sendJson(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`, 'DELETE');
       load();
       if (onReload) onReload();
     } catch (e) { notifyError(e.message || e); }
@@ -1292,21 +1296,19 @@ function FixturesTab({ onReload }) {
       if (!file) return;
       setUploading(true);
       try {
-        const text = await file.text();
-        // JSON validation for .json files
         if (file.name.endsWith('.json')) {
-          try { JSON.parse(text); }
+          try { JSON.parse(await file.text()); }
           catch (err) {
             if (!await confirmAction(`"${file.name}" is not valid JSON: ${err.message}\n\nUpload anyway?`, 'Upload', 'warn')) {
               setUploading(false); return;
             }
           }
         }
-        await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(file.name)}`, {
+        const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(file.name)}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'text/plain' },
-          body: text,
+          body: file,
         });
+        if (!res.ok) throw new Error(await errorText(res));
         load();
       } catch (err) { notifyError(err.message || err); }
       setUploading(false);
@@ -1359,7 +1361,7 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget, showDisabled })
   };
   const del = async (r) => {
     if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await fetch(`/admin/access-rules/${r.id}`, { method: 'DELETE' }); await onReload(); }
+    try { await sendJson(`/admin/access-rules/${r.id}`, 'DELETE'); await onReload(); }
     catch (e) { notifyError(e.message || e); }
   };
   const saveRule = async (data) => {
@@ -1495,15 +1497,16 @@ function RulesSurface({ createFrom, target, onThrottled }) {
     // 'fixtures' and 'throttle' have no add-rule action
   };
 
+  const shownRules = tab === 'rules' ? ruleSets : tab === 'mapremote' ? mapRemote : tab === 'maplocal' ? mapLocal : access;
+
   // Export: download the current tab's rules as JSON
   const exportRules = () => {
-    const data = tab === 'rules' ? ruleSets : tab === 'mapremote' ? mapRemote : tab === 'maplocal' ? mapLocal : access;
     const filename = `oproxy-${tab}-${new Date().toISOString().slice(0, 10)}.json`;
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(shownRules, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename; a.click();
   };
 
-  // Import: upload JSON and POST each rule
+  // Import: upload JSON and POST each rule that is not here yet
   const importRules = async () => {
     const input = document.createElement('input'); input.type = 'file'; input.accept = '.json';
     input.onchange = async (e) => {
@@ -1512,12 +1515,19 @@ function RulesSurface({ createFrom, target, onThrottled }) {
         const data = JSON.parse(await file.text());
         const arr = Array.isArray(data) ? data : [data];
         const endpoint = tab === 'rules' ? '/admin/rule-sets' : tab === 'mapremote' ? '/admin/map-remote-rules' : tab === 'maplocal' ? '/admin/map-local-rules' : '/admin/access-rules';
+        const withoutId = rule => JSON.stringify({ ...rule, id: '' });
+        // The page may show rules that someone else has deleted meanwhile.
+        const current = await fetchJson(endpoint, null);
+        if (!current) return;
+        const present = new Set(current.map(withoutId));
+        const missing = arr.filter(rule => !present.has(withoutId(rule)));
+        const known = arr.length - missing.length;
         let ok = 0;
-        for (const rule of arr) {
+        for (const rule of missing) {
           try { await sendJson(endpoint, 'POST', { ...rule, id: '' }); ok++; }
           catch (err) { notifyError(`Failed to import "${rule.name || '?'}": ${err.message || err}`); }
         }
-        notifyOk(`Imported ${ok} rule${ok === 1 ? '' : 's'}`);
+        notifyOk(`Imported ${plural(ok, 'rule')}${known ? `, left out ${known} already here` : ''}`);
         await load();
       } catch (err) { notifyError(`Invalid JSON: ${err.message}`); }
     };
@@ -1669,7 +1679,7 @@ function BreakpointModal({ rule, onClose, onSave }) {
   );
 }
 
-function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
+function BreakpointsSurface({ createFrom }) {
   const [bps, setBps] = React.useState(BP_INITIAL);
   const [pending, setPending] = React.useState([]);
   const [diagnostics, setDiagnostics] = React.useState([]);
@@ -1734,7 +1744,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
   };
   const deleteBreakpoint = async (_i, row) => {
     if (!await confirmAction('Delete this breakpoint?', 'Delete', 'danger')) return;
-    await fetch(`/admin/breakpoints/${encodeURIComponent(row.raw.id)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
+    await sendJson(`/admin/breakpoints/${encodeURIComponent(row.raw.id)}`, 'DELETE').catch(e => notifyError(e.message || e));
     await load();
   };
   const toggleBreakpoint = async (_i, enabled) => {

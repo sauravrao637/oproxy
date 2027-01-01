@@ -51,6 +51,8 @@ struct Handshake {
     context: TransportContext,
     session_id: String,
     request: RequestContext,
+    /// The client sent a path without saying which server it is for.
+    is_bare: bool,
     recorded: bool,
     started_at: Instant,
 }
@@ -97,6 +99,7 @@ impl Handshake {
             context,
             session_id,
             request,
+            is_bare: tunnel_origin.is_none() && req.uri().authority().is_none(),
             recorded,
             started_at: Instant::now(),
         }
@@ -162,7 +165,10 @@ impl Handshake {
 
     async fn connect(&self) -> Result<(UpstreamWebSocket, HeaderMap), Box<Response<Body>>> {
         let RequestContext { uri, headers, .. } = &self.request;
-        let opening = self.context.engine.open_websocket(uri, headers);
+        let opening = self
+            .context
+            .engine
+            .open_websocket(uri, headers, self.is_bare);
         // The HTTP client does both in one step.
         let limits = (self.context.connect_timeout).zip(self.context.handshake_timeout);
         match within(limits.map(|(connect, reply)| connect + reply), opening).await {

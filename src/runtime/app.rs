@@ -28,8 +28,8 @@ struct BoundListeners {
 /// Runs oproxy until it is told to stop.
 pub async fn run() -> Result<(), StartupError> {
     crate::transport::tls::install_default_crypto_provider();
-    let (config, config_info, config_warnings) = crate::config::Config::load_with_diagnostics();
-    let _logging_guard = super::logging::setup_logging(&config);
+    let (config, config_info, config_warnings) = crate::config::Config::load_with_diagnostics()?;
+    let _logging_guard = super::logging::setup_logging(&config)?;
 
     // Config-phase diagnostics are buffered by `load_with_diagnostics()` because
     // no tracing subscriber exists yet at that point; flush them now that

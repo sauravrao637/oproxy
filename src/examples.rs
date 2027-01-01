@@ -121,7 +121,7 @@ async fn seed_map_local(storage_path: &Path) {
          \"{EXAMPLE_HEADER}\",\n  \"value\": \"{EXAMPLE_VALUE}\"\n}}\n",
     );
     if !fixture.exists()
-        && let Err(e) = tokio::fs::write(&fixture, body).await
+        && let Err(e) = storage::write_atomic(&fixture, body).await
     {
         tracing::warn!(error = %e, "Could not write Map Local example fixture");
     }

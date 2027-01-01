@@ -1,5 +1,6 @@
 // @ts-check
 const http = require('node:http');
+const fs = require('node:fs');
 const { test, expect } = require('@playwright/test');
 const { gotoRail, withServer } = require('./helpers');
 
@@ -113,6 +114,70 @@ test.describe('Rules page', () => {
     await expect(page.getByText('e.g. matches: /api/123')).toBeVisible();
     await path.fill('(?x) ^/api');
     await expect(page.getByText(/matches/)).toBeHidden();
+  });
+
+  test('rules that are here already are not imported twice', async ({ page, request }) => {
+    const rule = { name: 'Here', enabled: true, action: 'block', location: { host: 'a.test' } };
+    await add(request, '/admin/access-rules', rule);
+    await gotoRail(page, 'Rules');
+    await page.getByRole('button', { name: 'Access', exact: true }).click();
+    await expect(page.getByText('a.test')).toBeVisible();
+    const [download] = await Promise.all([page.waitForEvent('download'), page.getByTitle('Export rules as JSON').click()]);
+    const exported = JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
+    const rules = [...exported, { ...exported.at(-1), name: 'New' }];
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByTitle('Import rules from JSON').click()]);
+    await chooser.setFiles({ name: 'rules.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(rules)) });
+    await expect(page.getByText(`Imported 1 rule, left out ${exported.length} already here`)).toBeVisible();
+    const saved = await (await request.get('/admin/access-rules')).json();
+    created.push(`/admin/access-rules/${saved.at(-1).id}`);
+    expect(saved.map(r => r.name)).toEqual(rules.map(r => r.name));
+
+    // Someone deletes a rule that this page still shows.
+    await request.delete(`/admin/access-rules/${saved.at(-1).id}`);
+    const [again] = await Promise.all([page.waitForEvent('filechooser'), page.getByTitle('Import rules from JSON').click()]);
+    await again.setFiles({ name: 'rules.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(rules)) });
+    const restored = async () => (await (await request.get('/admin/access-rules')).json()).find(r => r.name === 'New');
+    await expect.poll(restored).toBeTruthy();
+    created.push(`/admin/access-rules/${(await restored()).id}`);
+  });
+
+  test('changes to fixtures that fail say so', async ({ page, request }) => {
+    await request.post('/admin/map-local-rules/fixtures/kept.txt', { data: 'text', headers: { 'content-type': 'text/plain' } });
+    await page.route('**/fixtures/*.txt', route => {
+      const refusal = { DELETE: 'the disk is read-only', POST: 'the disk is full' }[route.request().method()];
+      return refusal ? route.fulfill({ status: 500, json: { error: refusal } }) : route.continue();
+    });
+    await gotoRail(page, 'Rules');
+    await page.getByRole('button', { name: 'Fixtures', exact: true }).click();
+    await page.getByText('kept.txt').locator('..').getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await expect(page.getByText('the disk is read-only')).toBeVisible();
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: /Upload/ }).click()]);
+    await chooser.setFiles({ name: 'new.txt', mimeType: 'text/plain', buffer: Buffer.from('text') });
+    await expect(page.getByText('the disk is full')).toBeVisible();
+    await request.delete('/admin/map-local-rules/fixtures/kept.txt');
+  });
+
+  test('an uploaded fixture keeps every byte', async ({ page, request, baseURL }) => {
+    const image = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0xff, 0xfe, 0x80]);
+    await gotoRail(page, 'Rules');
+    await page.getByRole('button', { name: 'Fixtures', exact: true }).click();
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: /Upload/ }).click()]);
+    await chooser.setFiles({ name: 'bytes.png', mimeType: 'image/png', buffer: image });
+    await expect(page.getByText('bytes.png')).toBeVisible();
+    created.push('/admin/map-local-rules/fixtures/bytes.png');
+    await add(request, '/admin/map-local-rules', {
+      name: 'Image', location: { host: 'image.test', mode: 'glob' }, file_path: 'bytes.png',
+    });
+    expect(await viaProxy(baseURL || '', 'http://image.test/')).toEqual(image);
+
+    await page.goto('/');
+    await gotoRail(page, 'Rules');
+    await page.locator('.surface-tabs .tab', { hasText: 'Map Local' }).click();
+    await page.locator('.rule-row', { hasText: 'Image' }).getByRole('button', { name: 'edit', exact: true }).click();
+    await page.getByRole('button', { name: 'paste', exact: true }).click();
+    await expect(page.getByText('is not text, so it can only be replaced by an upload')).toBeVisible();
+    await expect(page.getByText('Paste content below')).toHaveCount(0);
   });
 
   test('a late failure of one page does not show on the next', async ({ page }) => {

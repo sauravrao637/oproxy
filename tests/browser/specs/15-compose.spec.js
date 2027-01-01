@@ -135,6 +135,16 @@ test.describe('Compose', () => {
     await expect(page.locator('.cmp-url')).toHaveValue('https://one.example.com/changed');
   });
 
+  test('a body from a file is a change to save', async ({ page }) => {
+    await saveNew(page, 'https://one.example.com/');
+    await page.getByLabel('Request method').selectOption('POST');
+    await button(page, 'Save').click();
+    await expect(button(page, 'Save')).toBeDisabled();
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, 'From file').click()]);
+    await chooser.setFiles({ name: 'a.bin', mimeType: '', buffer: Buffer.from([0, 255]) });
+    await expect(button(page, 'Save')).toBeEnabled();
+  });
+
   test('requests with the same name stay apart', async ({ page }) => {
     await saveNew(page, 'https://one.example.com/', 'same');
     await saveNew(page, 'https://two.example.com/', 'same');

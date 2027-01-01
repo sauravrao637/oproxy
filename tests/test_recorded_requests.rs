@@ -2,11 +2,16 @@
 
 #[path = "common/application.rs"]
 mod application;
+#[path = "common/raw_http.rs"]
+#[allow(dead_code, reason = "this test needs only some of it")]
+mod raw_http;
 
 use application::Application;
+use raw_http::{Framing, Message};
 use reqwest::{Client, Method, Proxy, StatusCode};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::io::{AsyncWriteExt, BufReader};
 
 const TOKEN: &str = "a-token-for-tests-of-oproxy-0123456789";
 
@@ -112,6 +117,14 @@ async fn private_addresses_can_be_allowed_while_it_runs() {
     let (_, answer) = admin(&app, Method::POST, "/admin/config/reload", json!({})).await;
     assert_eq!(answer["allow_private_admin_egress"], true);
 
+    std::fs::write(directory.join("config.json"), "port: many").unwrap();
+    let (status, answer) = admin(&app, Method::POST, "/admin/config/reload", json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        answer["error"].as_str().unwrap().contains("config.json"),
+        "{answer}"
+    );
+
     allow(&app, false).await;
     assert_eq!(send(&app).await.0, StatusCode::FORBIDDEN);
 
@@ -186,6 +199,11 @@ async fn a_dropped_reply_of_a_rule_ends_its_session() {
             let (_, held) = admin(&app, Method::GET, pending, Value::Null).await;
             if let Some(id) = held[0]["id"].as_str() {
                 let path = format!("{pending}/{id}/resolve");
+                // None of these may let it go on unchanged.
+                for unclear in [json!({"action": "abort"}), json!({"action": "modify"})] {
+                    let (status, _) = admin(&app, Method::POST, &path, unclear).await;
+                    assert_eq!(status, 422);
+                }
                 let (status, answer) =
                     admin(&app, Method::POST, &path, json!({"action": "drop"})).await;
                 assert!(status.is_success(), "{answer}");
@@ -223,6 +241,53 @@ async fn the_web_ui_has_a_certificate_for_its_address() {
         let answer = client.get(&url).send().await;
         assert!(answer.is_ok(), "{url}: {answer:?}");
     }
+    drop(app);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+/// Calls report their result after the body, so it is part of what the server said.
+#[tokio::test]
+async fn trailers_are_part_of_a_session() {
+    let (app, directory) = Application::with_settings(json!({})).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = BufReader::new(stream);
+            Message::read(&mut stream, |_| false).await;
+            let header = |name: &str, value: &str| (name.to_string(), value.as_bytes().to_vec());
+            let reply = Message {
+                start: "HTTP/1.1 200 OK".into(),
+                headers: vec![header("trailer", "x-checksum")],
+                body: b"body".to_vec(),
+                trailers: vec![header("x-checksum", "abc")],
+            };
+            let _ = stream.write_all(&reply.encode(Framing::Chunked(4))).await;
+        }
+    });
+    let client = client_of(&app);
+    let send = async || {
+        client
+            .get(format!("http://{origin}/"))
+            .send()
+            .await
+            .unwrap()
+    };
+    send().await.bytes().await.unwrap();
+    // A rule for the body makes oproxy wait for all of the reply.
+    let rule = json!({
+        "name": "change", "applies_to": "response", "location": {"host": "*", "mode": "glob"},
+        "actions": [{"type": "replace_body", "pattern": "body", "replacement": "text"}],
+    });
+    let (status, answer) = admin(&app, Method::POST, "/admin/rule-sets", rule).await;
+    assert!(status.is_success(), "{answer}");
+    assert_eq!(send().await.text().await.unwrap(), "text");
+
+    for session in app.finished_sessions(2).await {
+        let trailers = &session["response"]["trailers"];
+        assert_eq!(trailers["x-checksum"], "abc", "{session:#}");
+    }
+
     drop(app);
     let _ = std::fs::remove_dir_all(directory);
 }

@@ -35,10 +35,17 @@ function curlCommand({ kind, method, url, headers, body, bodyEncoding }) {
   return [...parts, shellQuote(url)].join(' ');
 }
 
-/** websocat makes the handshake itself, and wants the address before the headers. */
-function websocatCommand({ url, headers }) {
+/**
+ * websocat makes the handshake itself, and wants the address before the headers. It
+ * sends each line that it reads as a text message, so others cannot be given to it.
+ */
+function websocatCommand({ url, headers, frames = [] }) {
   const own = headers.filter(([name]) => !/^sec-websocket-(key|version|extensions|accept)$/i.test(name));
-  return ['websocat', shellQuote(url), ...headerOptions(own)].join(' ');
+  const command = [shellQuote(url), ...headerOptions(own)].join(' ');
+  const isLine = ({ opcode, payload }) => opcode === 'text' && !/[\r\n]/.test(payload);
+  if (!frames.length || !frames.every(isLine)) return `websocat ${command}`;
+  const lines = frames.map(({ payload }) => shellQuote(payload)).join(' ');
+  return `printf '%s\\n' ${lines} | websocat --no-close ${command}`;
 }
 
 function copyText(text) {

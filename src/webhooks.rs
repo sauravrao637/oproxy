@@ -7,10 +7,13 @@ use std::time::Duration;
 use tokio::sync::{RwLock, broadcast};
 use tracing::{info, warn};
 
+use crate::core::engine::{ProxyEngine, explain};
 use crate::session::{SessionChange, SessionChangeKind, SessionManager};
 
 type HmacSha256 = Hmac<Sha256>;
 const WEBHOOK_ATTEMPTS: u32 = 3;
+/// How long a receiver may take to answer.
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 const WEBHOOK_RETRY_BASE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -92,28 +95,26 @@ fn hmac_sha256_hex(key: &str, data: &str) -> String {
 
 pub struct WebhookDispatcher {
     configs: SharedWebhooks,
-    client: reqwest::Client,
+    engine: Arc<ProxyEngine>,
     egress_policy: crate::security::AdminEgressPolicy,
 }
 
 impl WebhookDispatcher {
     pub fn new(
         configs: SharedWebhooks,
+        engine: Arc<ProxyEngine>,
         egress_policy: crate::security::AdminEgressPolicy,
-    ) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             configs,
-            client,
+            engine,
             egress_policy,
-        })
+        }
     }
 
     pub fn spawn(self, mut change_rx: broadcast::Receiver<SessionChange>, sm: Arc<SessionManager>) {
         let configs = self.configs.clone();
-        let client = self.client.clone();
+        let engine = self.engine.clone();
         let egress_policy = self.egress_policy;
         tokio::spawn(async move {
             loop {
@@ -152,14 +153,15 @@ impl WebhookDispatcher {
                                 .secret
                                 .as_deref()
                                 .map(|s| hmac_sha256_hex(s, &payload_str));
-                            let c = client.clone();
+                            // It changes with the upstream proxy.
+                            let client = engine.http_client().await;
                             let id = hook.id.clone();
                             let configs = configs.clone();
                             let policy = egress_policy.clone();
                             tokio::spawn(async move {
+                                let sig = sig.as_deref();
                                 let outcome =
-                                    fire_webhook(&c, &policy, &url, &payload_str, sig.as_deref())
-                                        .await;
+                                    fire_webhook(&client, &policy, &url, &payload_str, sig).await;
                                 let mut hooks = configs.write().await;
                                 if let Some(hook) = hooks.iter_mut().find(|hook| hook.id == id) {
                                     let at = Utc::now();
@@ -177,7 +179,7 @@ impl WebhookDispatcher {
 }
 
 async fn fire_webhook(
-    client: &reqwest::Client,
+    (client, next): &(reqwest::Client, &str),
     policy: &crate::security::AdminEgressPolicy,
     url: &str,
     payload: &str,
@@ -197,14 +199,7 @@ async fn fire_webhook(
             }
             Err(error) if attempt == WEBHOOK_ATTEMPTS => {
                 warn!("webhook {url} failed after {WEBHOOK_ATTEMPTS} attempts: {error}");
-                let reason = if error.is_timeout() {
-                    "it did not answer in time"
-                } else if error.is_connect() {
-                    "it could not be reached"
-                } else {
-                    "the call broke off"
-                };
-                return DeliveryOutcome::Error(reason.into());
+                return DeliveryOutcome::Error(explain(&error, next));
             }
             Err(_) => tokio::time::sleep(WEBHOOK_RETRY_BASE * (1 << attempt)).await,
         }
@@ -226,7 +221,10 @@ async fn send_webhook(
     payload: &str,
     signature: Option<&str>,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    let mut request = client.post(url).header("content-type", "application/json");
+    let mut request = client
+        .post(url)
+        .timeout(WEBHOOK_TIMEOUT)
+        .header("content-type", "application/json");
     if let Some(signature) = signature {
         request = request.header("x-oproxy-signature", signature);
     }
@@ -281,13 +279,13 @@ mod tests {
             }))
             .unwrap()
         };
-        let client = reqwest::Client::new();
+        let client = (reqwest::Client::new(), "upstream server");
         let policy = crate::security::AdminEgressPolicy::new(false, false);
         let outcome = fire_webhook(&client, &policy, "http://127.0.0.1:1/", "{}", None).await;
-        assert_eq!(
-            outcome,
-            DeliveryOutcome::Error("it could not be reached".into())
-        );
+        let DeliveryOutcome::Error(reason) = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(reason.contains("refused the connection"), "{reason}");
 
         let mut hook = new_hook("http://a.test/");
         assert!(hook.last_delivery.is_none(), "clients cannot set it");
@@ -296,7 +294,7 @@ mod tests {
         hook.change_to(new_hook("http://b.test/"));
         assert_eq!(hook.url, "http://b.test/");
         let shown = serde_json::to_value(&hook).unwrap();
-        assert_eq!(shown["last_delivery"]["error"], "it could not be reached");
+        assert!(shown["last_delivery"]["error"].is_string());
     }
 
     #[test]
@@ -330,7 +328,7 @@ mod tests {
             policy.allow_private_targets(false);
             listener.accept().await
         };
-        let client = reqwest::Client::new();
+        let client = (reqwest::Client::new(), "upstream server");
         let outcome = tokio::select! {
             outcome = fire_webhook(&client, &policy, &url, "{}", None) => outcome,
             _ = refuse => panic!("it was called again"),
@@ -372,8 +370,8 @@ mod tests {
         ]));
         let policy = crate::security::AdminEgressPolicy::new(false, false);
         let sessions = Arc::new(SessionManager::new(10));
-        WebhookDispatcher::new(hooks.clone(), policy)
-            .unwrap()
+        let engine = Arc::new(ProxyEngine::new(Default::default()));
+        WebhookDispatcher::new(hooks.clone(), engine, policy)
             .spawn(sessions.subscribe(), sessions.clone());
 
         sessions.record_request("a".into(), Default::default());

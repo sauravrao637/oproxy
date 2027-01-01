@@ -315,6 +315,7 @@ function OverviewTab({ s, raw }) {
 function HeadersTab({ s, raw, view }) {
   const reqHeaders = raw ? (s.reqHeadersRaw || s.reqHeaders) : s.reqHeaders;
   const resHeaders = raw ? (s.resHeadersRaw || s.resHeaders) : s.resHeaders;
+  const resTrailers = raw ? s.resTrailersRaw : s.resTrailers;
   return (
     <>
       <div className="section">
@@ -325,6 +326,12 @@ function HeadersTab({ s, raw, view }) {
         <h4>Response Headers <span className="meta">{plural(headerEntries(resHeaders).length, 'entry', 'entries')}{view && ` · ${view}`}</span></h4>
         <div className="sec-body"><HeaderList obj={resHeaders} /></div>
       </div>
+      {headerEntries(resTrailers).length > 0 && (
+        <div className="section">
+          <h4>Response Trailers <span className="meta">{plural(headerEntries(resTrailers).length, 'entry', 'entries')}{view && ` · ${view}`}</span></h4>
+          <div className="sec-body"><HeaderList obj={resTrailers} /></div>
+        </div>
+      )}
     </>
   );
 }
@@ -684,7 +691,7 @@ function hidesAnything(s) {
   if (s.reqBodyEncoding || s.resBodyEncoding || frames.some(f => f.payload_text == null)) return true;
   const hides = (text) => (text || '').includes(REDACTED);
   return [s.shownUrl, s.reqBody, s.resBody].some(hides)
-    || [s.reqHeaders, s.resHeaders, redactJsonValue(s.inspector), redactJsonValue(s.flow)]
+    || [s.reqHeaders, s.resHeaders, s.resTrailers, redactJsonValue(s.inspector), redactJsonValue(s.flow)]
       .some(part => hides(JSON.stringify(part)))
     || frames.some(f => hides(redactBodyText(f.payload_text)));
 }
@@ -856,7 +863,7 @@ function SnippetMenu({ secrets, onCopy }) {
   );
 }
 
-function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onReplay, onOpenInCompose }) {
+function DetailPanel({ session: s, onClose, onCopyAs, onReplay, onOpenInCompose }) {
   const [tab, setTab] = React.useState('overview');
   const [rawView, setRawView] = React.useState(false);
   const redactable = React.useMemo(() => !!s && hidesAnything(s), [s]);
@@ -894,7 +901,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onRepla
   const wsFrames = s.wsFrames || [];
   const tabs = [
     { key: 'overview',  label: 'Overview' },
-    { key: 'headers',   label: 'Headers',   count: headerEntries(s.reqHeaders).length + headerEntries(s.resHeaders).length },
+    { key: 'headers',   label: 'Headers',   count: [s.reqHeaders, s.resHeaders, s.resTrailers].flatMap(h => headerEntries(h)).length },
     { key: 'request',   label: 'Request',   count: s.reqBody || s.reqBodyEncoding ? 1 : null },
     { key: 'response',  label: 'Response',  count: s.resBody || s.resBodyEncoding ? 1 : null },
     { key: 'timing',    label: 'Timing' },
