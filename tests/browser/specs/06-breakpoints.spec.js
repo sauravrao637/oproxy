@@ -33,8 +33,13 @@ function proxyGet(baseURL, targetUrl) {
   });
 }
 
-async function withServer(run) {
-  const server = http.createServer((_req, res) => res.end('ok'));
+async function withServer(run, received = []) {
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    received.push(body);
+    res.end('ok');
+  });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     await run(server.address().port);
@@ -69,7 +74,7 @@ test.describe('Breakpoints', () => {
     await gotoRail(page, 'Breakpoints');
     await page.getByRole('button', { name: /Add breakpoint/ }).click();
     await page.getByPlaceholder('example.com').fill('ui-break.example.com');
-    await page.getByRole('button', { name: 'Save' }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(page.getByText('ui-break.example.com')).toBeVisible();
 
     const rules = await (await request.get('/admin/breakpoints')).json();
@@ -154,15 +159,75 @@ test.describe('Breakpoints', () => {
     await dialog.getByPlaceholder('api.example.com').fill('ui-frame-break.example.com');
     await page.getByRole('button', { name: 'Save', exact: true }).click();
 
-    const rules = await (await request.get('/admin/breakpoints')).json();
-    const saved = rules.find(r => r.location?.host === 'ui-frame-break.example.com');
-    expect(saved).toBeTruthy();
+    let saved;
+    await expect.poll(async () => {
+      const rules = await (await request.get('/admin/breakpoints')).json();
+      saved = rules.find(r => r.location?.host === 'ui-frame-break.example.com');
+      return saved;
+    }).toBeTruthy();
     expect(saved.tier).toBe('frame');
     expect(saved.location).toMatchObject({
       wire_protocol: 'websocket',
       body_mode: 'frames',
     });
     expect(saved.location.methods || []).not.toContain('WS');
+  });
+
+  test('the list says which requests a breakpoint stops', async ({ page, request }) => {
+    await request.post('/admin/breakpoints', {
+      data: { id: '', location: location({ path: '/only-here' }), bp_type: 'Request', enabled: true },
+    });
+    await gotoRail(page, 'Breakpoints');
+    const row = page.locator('.rule-row', { hasText: '/only-here' });
+    await expect(row.locator('.rule-pattern')).toHaveText('/only-here');
+    await expect(row).not.toContainText('all requests');
+    const left = cell => cell.evaluate(el => el.getBoundingClientRect().left);
+    expect(await left(page.locator('.rule-head-rich > div').nth(2))).toBeCloseTo(await left(row.locator('.col-action-rich')), 0);
+  });
+
+  test('an edited request is sent and listed as edited', async ({ page, request }) => {
+    const received = [];
+    await withServer(async port => {
+      await request.delete('/admin/sessions');
+      await request.post('/admin/breakpoints', {
+        data: { id: '', location: location({ path: '/checkout' }), bp_type: 'Request', enabled: true },
+      });
+      await gotoRail(page, 'Breakpoints');
+      const reply = request.post('/admin/forward', {
+        data: { method: 'POST', url: `http://127.0.0.1:${port}/checkout`, headers: {}, body: '{"qty":9}' },
+      });
+      await page.locator('.qrow', { hasText: '/checkout' }).click();
+      await page.getByPlaceholder('(empty body)').fill('{"qty":3}');
+      await page.getByRole('button', { name: 'Modify & Resume' }).click();
+      expect((await reply).ok()).toBe(true);
+      expect(received).toEqual(['{"qty":3}']);
+
+      await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+      await page.locator('tbody tr', { hasText: '/checkout' }).click();
+      await page.locator('.detail-tabs button', { hasText: 'Request' }).click();
+      await expect(page.locator('.detail-panel')).toContainText('"qty": 3');
+      await request.delete('/admin/sessions');
+    }, received);
+  });
+
+  test('Resume in the list sends what was edited', async ({ page, request }) => {
+    const received = [];
+    await withServer(async port => {
+      await request.post('/admin/breakpoints', {
+        data: { id: '', location: location({ path: '/resume' }), bp_type: 'Request', enabled: true },
+      });
+      await gotoRail(page, 'Breakpoints');
+      const reply = request.post('/admin/forward', {
+        data: { method: 'POST', url: `http://127.0.0.1:${port}/resume`, headers: {}, body: 'old' },
+      });
+      const held = page.locator('.qrow', { hasText: '/resume' });
+      await expect(held.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
+      await held.click();
+      await page.getByPlaceholder('(empty body)').fill('new');
+      await held.getByRole('button', { name: 'Resume with changes' }).click();
+      expect((await reply).ok()).toBe(true);
+      expect(received).toEqual(['new']);
+    }, received);
   });
 
   test('Disable all turns off rules and releases held requests', async ({ page, request, baseURL }) => {

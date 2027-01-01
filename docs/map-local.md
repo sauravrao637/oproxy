@@ -7,7 +7,7 @@ Map Local lets you serve static mock response files instead of forwarding reques
 A Map Local rule matches incoming requests (by host, path, method, etc.) and serves a file or directory from disk instead of forwarding the request upstream.
 
 **File mode:** Returns the file contents verbatim.
-**Directory mode:** Appends the request path to the directory and serves the matching file.
+**Directory mode:** Appends the whole request path to the directory and serves that file.
 
 ## Easiest path: upload or paste a fixture (no paths, no restart)
 
@@ -83,12 +83,14 @@ Example:
 - Result: `GET /ping` → returns contents of `health/ok.json`
 
 ### Directory Mode
-If "Local path" points to a directory, the request path is appended to find the file.
+If "Local path" points to a directory, the whole request path is appended to find the file,
+including the part that the rule matches. The directory therefore stands for the root of the
+site: use `.` for the base path itself.
 
 Example:
 - Rule: matches `api.example.com/api/*`
-- Local path: `api` (resolves to `/mock-responses/api`)
-- Request: `GET /api/users` → serves `/mock-responses/api/users` (no extension — fails)
+- Local path: `.` (resolves to `/mock-responses`)
+- Request: `GET /api/users` → looks for `/mock-responses/api/users` (no such file: 502)
 - Request: `GET /api/users.json` → serves `/mock-responses/api/users.json` (succeeds)
 
 **Path traversal is blocked**: If a request tries `/../../../etc/passwd`, the middleware ensures the resolved file stays within the base directory.
@@ -108,9 +110,13 @@ Example error:
 ```
 
 ### At Request Time
-If a file becomes unavailable (e.g., volume unmounted):
+If there is no file to serve, because the path has none in the directory or the file became
+unavailable (e.g., volume unmounted):
 - **Status**: 502 Bad Gateway
 - **Body**: Error message indicating the path is inaccessible
+
+The request does not go to the real server, and later Map Local rules are not tried. Narrow the
+rule's path if some requests should go through.
 
 This helps you catch missing files quickly during development.
 
@@ -157,13 +163,13 @@ mock-responses/
 │   ├── users/1.json      # GET /api/users/1
 │   └── posts.json        # GET /api/posts
 └── errors/
-    ├── 404.html          # Rewrite rule: 404 status
-    └── 500.html          # Rewrite rule: 500 status
+    ├── 404.html          # GET /errors/404.html, with a rewrite rule for the status
+    └── 500.html          # GET /errors/500.html, with a rewrite rule for the status
 ```
 
 Rules:
-- **Host**: `api.myapp.local` | **Path**: `/api/*` | **Local path**: `api`
-- **Host**: `api.myapp.local` | **Path**: `/error/*` | **Local path**: `errors`
+- **Host**: `api.myapp.local` | **Path**: `/api/*` | **Local path**: `.`
+- **Host**: `api.myapp.local` | **Path**: `/errors/*` | **Local path**: `.`
 
 ### Single File Override
 
@@ -188,6 +194,7 @@ Combine with a **Rewrite Rule** to set status `504` or `408`.
 - Check volume mounts in Docker if containerized
 
 **502 Bad Gateway at runtime:**
+- The directory has no file at the request's full path; the body names both
 - Volume may have become unmounted; restart the container
 - Base path may have changed; re-save the rule to verify
 

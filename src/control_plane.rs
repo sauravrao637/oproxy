@@ -25,10 +25,12 @@ mod forward;
 mod login;
 mod metrics;
 mod policy;
+mod saved_sessions;
 mod sessions;
 mod settings;
 mod storage_paths;
 mod update;
+mod validate;
 mod webhooks;
 mod workspace;
 
@@ -49,7 +51,8 @@ use breakpoints::{
 };
 use extensions::{
     create_mock_rule, create_script, delete_mock_rule, delete_script, list_mock_rules,
-    list_plugins, list_scripts, reset_mock_rule, start_playback, update_mock_rule, update_script,
+    list_plugins, list_scripts, reset_mock_rule, script_output, start_playback, update_mock_rule,
+    update_script,
 };
 use forward::{forward_request, forward_websocket};
 use login::{get_login, post_login};
@@ -65,10 +68,11 @@ use policy::{
     update_map_remote_rule, update_rule_set, update_throttling, upload_map_local_fixture,
     upsert_dns,
 };
+use saved_sessions::{delete_saved_sessions, list_saved_sessions, load_sessions, save_sessions};
 use sessions::{
     annotate_session, clear_sessions, diff_sessions, export_har, export_session, get_session,
     get_session_timing, get_ws_frames, import_curl, import_har, import_sessions, list_connections,
-    list_sessions, load_sessions, protocol_metrics, save_sessions, sessions_stream,
+    list_sessions, protocol_metrics, sessions_stream,
 };
 use settings::{
     get_ca_cert, get_ca_qr, get_config, get_socks5_status, get_upstream_proxy, reload_config,
@@ -85,7 +89,6 @@ use workspace::{execute_workspace_action, get_workspace, patch_workspace};
 pub fn control_plane_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
-        .route("/login", get(get_login).post(post_login))
         .route("/health", get(health))
         .merge(session_routes())
         .merge(asset_routes())
@@ -94,6 +97,10 @@ pub fn control_plane_router(state: Arc<AppState>) -> Router {
         .merge(extension_routes())
         .merge(settings_routes())
         .fallback(proxy_fallback)
+        // Imports, fixtures and composed requests can be as large as traffic is.
+        // The login form is open to anyone, so it keeps the default limit.
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .route("/login", get(get_login).post(post_login))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_layer,
@@ -253,6 +260,7 @@ fn extension_routes() -> Router<Arc<AppState>> {
             axum::routing::post(reset_mock_rule),
         )
         .route("/admin/scripts", get(list_scripts).post(create_script))
+        .route("/admin/scripts/{id}/output", get(script_output))
         .route(
             "/admin/scripts/{id}",
             axum::routing::put(update_script).delete(delete_script),
@@ -278,6 +286,11 @@ fn session_routes() -> Router<Arc<AppState>> {
         .route("/admin/sessions", get(list_sessions).delete(clear_sessions))
         .route("/admin/sessions/save", axum::routing::post(save_sessions))
         .route("/admin/sessions/load", axum::routing::post(load_sessions))
+        .route("/admin/sessions/saved", get(list_saved_sessions))
+        .route(
+            "/admin/sessions/saved/{name}",
+            axum::routing::delete(delete_saved_sessions),
+        )
         .route(
             "/admin/sessions/import",
             axum::routing::post(import_sessions),
@@ -352,6 +365,7 @@ async fn get_network_info(State(state): State<Arc<AppState>>) -> impl IntoRespon
         "ca_url": ca_url,
         "ca_local_url": format!("http://127.0.0.1:{port}/admin/ca"),
         "lan_ip_available": lan_ip_available,
+        "lan_listening": !crate::runtime::app::is_loopback_host(&state.config.bind_host),
         "mitm_enabled": state.proxy_engine.mitm_enabled,
     }))
 }

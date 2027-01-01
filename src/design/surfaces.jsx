@@ -1,10 +1,40 @@
 import React from 'react';
-const { Icon } = window;
+const { Icon, headerEntries, headersFromEntries } = window;
 /* Surfaces — Rules / Breakpoints / Inspectors / Root CA
    Activated via the left rail; each renders inside <main> instead of the
    sessions list/detail split. */
 
 // ─── small primitives ──────────────────────────────────────────────────
+/** Returns a function that shows what `load` answers, unless a later call already did. */
+function inOrder(load, show) {
+  let started = 0;
+  let shown = 0;
+  return async () => {
+    const call = started += 1;
+    const answer = await load();
+    if (call < shown) return;
+    shown = call;
+    show(answer);
+  };
+}
+
+/** Calls `refresh` soon after sessions change. Returns what ends that. */
+function onSessionChanges(refresh) {
+  let es, refreshTimer, reconnectTimer;
+  const refreshSoon = () => {
+    refreshTimer ??= setTimeout(() => { refreshTimer = null; refresh(); }, 120);
+  };
+  const connect = () => {
+    es = new EventSource('/api/sessions/stream');
+    // Something may have changed between the first load and the stream opening.
+    es.onopen = refreshSoon;
+    es.onmessage = refreshSoon;
+    es.onerror = () => { es.close(); clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 3000); };
+  };
+  connect();
+  return () => { clearTimeout(refreshTimer); clearTimeout(reconnectTimer); es.close(); };
+}
+
 function Toggle({ on, onChange, label = 'Toggle' }) {
   return <button className={'toggle' + (on ? ' on' : '')} onClick={() => onChange && onChange(!on)} aria-pressed={on} aria-label={label} />;
 }
@@ -15,15 +45,39 @@ function redirectToLogin() {
   window.location.href = `/login?next=${next}`;
 }
 
+/** Why oproxy did not answer the last requests for these addresses. */
+const unanswered = new Map();
+const unansweredListeners = new Set();
+let unansweredReason = null;
+
+/** Counts the pages that were opened, to tell late answers to an earlier one. */
+let openedPages = 0;
+
+function noteAnswer(url, error) {
+  if (error) unanswered.set(url, error);
+  else unanswered.delete(url);
+  unansweredReason = [...unanswered.values()][0] || null;
+  unansweredListeners.forEach(notify => notify());
+}
+
+const useUnanswered = () => React.useSyncExternalStore(
+  notify => { unansweredListeners.add(notify); return () => unansweredListeners.delete(notify); },
+  () => unansweredReason,
+);
+
 async function fetchJson(url, fallback) {
+  const page = openedPages;
   try {
     // no-store: admin JSON has no Cache-Control, so without this the browser may
     // serve a stale cached response on the refetch right after a save/delete.
     const res = await fetch(url, { cache: 'no-store' });
     if (res.status === 401) { redirectToLogin(); return fallback; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch {
+    const data = await res.json();
+    noteAnswer(url);
+    return data;
+  } catch (error) {
+    if (page === openedPages) noteAnswer(url, error.message || String(error));
     return fallback;
   }
 }
@@ -35,8 +89,14 @@ async function sendJson(url, method, body) {
     body: body == null ? undefined : JSON.stringify(body),
   });
   if (res.status === 401) { redirectToLogin(); return res; }
-  if (!res.ok) throw new Error(await res.text().catch(() => `HTTP ${res.status}`));
+  if (!res.ok) throw new Error(await errorText(res));
   return res;
+}
+
+/** Most endpoints answer `{"error": "…"}`, some plain text. */
+async function errorText(res) {
+  const text = await res.text().catch(() => '');
+  try { return JSON.parse(text).error || text; } catch { return text || `HTTP ${res.status}`; }
 }
 
 function notifyError(message) {
@@ -55,115 +115,150 @@ function notifyOk(message) {
   setTimeout(() => el.remove(), 3000);
 }
 
-function ask(label, value = '') {
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+/** Tab moves around inside a dialog, never to the page behind it. */
+function keepFocusInside(dialog, event) {
+  if (event.key !== 'Tab') return;
+  const items = [...dialog.querySelectorAll('a[href], button, input, select, textarea, summary')]
+    .filter(item => !item.disabled && item.getClientRects().length > 0);
+  const edge = event.shiftKey ? items[0] : items.at(-1);
+  const atEdge = document.activeElement === edge || (event.shiftKey && document.activeElement === dialog);
+  if (!atEdge) return;
+  event.preventDefault();
+  (event.shiftKey ? items.at(-1) : items[0])?.focus();
+}
+
+/** Leaves out calls while an earlier one runs, as a double click makes them. */
+function oneAtATime(action) {
+  let running = false;
+  return async (...args) => {
+    if (running) return;
+    running = true;
+    try { await action(...args); } finally { running = false; }
+  };
+}
+
+/**
+ * Shows a form over the page. Resolves to `read(form)` once submitted, or to
+ * `dismissed`. `fields` is HTML, so callers escape what they put in it. The form
+ * stays open when `save` fails.
+ */
+function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role = 'dialog', className = '', dismissed = null, read, save }) {
   return new Promise(resolve => {
+    const previous = document.activeElement;
     const overlay = document.createElement('div');
     overlay.className = 'ui-dialog-backdrop';
     overlay.innerHTML = `
-      <form class="ui-dialog">
-        <h3>${label}</h3>
-        <input class="cmp-input" value="${String(value || '').replace(/"/g, '&quot;')}" />
+      <form class="ui-dialog ${className}" role="${role}" aria-modal="true" aria-label="${escapeHtml(title)}">
+        <h3>${escapeHtml(title)}</h3>
+        ${fields}
         <div class="ui-dialog-actions">
           <button type="button" class="btn ghost" data-cancel>Cancel</button>
-          <button type="submit" class="btn primary">Save</button>
+          <button type="submit" class="btn ${tone}">${escapeHtml(submit)}</button>
         </div>
       </form>`;
     document.body.appendChild(overlay);
-    const input = overlay.querySelector('input');
-    const close = (result) => { overlay.remove(); resolve(result); };
-    overlay.querySelector('[data-cancel]').addEventListener('click', () => close(null));
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(null); });
-    overlay.querySelector('form').addEventListener('submit', e => { e.preventDefault(); close(input.value.trim()); });
-    input.focus(); input.select();
+    const form = overlay.querySelector('form');
+    const close = (result) => { overlay.remove(); previous?.focus?.(); resolve(result); };
+    let edited = false;
+    form.addEventListener('input', () => { edited = true; });
+    const leave = async () => { if (await mayDiscard(edited)) close(dismissed); };
+    const submitForm = oneAtATime(async () => {
+      const result = read(form);
+      try {
+        await save?.(result);
+        close(result);
+      } catch (error) { notifyError(error.message || error); }
+    });
+    form.addEventListener('submit', e => { e.preventDefault(); submitForm(); });
+    overlay.querySelector('[data-cancel]').addEventListener('click', () => close(dismissed));
+    overlay.addEventListener('click', e => { if (e.target === overlay) leave(); });
+    overlay.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') leave();
+      keepFocusInside(form, e);
+    });
+    const first = form.querySelector('input, textarea, select, [data-cancel]');
+    first.focus();
+    first.select?.();
   });
 }
 
-function formDialog(title, fields) {
-  return new Promise(resolve => {
-    const overlay = document.createElement('div');
-    overlay.className = 'ui-dialog-backdrop';
-    const fieldHtml = fields.map(f => {
-      const value = String(f.value || '').replace(/"/g, '&quot;');
-      const label = String(f.label || f.name);
-      if (f.type === 'select') {
-        const options = (f.options || []).map(opt => {
-          const selected = String(opt.value) === String(f.value || '') ? ' selected' : '';
-          return `<option value="${String(opt.value).replace(/"/g, '&quot;')}"${selected}>${String(opt.label || opt.value)}</option>`;
-        }).join('');
-        return `<label class="ui-field"><span>${label}</span><select class="cmp-input" name="${f.name}">${options}</select></label>`;
-      }
-      if (f.type === 'textarea') {
-        return `<label class="ui-field"><span>${label}</span><textarea class="cmp-input" name="${f.name}" rows="${f.rows || 4}">${String(f.value || '')}</textarea></label>`;
-      }
-      if (f.type === 'checkboxGroup') {
-        const checks = (f.options || []).map(opt => {
-          const checked = (f.value || []).includes(opt.value) ? ' checked' : '';
-          return `<label class="ui-cb-row"><input type="checkbox" name="${f.name}" value="${String(opt.value).replace(/"/g, '&quot;')}"${checked} />${String(opt.label || opt.value)}</label>`;
-        }).join('');
-        return `<div class="ui-field"><span>${label}</span><div class="ui-cb-group">${checks}</div></div>`;
-      }
-      return `<label class="ui-field"><span>${label}</span><input class="cmp-input" name="${f.name}" value="${value}" placeholder="${String(f.placeholder || '').replace(/"/g, '&quot;')}" /></label>`;
-    }).join('');
-    overlay.innerHTML = `
-      <form class="ui-dialog ui-form-dialog">
-        <h3>${title}</h3>${fieldHtml}
-        <div class="ui-dialog-actions">
-          <button type="button" class="btn ghost" data-cancel>Cancel</button>
-          <button type="submit" class="btn primary">Save</button>
-        </div>
-      </form>`;
-    document.body.appendChild(overlay);
-    const close = (result) => { overlay.remove(); resolve(result); };
-    overlay.querySelector('[data-cancel]').addEventListener('click', () => close(null));
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(null); });
-    overlay.querySelector('form').addEventListener('submit', e => {
-      e.preventDefault();
-      const data = {};
-      fields.forEach(f => {
-        if (f.type === 'checkboxGroup') {
-          data[f.name] = Array.from(overlay.querySelectorAll(`[name="${f.name}"]:checked`)).map(el => el.value);
-        } else {
-          const el = overlay.querySelector(`[name="${f.name}"]`);
-          data[f.name] = el ? el.value.trim() : '';
-        }
-      });
-      close(data);
-    });
-    const first = overlay.querySelector('input, textarea, select');
-    first?.focus(); first?.select?.();
+/** Esc and a click beside a dialog are easy to hit by mistake. */
+const mayDiscard = async (edited) => !edited || confirmAction('Discard your changes?', 'Discard', 'danger');
+
+function ask(label, value = '', save) {
+  return showForm({
+    title: label,
+    save,
+    fields: `<input class="cmp-input" aria-label="${escapeHtml(label)}" value="${escapeHtml(value)}" />`,
+    read: form => form.querySelector('input').value.trim(),
+  });
+}
+
+function formField(field) {
+  const name = escapeHtml(field.name);
+  const label = `<span>${escapeHtml(field.label || field.name)}</span>`;
+  const options = (field.options || []).map(({ value, label: text }) => ({ value: escapeHtml(value), text: escapeHtml(text || value), raw: value }));
+  switch (field.type) {
+    case 'select': {
+      const items = options.map(o => `<option value="${o.value}"${String(o.raw) === String(field.value || '') ? ' selected' : ''}>${o.text}</option>`);
+      return `<label class="ui-field">${label}<select class="cmp-input" name="${name}">${items.join('')}</select></label>`;
+    }
+    case 'textarea':
+      return `<label class="ui-field">${label}<textarea class="cmp-input" name="${name}" rows="${field.rows || 4}">\n${escapeHtml(field.value)}</textarea></label>`;
+    case 'checkboxGroup': {
+      const items = options.map(o => `<label class="ui-cb-row"><input type="checkbox" name="${name}" value="${o.value}"${(field.value || []).includes(o.raw) ? ' checked' : ''} />${o.text}</label>`);
+      return `<div class="ui-field">${label}<div class="ui-cb-group">${items.join('')}</div></div>`;
+    }
+    default:
+      return `<label class="ui-field">${label}<input class="cmp-input" type="${field.type || 'text'}" autocomplete="off" name="${name}" value="${escapeHtml(field.value)}" placeholder="${escapeHtml(field.placeholder)}" /></label>`;
+  }
+}
+
+function formDialog(title, fields, save) {
+  return showForm({
+    title,
+    save,
+    className: 'ui-form-dialog',
+    fields: fields.map(formField).join(''),
+    read: form => {
+      const data = new FormData(form);
+      return Object.fromEntries(fields.map(({ name, type }) => [
+        name, type === 'checkboxGroup' ? data.getAll(name) : String(data.get(name) ?? '').trim(),
+      ]));
+    },
   });
 }
 
 function confirmAction(message, confirmLabel = 'Confirm', tone = 'primary') {
-  return new Promise(resolve => {
-    const overlay = document.createElement('div');
-    overlay.className = 'ui-dialog-backdrop';
-    const buttonClass = tone === 'danger' ? 'btn danger' : 'btn primary';
-    overlay.innerHTML = `
-      <form class="ui-dialog">
-        <h3>${message}</h3>
-        <div class="ui-dialog-actions">
-          <button type="button" class="btn ghost" data-cancel>Cancel</button>
-          <button type="submit" class="${buttonClass}">${confirmLabel}</button>
-        </div>
-      </form>`;
-    document.body.appendChild(overlay);
-    const close = (result) => { overlay.remove(); resolve(result); };
-    overlay.querySelector('[data-cancel]').addEventListener('click', () => close(false));
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(false); });
-    overlay.querySelector('form').addEventListener('submit', e => { e.preventDefault(); close(true); });
+  return showForm({
+    title: message,
+    submit: confirmLabel,
+    tone: tone === 'danger' ? 'danger' : 'primary',
+    role: 'alertdialog',
+    dismissed: false,
+    read: () => true,
   });
 }
 
-Object.assign(window, { Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, LocationEditor, applyTrafficKind });
+Object.assign(window, { inOrder, onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, Field, LocationEditor, applyTrafficKind });
 
 function nonEmpty(v) {
   return v != null && String(v).trim() !== '';
 }
 
 function SurfaceShell({ title, sub, tabs, activeTab, onTab, actions, children }) {
+  const problem = useUnanswered();
+  // Another page may have left a failure behind. This comes before any request of
+  // this page, which effects make.
+  React.useLayoutEffect(() => {
+    openedPages += 1;
+    [...unanswered.keys()].forEach(url => noteAnswer(url));
+  }, []);
   return (
-    <div className="surface">
+    <div className={'surface' + (problem ? ' unanswered' : '')}>
       <div className="surface-head">
         <div>
           <h2>{title}</h2>
@@ -181,6 +276,7 @@ function SurfaceShell({ title, sub, tabs, activeTab, onTab, actions, children })
           ))}
         </div>
       )}
+      {problem && <div className="warn-strip" role="alert">oproxy did not answer ({problem}), so this page is incomplete.</div>}
       <div className="surface-body">{children}</div>
     </div>
   );
@@ -191,11 +287,11 @@ function RuleBadge({ kind, variant }) {
 }
 
 function RuleTable({ rows, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) {
+  const columns = '36px 2.4fr 1.4fr 96px';
   return (
     <div className="rule-list">
-      <div className="rule-head rule-head-rich">
+      <div className="rule-head-rich" style={{ gridTemplateColumns: columns }}>
         <div></div>
-        <div>Name / source</div>
         <div>Match</div>
         <div>Action</div>
         <div></div>
@@ -208,16 +304,14 @@ function RuleTable({ rows, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) 
         </div>
       )}
       {rows.map((r, i) => (
-        <div key={i} className={'rule-row rule-row-rich' + (r.on ? '' : ' off')}>
+        <div key={i} className={'rule-row rule-row-rich' + (r.on ? '' : ' off')} style={{ gridTemplateColumns: columns }}>
           <div className="col-toggle">
             {r.toggle === false
               ? <span className="mute" style={{ fontSize: 13 }}>●</span>
               : <Toggle label={`Toggle rule ${r.name || i + 1}`} on={r.on} onChange={v => onToggle && onToggle(i, v)} />}
           </div>
-          <div className="col-name" title={r.name}>{r.name || <span className="mute">—</span>}</div>
           <div className="col-match-rich col-match">
-            <RuleBadge kind={r.matchKind || 'ANY'} variant={r.matchKind ? r.matchKind.toLowerCase().replace(/\s+/g, '') : 'any'} />
-            {r.match && r.match !== r.name
+            {r.match
               ? <code className="rule-pattern" title={r.match}>{r.match}</code>
               : <span className="mute" style={{ fontSize: 11 }}>all requests</span>}
           </div>
@@ -268,22 +362,37 @@ function summarizeLocation(loc) {
 
 // ── React modal overlay ─────────────────────────────────────────────────
 
-function Modal({ title, onClose, onSave, saveLabel = 'Save', children }) {
+/** Without `onSave` the dialog only shows things, so its one button closes it. */
+function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, children }) {
+  const [saveOnce] = React.useState(() => oneAtATime(save => save()));
+  const ref = React.useRef(null);
+  // Read before `autoFocus` moves it.
+  const opener = React.useRef(document.activeElement);
+  const edited = React.useRef(false);
+  const leave = async () => { if (await mayDiscard(edited.current)) onClose(); };
   React.useEffect(() => {
-    const h = (e) => { if (e.key === 'Escape') onClose(); };
+    const h = (e) => { if (e.key === 'Escape') leave(); };
     document.addEventListener('keydown', h);
     return () => document.removeEventListener('keydown', h);
   }, [onClose]);
+
+  // Take focus so the keyboard works on the dialog, and hand it back on close.
+  React.useEffect(() => {
+    const previous = opener.current;
+    if (!ref.current.contains(document.activeElement)) ref.current.focus();
+    return () => previous?.focus?.();
+  }, []);
+
   return (
-    <div className="ui-dialog-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="ui-dialog ui-form-dialog"
-        style={{ maxWidth: 660, width: '92vw', maxHeight: '92vh', overflowY: 'auto', display: 'flex', flexDirection: 'column' }}
+    <div className="ui-dialog-backdrop" onClick={e => { if (e.target === e.currentTarget) leave(); }}>
+      <div ref={ref} tabIndex={-1} onKeyDown={event => keepFocusInside(ref.current, event)} onChange={() => { edited.current = !!onSave; }} className="ui-dialog ui-form-dialog" role="dialog" aria-modal="true" aria-label={title}
+        style={{ maxWidth: width, width: '92vw', maxHeight: '92vh', outline: 'none', display: 'flex', flexDirection: 'column' }}
         onClick={e => e.stopPropagation()}>
         <h3 style={{ margin: '0 0 12px', flexShrink: 0 }}>{title}</h3>
-        <div style={{ flex: 1, minHeight: 0 }}>{children}</div>
+        <div style={{ flex: '0 1 auto', minHeight: 0, overflowY: 'auto' }}>{children}</div>
         <div className="ui-dialog-actions" style={{ flexShrink: 0 }}>
-          <button className="btn ghost" onClick={onClose}>Cancel</button>
-          <button className="btn primary" onClick={onSave}>{saveLabel}</button>
+          <button className="btn ghost" onClick={onClose}>{onSave ? 'Cancel' : 'Close'}</button>
+          {onSave && <button className="btn primary" onClick={() => saveOnce(onSave)}>{saveLabel}</button>}
         </div>
       </div>
     </div>
@@ -367,7 +476,7 @@ function applyTrafficKind(loc, kind) {
     next.application_protocol = 'grpc';
     next.body_mode = 'stream_messages';
   } else if (kind === 'tunnel') {
-    next.wire_protocol = 'socks5';
+    next.wire_protocol = null;
     next.application_protocol = null;
     next.body_mode = 'tunnel';
   }
@@ -383,7 +492,10 @@ function patternExample(path, mode) {
   if (!path) return null;
   try {
     if (mode === 'regex') {
-      const re = new RegExp(path);
+      // Browsers take flags such as `(?i)` separately, and do not know all of them.
+      const [, flags = '', pattern] = path.match(/^(?:\(\?([imsUx]+)\))?(.*)$/s);
+      if (/[Ux]/.test(flags)) return null;
+      const re = new RegExp(pattern, [...new Set(flags)].join(''));
       const samples = ['/api/123', '/api/users/456', '/api/v2/items'];
       const matches = samples.filter(s => re.test(s));
       return matches.length ? `e.g. matches: ${matches.join(', ')}` : 'no sample matches — check pattern';
@@ -395,7 +507,7 @@ function patternExample(path, mode) {
       const matches = [...new Set(samples)].filter(s => re.test(s));
       return matches.length ? `e.g. matches: ${matches.join(', ')}` : null;
     }
-  } catch { return null; }
+  } catch (error) { return error.message; }
 }
 
 function LocationEditor({ loc, onChange }) {
@@ -407,6 +519,9 @@ function LocationEditor({ loc, onChange }) {
   const [advOpen, setAdvOpen] = React.useState(() => locationHasAdvanced(loc));
   const lbl = { fontSize: 12, color: 'var(--text-faint)', whiteSpace: 'nowrap' };
   const example = patternExample(loc.path, loc.mode || 'glob');
+  const queryHint = loc.mode === 'regex'
+    ? { placeholder: 'key=value', title: 'Looked for anywhere in the query' }
+    : { placeholder: '*key=value*', title: 'Compared with the whole query, so put * on both sides to find one parameter' };
 
   return (
     <div style={{ background: 'rgba(0,0,0,0.04)', borderRadius: 6, padding: '10px 12px', marginBottom: 10 }}>
@@ -463,7 +578,7 @@ function LocationEditor({ loc, onChange }) {
       {advOpen && (
         <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr max-content 1fr', gap: '5px 10px', alignItems: 'center', marginTop: 8 }}>
           <span style={lbl}>Query</span>
-          <input className="cmp-input" value={loc.query || ''} onChange={e => set('query', e.target.value)} placeholder="key=value*" />
+          <input className="cmp-input" value={loc.query || ''} onChange={e => set('query', e.target.value)} {...queryHint} />
           <span style={lbl}>Port</span>
           <input className="cmp-input" type="number" min="1" max="65535" value={loc.port || ''} onChange={e => set('port', e.target.value ? Number(e.target.value) : null)} placeholder="any" />
 
@@ -559,18 +674,18 @@ function ActionRow({ action, onChange, onRemove }) {
       </select>
       {(action.type === 'set_header' || action.type === 'append_header') && <>
         <div style={{ flex: 1, minWidth: 60, position: 'relative' }}>
-          {inp({ value: action.name || '', onChange: e => set('name', e.target.value), placeholder: 'header-name', style: { width: '100%', boxSizing: 'border-box', ...(((action.name || '').toLowerCase().startsWith('x-oproxy-')) ? { borderColor: 'var(--c-warn, #f5a623)' } : {}) } })}
-          {((action.name || '').toLowerCase().startsWith('x-oproxy-')) && (
-            <span title="x-oproxy-* headers are reserved for internal use and will be stripped from requests and recordings." style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', color: 'var(--c-warn, #f5a623)', fontSize: 13, pointerEvents: 'none', userSelect: 'none' }}>⚠</span>
+          {inp({ value: action.name || '', onChange: e => set('name', e.target.value), placeholder: 'header-name', style: { width: '100%', boxSizing: 'border-box', ...(((action.name || '').toLowerCase() === 'x-oproxy-admin-token') ? { borderColor: 'var(--c-warn, #f5a623)' } : {}) } })}
+          {((action.name || '').toLowerCase() === 'x-oproxy-admin-token') && (
+            <span title="This header carries the admin token of oproxy, so it is never sent on or recorded." style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', color: 'var(--c-warn, #f5a623)', fontSize: 13, pointerEvents: 'none', userSelect: 'none' }}>⚠</span>
           )}
         </div>
         {inp({ value: action.value || '', onChange: e => set('value', e.target.value), placeholder: 'value' })}
       </>}
       {action.type === 'remove_header' && <>
         <div style={{ flex: 1, minWidth: 60, position: 'relative' }}>
-          {inp({ value: action.name || '', onChange: e => set('name', e.target.value), placeholder: 'header-name', style: { width: '100%', boxSizing: 'border-box', ...(((action.name || '').toLowerCase().startsWith('x-oproxy-')) ? { borderColor: 'var(--c-warn, #f5a623)' } : {}) } })}
-          {((action.name || '').toLowerCase().startsWith('x-oproxy-')) && (
-            <span title="x-oproxy-* headers are reserved for internal use and will be stripped from requests and recordings." style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', color: 'var(--c-warn, #f5a623)', fontSize: 13, pointerEvents: 'none', userSelect: 'none' }}>⚠</span>
+          {inp({ value: action.name || '', onChange: e => set('name', e.target.value), placeholder: 'header-name', style: { width: '100%', boxSizing: 'border-box', ...(((action.name || '').toLowerCase() === 'x-oproxy-admin-token') ? { borderColor: 'var(--c-warn, #f5a623)' } : {}) } })}
+          {((action.name || '').toLowerCase() === 'x-oproxy-admin-token') && (
+            <span title="This header carries the admin token of oproxy, so it is never sent on or recorded." style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', color: 'var(--c-warn, #f5a623)', fontSize: 13, pointerEvents: 'none', userSelect: 'none' }}>⚠</span>
           )}
         </div>
       </>}
@@ -766,8 +881,12 @@ function MapLocalPathField({ value, onChange, onInline, inlineBody, hint, placeh
     setBusy(true);
     try {
       const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`, { cache: 'no-store' });
-      onInline(res.ok ? await res.text() : '');
-    } catch { onInline(''); }
+      if (res.status === 404) { onInline(''); return; }
+      if (!res.ok) throw new Error(await errorText(res));
+      const content = await res.arrayBuffer();
+      try { onInline(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(content)); }
+      catch { notifyError(`${name} is not text, so it can only be replaced by an upload`); }
+    } catch (err) { notifyError(err.message || err); }
     finally { setBusy(false); }
   };
 
@@ -860,7 +979,8 @@ function SimpleRuleModal({ title, rule, extraFields, onClose, onSave }) {
 
 // ── Generic rule list ───────────────────────────────────────────────────
 
-function GenericRuleList({ rules, renderExtra, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) {
+function GenericRuleList({ rules, showDisabled, renderExtra, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) {
+  const visible = showDisabled ? rules : rules.filter(r => r.enabled);
   return (
     <div className="rule-list">
       {rules.length === 0 && (
@@ -870,7 +990,8 @@ function GenericRuleList({ rules, renderExtra, onToggle, onEdit, onDelete, empty
           <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text-faint)' }}>Press <span className="key">+</span> to add one.</div>
         </div>
       )}
-      {rules.map((r, i) => {
+      {rules.length > 0 && visible.length === 0 && <div className="empty">All rules are disabled. Tick “Show disabled” to see them.</div>}
+      {visible.map((r, i) => {
         const locStr = summarizeLocation(r.location);
         return (
           <div key={r.id || i} className={'rule-row rule-row-rich' + (r.enabled ? '' : ' off')}>
@@ -911,7 +1032,7 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
   };
   const del = async (r) => {
     if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await fetch(`/admin/rule-sets/${r.id}`, { method: 'DELETE' }); await onReload(); }
+    try { await sendJson(`/admin/rule-sets/${r.id}`, 'DELETE'); await onReload(); }
     catch (e) { notifyError(e.message || e); }
   };
 
@@ -993,7 +1114,7 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
 
 // ── Map Remote tab ──────────────────────────────────────────────────────
 
-function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
+function MapRemoteTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
   const [testResults, setTestResults] = React.useState({}); // id -> {loading, ok, status, error}
 
   const toggle = async (r, v) => {
@@ -1002,7 +1123,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
   };
   const del = async (r) => {
     if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await fetch(`/admin/map-remote-rules/${r.id}`, { method: 'DELETE' }); await onReload(); }
+    try { await sendJson(`/admin/map-remote-rules/${r.id}`, 'DELETE'); await onReload(); }
     catch (e) { notifyError(e.message || e); }
   };
   const saveRule = async (data) => {
@@ -1031,7 +1152,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
   return (
     <>
       <GenericRuleList
-        rules={rules}
+        rules={rules} showDisabled={showDisabled}
         renderExtra={r => {
           const tr = testResults[r.id];
           return (
@@ -1066,7 +1187,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget }) {
 
 // ── Map Local tab ───────────────────────────────────────────────────────
 
-function MapLocalTab({ rules, onReload, editTarget, setEditTarget }) {
+function MapLocalTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
   const [preview, setPreview] = React.useState(null); // {name, content}
 
   const toggle = async (r, v) => {
@@ -1075,7 +1196,7 @@ function MapLocalTab({ rules, onReload, editTarget, setEditTarget }) {
   };
   const del = async (r) => {
     if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await fetch(`/admin/map-local-rules/${r.id}`, { method: 'DELETE' }); await onReload(); }
+    try { await sendJson(`/admin/map-local-rules/${r.id}`, 'DELETE'); await onReload(); }
     catch (e) { notifyError(e.message || e); }
   };
   const saveRule = async (data) => {
@@ -1098,12 +1219,12 @@ function MapLocalTab({ rules, onReload, editTarget, setEditTarget }) {
     } catch (e) { notifyError(e.message || e); }
   };
 
-  const fields = [{ key: 'file_path', label: 'Local path', type: 'file', placeholder: 'users.json or /absolute/path/or/dir', hint: 'Upload or paste to store a fixture in storage/map-local/, or type any path. A file is returned for every matching request; a directory maps the request path to a file inside it.' }];
+  const fields = [{ key: 'file_path', label: 'Local path', type: 'file', placeholder: 'users.json or /absolute/path/or/dir', hint: 'Upload or paste to store a fixture in storage/map-local/, or type any path. A file is returned for every matching request; a directory maps the whole request path to a file inside it, and answers 502 if there is none.' }];
 
   return (
     <>
       <GenericRuleList
-        rules={rules}
+        rules={rules} showDisabled={showDisabled}
         renderExtra={r => (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <code className="rule-pattern" style={{ fontSize: 11, wordBreak: 'break-all' }}>{r.file_path}</code>
@@ -1161,7 +1282,7 @@ function FixturesTab({ onReload }) {
   const deleteFixture = async (name) => {
     if (!await confirmAction(`Delete fixture "${name}"?`, 'Delete', 'danger')) return;
     try {
-      await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      await sendJson(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`, 'DELETE');
       load();
       if (onReload) onReload();
     } catch (e) { notifyError(e.message || e); }
@@ -1175,21 +1296,19 @@ function FixturesTab({ onReload }) {
       if (!file) return;
       setUploading(true);
       try {
-        const text = await file.text();
-        // JSON validation for .json files
         if (file.name.endsWith('.json')) {
-          try { JSON.parse(text); }
+          try { JSON.parse(await file.text()); }
           catch (err) {
             if (!await confirmAction(`"${file.name}" is not valid JSON: ${err.message}\n\nUpload anyway?`, 'Upload', 'warn')) {
               setUploading(false); return;
             }
           }
         }
-        await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(file.name)}`, {
+        const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(file.name)}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'text/plain' },
-          body: text,
+          body: file,
         });
+        if (!res.ok) throw new Error(await errorText(res));
         load();
       } catch (err) { notifyError(err.message || err); }
       setUploading(false);
@@ -1235,14 +1354,14 @@ function FixturesTab({ onReload }) {
 
 // ── Access tab ──────────────────────────────────────────────────────────
 
-function AccessTab({ rules, onReload, editTarget, setEditTarget }) {
+function AccessTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
   const toggle = async (r, v) => {
     try { await sendJson(`/admin/access-rules/${r.id}`, 'PUT', { ...r, enabled: v }); await onReload(); }
     catch (e) { notifyError(e.message || e); }
   };
   const del = async (r) => {
     if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await fetch(`/admin/access-rules/${r.id}`, { method: 'DELETE' }); await onReload(); }
+    try { await sendJson(`/admin/access-rules/${r.id}`, 'DELETE'); await onReload(); }
     catch (e) { notifyError(e.message || e); }
   };
   const saveRule = async (data) => {
@@ -1273,7 +1392,7 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget }) {
         <strong>Block</strong> rules 403 matching requests. <strong>Allow</strong> rules create an allowlist — if any exist, only matching requests pass. Block takes priority over Allow.
       </div>
       <GenericRuleList
-        rules={rules}
+        rules={rules} showDisabled={showDisabled}
         renderExtra={accessBadge}
         onToggle={toggle} onEdit={setEditTarget} onDelete={del}
         emptyTitle="No access rules"
@@ -1293,18 +1412,23 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget }) {
 
 // ── Main RulesSurface ───────────────────────────────────────────────────
 
-function RulesSurface({ createFrom, initialTab }) {
-  const [tab, setTab] = React.useState(initialTab || 'rules');
+/** Throttling that was chosen but not applied. It outlives a visit to another page. */
+let keptThrottle = null;
+
+function RulesSurface({ createFrom, target, onThrottled }) {
+  const [tab, setTab] = React.useState(target?.tab || 'rules');
 
   // Apply assistant-driven tab navigation (workspace rules.open_tab action)
   React.useEffect(() => {
-    if (initialTab) setTab(initialTab);
-  }, [initialTab]);
+    if (target) setTab(target.tab);
+  }, [target]);
   const [ruleSets, setRuleSets] = React.useState([]);
   const [mapRemote, setMapRemote] = React.useState([]);
   const [mapLocal, setMapLocal] = React.useState([]);
   const [access, setAccess] = React.useState([]);
   const [throttle, setThrottle] = React.useState({ enabled: false, preset: 'off', latency: 0, downKbps: 0 });
+  const [throttleDraft, setThrottleDraft] = React.useState(keptThrottle);
+  const draftThrottle = (cfg) => { keptThrottle = cfg; setThrottleDraft(cfg); };
   const [showDisabled, setShowDisabled] = React.useState(true);
   // editTarget: undefined = modal closed, null = new rule, object = editing that rule
   const [rsEdit, setRsEdit] = React.useState(undefined);
@@ -1359,7 +1483,9 @@ function RulesSurface({ createFrom, initialTab }) {
         latency_ms: Number(cfg.latency) || 0,
         bandwidth_limit_kbps: Number(cfg.downKbps) || 0,
       });
+      draftThrottle(null);
       await load();
+      onThrottled();
     } catch (e) { notifyError(`Failed to save throttling: ${e.message || e}`); }
   };
 
@@ -1371,15 +1497,16 @@ function RulesSurface({ createFrom, initialTab }) {
     // 'fixtures' and 'throttle' have no add-rule action
   };
 
+  const shownRules = tab === 'rules' ? ruleSets : tab === 'mapremote' ? mapRemote : tab === 'maplocal' ? mapLocal : access;
+
   // Export: download the current tab's rules as JSON
   const exportRules = () => {
-    const data = tab === 'rules' ? ruleSets : tab === 'mapremote' ? mapRemote : tab === 'maplocal' ? mapLocal : access;
     const filename = `oproxy-${tab}-${new Date().toISOString().slice(0, 10)}.json`;
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(shownRules, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename; a.click();
   };
 
-  // Import: upload JSON and POST each rule
+  // Import: upload JSON and POST each rule that is not here yet
   const importRules = async () => {
     const input = document.createElement('input'); input.type = 'file'; input.accept = '.json';
     input.onchange = async (e) => {
@@ -1388,12 +1515,19 @@ function RulesSurface({ createFrom, initialTab }) {
         const data = JSON.parse(await file.text());
         const arr = Array.isArray(data) ? data : [data];
         const endpoint = tab === 'rules' ? '/admin/rule-sets' : tab === 'mapremote' ? '/admin/map-remote-rules' : tab === 'maplocal' ? '/admin/map-local-rules' : '/admin/access-rules';
+        const withoutId = rule => JSON.stringify({ ...rule, id: '' });
+        // The page may show rules that someone else has deleted meanwhile.
+        const current = await fetchJson(endpoint, null);
+        if (!current) return;
+        const present = new Set(current.map(withoutId));
+        const missing = arr.filter(rule => !present.has(withoutId(rule)));
+        const known = arr.length - missing.length;
         let ok = 0;
-        for (const rule of arr) {
+        for (const rule of missing) {
           try { await sendJson(endpoint, 'POST', { ...rule, id: '' }); ok++; }
           catch (err) { notifyError(`Failed to import "${rule.name || '?'}": ${err.message || err}`); }
         }
-        notifyOk(`Imported ${ok} rule${ok === 1 ? '' : 's'}`);
+        notifyOk(`Imported ${plural(ok, 'rule')}${known ? `, left out ${known} already here` : ''}`);
         await load();
       } catch (err) { notifyError(`Invalid JSON: ${err.message}`); }
     };
@@ -1430,18 +1564,19 @@ function RulesSurface({ createFrom, initialTab }) {
       tabs={tabs} activeTab={tab} onTab={setTab}
       actions={actions}>
       {tab === 'rules' && <RuleSetTab rules={ruleSets} onReload={load} editTarget={rsEdit} setEditTarget={setRsEdit} showDisabled={showDisabled} />}
-      {tab === 'mapremote' && <MapRemoteTab rules={mapRemote} onReload={load} editTarget={mrEdit} setEditTarget={setMrEdit} />}
-      {tab === 'maplocal' && <MapLocalTab rules={mapLocal} onReload={load} editTarget={mlEdit} setEditTarget={setMlEdit} />}
+      {tab === 'mapremote' && <MapRemoteTab rules={mapRemote} onReload={load} editTarget={mrEdit} setEditTarget={setMrEdit} showDisabled={showDisabled} />}
+      {tab === 'maplocal' && <MapLocalTab rules={mapLocal} onReload={load} editTarget={mlEdit} setEditTarget={setMlEdit} showDisabled={showDisabled} />}
       {tab === 'fixtures' && <FixturesTab onReload={load} />}
-      {tab === 'access' && <AccessTab rules={access} onReload={load} editTarget={acEdit} setEditTarget={setAcEdit} />}
-      {tab === 'throttle' && <ThrottleControls cfg={throttle} onChange={setThrottle} onSave={saveThrottle} />}
+      {tab === 'access' && <AccessTab rules={access} onReload={load} editTarget={acEdit} setEditTarget={setAcEdit} showDisabled={showDisabled} />}
+      {tab === 'throttle' && <ThrottleControls cfg={throttleDraft || throttle} saved={throttle} onChange={draftThrottle} onSave={saveThrottle} />}
     </SurfaceShell>
   );
 }
 
 // ─── Throttle ───────────────────────────────────────────────────────────
 
-function ThrottleControls({ cfg, onChange, onSave }) {
+function ThrottleControls({ cfg, saved, onChange, onSave }) {
+  const changed = ['enabled', 'latency', 'downKbps'].some(key => cfg[key] !== saved[key]);
   const PRESETS = [
     { id: 'wifi', name: 'Wifi', latency: 2, down: 30000 },
     { id: '3g-fast', name: '3G fast', latency: 80, down: 1600 },
@@ -1481,8 +1616,9 @@ function ThrottleControls({ cfg, onChange, onSave }) {
           <div className="val">{cfg.downKbps ? cfg.downKbps + ' kbps' : '∞'}</div>
         </div>
       </div>
-      <div style={{ padding: '0 16px 12px', display: 'flex', justifyContent: 'flex-end' }}>
-        <button className="btn primary" onClick={() => onSave(cfg)}>Apply throttling</button>
+      <div style={{ padding: '0 16px 12px', display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 10 }}>
+        {changed && <span className="mute" style={{ fontSize: 11 }}>Not applied yet</span>}
+        <button className="btn primary" disabled={!changed} onClick={() => onSave(cfg)}>Apply throttling</button>
       </div>
     </div>
   );
@@ -1543,7 +1679,7 @@ function BreakpointModal({ rule, onClose, onSave }) {
   );
 }
 
-function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
+function BreakpointsSurface({ createFrom }) {
   const [bps, setBps] = React.useState(BP_INITIAL);
   const [pending, setPending] = React.useState([]);
   const [diagnostics, setDiagnostics] = React.useState([]);
@@ -1554,54 +1690,29 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
 
   const parseBps = React.useCallback((rules) => (rules || []).map(r => {
     const loc = r.location || {};
-    const parts = [loc.host, loc.path, loc.query].filter(Boolean);
-    const match = parts.length ? parts.join(' · ') : 'any';
-    return { name: match, match, action: r.bp_type, meta: `${r.tier || 'body'} · ${loc.mode || 'glob'}`, on: !!r.enabled, raw: r };
+    const name = [loc.host, loc.path, loc.query].filter(Boolean).join(' · ') || 'any';
+    return { name, match: summarizeLocation(loc), action: r.bp_type, meta: `${r.tier || 'body'} · ${loc.mode || 'glob'}`, on: !!r.enabled, raw: r };
+  }), []);
+
+  const loadPending = React.useMemo(() => inOrder(() => Promise.all([
+    fetchJson('/admin/breakpoints/pending', []),
+    fetchJson('/admin/breakpoints/diagnostics', []),
+  ]), ([held, diag]) => {
+    setPending(held || []);
+    setDiagnostics((diag || []).slice(-5).reverse());
   }), []);
 
   const load = React.useCallback(async () => {
-    const [rules, held, diag] = await Promise.all([
-      fetchJson('/admin/breakpoints', []),
-      fetchJson('/admin/breakpoints/pending', []),
-      fetchJson('/admin/breakpoints/diagnostics', []),
-    ]);
+    const [rules] = await Promise.all([fetchJson('/admin/breakpoints', []), loadPending()]);
     setBps(parseBps(rules));
-    setPending(held || []);
-    setDiagnostics((diag || []).slice(-5).reverse());
-  }, [parseBps]);
-
-  const loadPending = React.useCallback(async () => {
-    const [held, diag] = await Promise.all([
-      fetchJson('/admin/breakpoints/pending', []),
-      fetchJson('/admin/breakpoints/diagnostics', []),
-    ]);
-    setPending(held || []);
-    setDiagnostics((diag || []).slice(-5).reverse());
-  }, []);
+  }, [parseBps, loadPending]);
 
   // Pre-fill from create-from-session action
   React.useEffect(() => { if (createFrom) setBpEdit(createFrom); }, [createFrom]);
 
-  // SSE-driven queue — react to paused/resumed sessions immediately, no polling
   React.useEffect(() => {
     load();
-    let es, debounceTimer;
-    function connect() {
-      if (es) { try { es.close(); } catch (_) { } }
-      es = new EventSource('/api/sessions/stream');
-      es.onmessage = (e) => {
-        try {
-          const ev = JSON.parse(e.data);
-          if (ev.kind === 'SessionPaused' || ev.kind === 'SessionUpdated' || ev.kind === 'reload') {
-            clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(loadPending, 120);
-          }
-        } catch (_) { }
-      };
-      es.onerror = () => { clearTimeout(debounceTimer); debounceTimer = setTimeout(connect, 3000); };
-    }
-    connect();
-    return () => { clearTimeout(debounceTimer); try { es?.close(); } catch (_) { } };
+    return onSessionChanges(loadPending);
   }, [load, loadPending]);
 
   const paused = pending;
@@ -1614,8 +1725,8 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
       if (item && !editContexts[id]) {
         const ctx = item.context?.Request || item.context?.Response;
         if (ctx) {
-          const headersStr = Object.entries(ctx.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
-          setEditContexts(prev2 => ({ ...prev2, [id]: { body: ctx.body || '', headers: headersStr } }));
+          const headersStr = headerEntries(ctx.headers).map(([k, v]) => `${k}: ${v}`).join('\n');
+          setEditContexts(prev2 => ({ ...prev2, [id]: { body: ctx.body || '', binary: !!ctx.body_encoding, headers: headersStr } }));
         }
       }
       return id;
@@ -1633,7 +1744,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
   };
   const deleteBreakpoint = async (_i, row) => {
     if (!await confirmAction('Delete this breakpoint?', 'Delete', 'danger')) return;
-    await fetch(`/admin/breakpoints/${encodeURIComponent(row.raw.id)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
+    await sendJson(`/admin/breakpoints/${encodeURIComponent(row.raw.id)}`, 'DELETE').catch(e => notifyError(e.message || e));
     await load();
   };
   const toggleBreakpoint = async (_i, enabled) => {
@@ -1667,12 +1778,11 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
       if (item && ec) {
         const isRequest = !!item.context?.Request;
         const origCtx = item.context?.Request || item.context?.Response || {};
-        const headersObj = {};
-        (ec.headers || '').split('\n').forEach(line => {
-          const colon = line.indexOf(':');
-          if (colon > 0) headersObj[line.slice(0, colon).trim()] = line.slice(colon + 1).trim();
-        });
-        const modCtx = { ...origCtx, body: ec.body, headers: headersObj };
+        const headers = (ec.headers || '').split('\n')
+          .map(line => [line, line.indexOf(':')])
+          .filter(([, colon]) => colon > 0)
+          .map(([line, colon]) => [line.slice(0, colon).trim(), line.slice(colon + 1).trim()]);
+        const modCtx = { ...origCtx, body: ec.body, headers: headersFromEntries(headers) };
         body = { action: 'modify', context: isRequest ? { Request: modCtx } : { Response: modCtx } };
       } else {
         body = { action: 'continue' };
@@ -1717,8 +1827,9 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                 <span className="tag-badge bp">BP</span>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="url">
-                    <span className="host">{ctx.host || ''}</span>
-                    <span className="path">{ctx.uri || ctx.request_uri || ''}</span>
+                    {/* Proxied requests carry the full URL, others only the path. */}
+                    {!/^\w+:\/\//.test(ctx.uri || ctx.request_uri) && <span className="host">{ctx.host || ''}</span>}
+                    <span className="path">{window.redactText(ctx.uri || ctx.request_uri || '')}</span>
                   </div>
                   <div className="when">
                     {isReq ? 'request' : `response ${ctx.status || ''}`} · held · {s.bp_type || ''} {isExpanded ? '▾' : '▸'}
@@ -1726,7 +1837,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                 </div>
                 <div className="acts" onClick={e => e.stopPropagation()}>
                   <button className="btn sm" onClick={() => resolvePending(s.id, 'drop')}>Abort</button>
-                  <button className="btn sm primary" onClick={() => resolvePending(s.id, 'continue')}><Icon name="resume" size={10} /> Resume</button>
+                  <button className="btn sm primary" onClick={() => resolvePending(s.id, ec.edited ? 'modify' : 'continue')}><Icon name="resume" size={10} /> {ec.edited ? 'Resume with changes' : 'Resume'}</button>
                 </div>
               </div>
               {isExpanded && (
@@ -1734,12 +1845,14 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                     <div>
                       <div style={{ fontSize: 11, color: 'var(--text-faint)', marginBottom: 4 }}>
-                        {isReq ? 'Request Body' : 'Response Body'}
+                        {isReq ? 'Request Body' : 'Response Body'}{ec.binary && ' (binary, read-only)'}
                       </div>
                       <textarea className="cmp-input" rows={5}
                         style={{ width: '100%', resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, boxSizing: 'border-box' }}
+                        readOnly={ec.binary}
+                        title={ec.binary ? 'Binary body, shown as base64. It is passed on unchanged.' : undefined}
                         value={ec.body}
-                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, body: e.target.value } }))}
+                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, body: e.target.value, edited: true } }))}
                         placeholder="(empty body)" />
                     </div>
                     <div>
@@ -1747,7 +1860,7 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
                       <textarea className="cmp-input" rows={5}
                         style={{ width: '100%', resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, boxSizing: 'border-box' }}
                         value={ec.headers}
-                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, headers: e.target.value } }))}
+                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, headers: e.target.value, edited: true } }))}
                         placeholder="Content-Type: application/json" />
                     </div>
                   </div>
@@ -1815,17 +1928,17 @@ function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
 const PLUGIN_META = {
   AccessControlMiddleware: { icon: 'shield', label: 'Access Control', desc: 'Blocks or allows requests based on Location rules (host, path, method). Block rules 403 on match; Allow rules create an allowlist.', config: '/rules' },
   CaptureFilterMiddleware: { icon: 'filter', label: 'Capture Filter', desc: 'Controls which hosts are recorded into the session log. Configure in the Capture Filter surface.', config: '/capture-filter' },
-  DnsOverrideMiddleware: { icon: 'globe', label: 'DNS Override', desc: 'Resolves specific hostnames to fixed IPs before forwarding. Configure in the DNS Override surface.', config: '/dns' },
   MapRemoteMiddleware: { icon: 'route', label: 'Map Remote', desc: 'Routes matching requests to a different upstream origin. Path and query string are preserved. Configure in Rules → Map Remote.', config: '/rules' },
-  ThrottlingMiddleware: { icon: 'activity', label: 'Throttle', desc: 'Injects latency and clamps bandwidth on proxied responses. Configure in Rules → Throttling.', config: '/rules' },
-  UnifiedRewriteMiddleware: { icon: 'edit', label: 'Rewrite Rules', desc: 'Applies Location-matched rule sets: set/remove headers, redirect, block, rewrite host/path/query, and more.', config: '/rules' },
+  ThrottlingMiddleware: { icon: 'clock', label: 'Throttle', desc: 'Injects latency and clamps bandwidth on proxied responses. Configure in Rules → Throttling.', config: '/rules' },
+  UnifiedRewriteMiddleware: { icon: 'rules', label: 'Rewrite Rules', desc: 'Applies Location-matched rule sets: set/remove headers, redirect, block, rewrite host/path/query, and more.', config: '/rules' },
   BreakpointMiddleware: { icon: 'pause', label: 'Breakpoints', desc: 'Pauses requests or responses matching a pattern, allowing manual inspection and editing before forwarding.', config: '/breakpoints' },
-  JwtInspectorMiddleware: { icon: 'key', label: 'JWT Inspector', desc: 'Decodes JWT tokens in Authorization and cookie headers. Decoded claims appear in the session detail panel.', config: null },
+  JwtInspectorMiddleware: { icon: 'cert', label: 'JWT Inspector', desc: 'Decodes JWT tokens in Authorization and cookie headers. Decoded claims appear in the session detail panel.', config: null },
   GraphQLInspectorMiddleware: { icon: 'filter', label: 'GraphQL Inspector', desc: 'Parses GraphQL operations from request bodies. Operation name and type shown in the session detail panel.', config: null },
-  GrpcInspectorMiddleware: { icon: 'layers', label: 'gRPC Inspector', desc: 'Decodes gRPC frames (application/grpc). Frame type and message shown in the session detail panel.', config: null },
+  GrpcInspectorMiddleware: { icon: 'list', label: 'gRPC Inspector', desc: 'Decodes gRPC frames (application/grpc). Frame type and message shown in the session detail panel.', config: null },
   InspectionMiddleware: { icon: 'inspector', label: 'Traffic Inspector', desc: 'Records request/response pairs to the session log and broadcasts change events via SSE.', config: null },
-  MapLocalMiddleware: { icon: 'folder', label: 'Map Local', desc: 'Serves local files as responses for matching requests, bypassing the upstream. Configure in Rules → Map Local.', config: '/rules' },
+  MapLocalMiddleware: { icon: 'save', label: 'Map Local', desc: 'Serves local files as responses for matching requests, bypassing the upstream. Configure in Rules → Map Local.', config: '/rules' },
   MockMiddleware: { icon: 'shield', label: 'Mock Server', desc: 'Returns synthetic responses for matching path patterns, short-circuiting the real upstream.', config: '/mock' },
+  'InspectionMiddleware:response-pass': { icon: 'inspector', label: 'Traffic Inspector (generated replies)', desc: 'Records replies that did not come from the server, such as those from Map Local, Mock and Lua.', config: null },
   LuaEngineMiddleware: { icon: 'bolt', label: 'Lua Engine', desc: 'Runs sandboxed Lua 5.4 scripts per-request. Scripts managed in the Lua Scripts surface.', config: '/lua' },
 };
 
@@ -1838,7 +1951,7 @@ function InspectorsSurface() {
   return (
     <SurfaceShell title="Inspectors" sub={`${plugins.length} middleware plugins active in proxy chain`}>
       {plugins.length === 0 && <div className="empty">No inspector plugins registered.</div>}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: 12, padding: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(340px, 100%), 1fr))', gap: 12, padding: 16 }}>
         {plugins.map(name => {
           const meta = PLUGIN_META[name] || { icon: 'inspector', label: name, desc: 'Active in the proxy middleware chain.', config: null };
           return (
@@ -1884,7 +1997,7 @@ function CertSurface() {
         setCertInfo({ loaded: !!text, bytes: text.length, fingerprint });
       })
       .catch(() => setCertInfo({ loaded: false, bytes: 0, fingerprint: null }));
-    fetch('/admin/network')
+    fetch('/admin/setup/network-info')
       .then(r => r.ok ? r.json() : null)
       .then(setNet)
       .catch(() => setNet(null));
@@ -1923,7 +2036,12 @@ function CertSurface() {
           <div className="ca-card">
             <h3>Install on a phone</h3>
             <div className="desc">Scan with a phone on the same Wi-Fi to open the certificate download — no typing the address. The phone only needs to reach this machine; it doesn’t have to be set up to use the proxy yet. After downloading, open Settings to trust it.</div>
-            {!qrFailed ? (
+            {net?.lan_listening === false ? (
+              <div className="mute" style={{ fontSize: 12, margin: '14px 0', lineHeight: 1.6 }}>
+                oproxy only accepts connections from this computer, so a phone cannot reach it. Restart it
+                with <code>OPROXY_BIND_HOST=0.0.0.0</code> and reload this page to get a QR code.
+              </div>
+            ) : !qrFailed ? (
               <div style={{ display: 'flex', justifyContent: 'center', margin: '14px 0' }}>
                 <img
                   src="/admin/ca/qr"
@@ -1939,15 +2057,15 @@ function CertSurface() {
                 QR unavailable. Use the Download certificate button, or browse to the address below from your phone.
               </div>
             )}
-            {net?.ca_url && (
+            {net?.ca_url && net.lan_listening !== false && (
               <div className="kv" style={{ gridTemplateColumns: '90px 1fr', fontSize: 12 }}>
                 <div className="k">Opens</div>
                 <div className="v"><code style={{ wordBreak: 'break-all' }}>{net.ca_url}</code></div>
               </div>
             )}
-            {net && net.lan_ip_available === false && (
+            {net && net.lan_listening !== false && net.lan_ip_available === false && (
               <div className="mute" style={{ fontSize: 11, marginTop: 10 }}>
-                No LAN address was detected{net.running_in_container ? ' (running in a container)' : ''}, so the QR points at <code>{net.lan_ip || '127.0.0.1'}</code>, which a phone likely can’t reach. Publish the host’s LAN IP and reload to fix the QR.
+                No LAN address was detected, so the QR points at <code>{net.lan_ip || '127.0.0.1'}</code>, which a phone likely can’t reach. Publish the host’s LAN IP and reload to fix the QR.
               </div>
             )}
           </div>

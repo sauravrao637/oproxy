@@ -23,6 +23,22 @@ pub(super) fn repair_assistant_payload(value: &mut Value) {
                     *value = boolean;
                     continue;
                 }
+                if is_text_field(key)
+                    && let Some(text) = scalar_as_json_string(value)
+                {
+                    *value = text;
+                    continue;
+                }
+                if key == "headers"
+                    && let Some(headers) = value.as_object_mut()
+                {
+                    for value in headers.values_mut() {
+                        if let Some(text) = scalar_as_json_string(value) {
+                            *value = text;
+                        }
+                    }
+                    continue;
+                }
                 repair_assistant_payload(value);
             }
         }
@@ -71,6 +87,14 @@ fn boolean_string_as_json_bool(value: &Value) -> Option<Value> {
         "false" => Some(Value::Bool(false)),
         _ => None,
     }
+}
+
+fn is_text_field(key: &str) -> bool {
+    matches!(key, "pattern" | "replacement" | "value")
+}
+
+fn scalar_as_json_string(value: &Value) -> Option<Value> {
+    (value.is_boolean() || value.is_number()).then(|| Value::String(value.to_string()))
 }
 
 fn is_array_field(key: &str) -> bool {
@@ -139,6 +163,27 @@ mod tests {
         assert!(payload["responses"].is_array());
         assert_eq!(payload["responses"][0]["status"], 200);
         assert_eq!(payload["responses"][0]["delay_ms"], 0);
+    }
+
+    #[test]
+    fn repairs_scalars_where_text_belongs() {
+        let mut payload = json!({
+            "actions": [
+                { "type": "set_header", "name": "x-debug", "value": true },
+                { "type": "replace_body", "pattern": 1, "replacement": 2.5 }
+            ],
+            "headers": { "x-count": 3, "status": "200" }
+        });
+
+        repair_assistant_payload(&mut payload);
+
+        assert_eq!(payload["actions"][0]["value"], "true");
+        assert_eq!(payload["actions"][1]["pattern"], "1");
+        assert_eq!(payload["actions"][1]["replacement"], "2.5");
+        assert_eq!(
+            payload["headers"],
+            json!({ "x-count": "3", "status": "200" })
+        );
     }
 
     #[test]

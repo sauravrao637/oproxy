@@ -1,20 +1,21 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use crate::core::forward::encode_grpc_frame;
+use crate::core::forward::{BodyHint, encode_grpc_frame};
 use crate::middleware::matcher::{Location, MatchTarget};
-use crate::middleware::{InterceptedResponse, Middleware, MiddlewareAction, RequestContext};
+use crate::middleware::{
+    HeaderMap, InterceptedResponse, Middleware, MiddlewareAction, RequestContext, hint_for_rules,
+};
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 use bytes::Bytes;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MockResponse {
     pub status: u16,
-    pub headers: HashMap<String, String>,
+    pub headers: HeaderMap,
     pub body: String,
     #[serde(default)]
     pub delay_ms: u64,
@@ -57,11 +58,9 @@ pub enum MockBehavior {
     },
     GrpcScript {
         messages: Vec<GrpcMessageAction>,
-        /// Optional gRPC trailers (e.g. grpc-status); surfaced as response
-        /// headers in the Trailers-Only shape. Defaults to empty so assistant/UI
-        /// payloads may omit it.
+        /// `grpc-status` is `0` unless given here.
         #[serde(default)]
-        trailers: crate::middleware::HeaderMap,
+        trailers: HeaderMap,
     },
     TunnelDecision {
         decision: TunnelDecision,
@@ -142,6 +141,25 @@ pub fn apply_template(template: &str, captures: &regex::Captures<'_>) -> String 
 
 pub type SharedMockRules = Arc<RwLock<Vec<MockRule>>>;
 
+/// Counts a use of the first rule that matches, among those with a `wanted`
+/// behaviour, and returns its id and what `wanted` made of it.
+pub async fn serve_first<T>(
+    rules: &SharedMockRules,
+    ctx: &RequestContext,
+    wanted: impl Fn(&MockBehavior) -> Option<T>,
+) -> Option<(String, T)> {
+    let target = MatchTarget::from_request(ctx);
+    let mut rules = rules.write().await;
+    rules
+        .iter_mut()
+        .filter(|rule| rule.enabled && rule.location.matches(&target))
+        .find_map(|rule| {
+            let behavior = wanted(rule.behavior.as_ref()?)?;
+            rule.call_count = rule.call_count.saturating_add(1);
+            Some((rule.id.clone(), behavior))
+        })
+}
+
 pub struct MockMiddleware {
     pub rules: SharedMockRules,
 }
@@ -156,6 +174,16 @@ impl MockMiddleware {
 impl Middleware for MockMiddleware {
     fn name(&self) -> &str {
         "MockMiddleware"
+    }
+
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
+        // They are being edited right now, so assume that one applies.
+        let Ok(rules) = self.rules.try_read() else {
+            return BodyHint::FullBody;
+        };
+        let enabled = rules.iter().filter(|rule| rule.enabled);
+        // The body goes nowhere else, so the session is all that shows it.
+        hint_for_rules(head, enabled.map(|rule| (&rule.location, true)))
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
@@ -190,22 +218,21 @@ impl Middleware for MockMiddleware {
                     }
                 }
                 let body = grpc_script_body(&messages).await;
-                let mut headers = crate::middleware::HeaderMap::new();
+                let mut headers = HeaderMap::new();
                 headers.insert("content-type".to_string(), "application/grpc".to_string());
-                headers.insert("content-length".to_string(), body.len().to_string());
-                // Mock responses are buffered, so configured trailers (e.g.
-                // `grpc-status`) are surfaced as response headers — matching the
-                // gRPC "Trailers-Only" shape clients already understand.
-                for (name, value) in &trailers {
-                    headers.insert(name.clone(), value.clone());
+                let mut trailers = trailers;
+                if !trailers.contains_key("grpc-status") {
+                    trailers.insert("grpc-status", "0");
                 }
-                if !headers.contains_key("grpc-status") {
-                    headers.insert("grpc-status".to_string(), "0".to_string());
+                // gRPC sends the status with the headers if there is no message.
+                if body.is_empty() {
+                    headers.extend(std::mem::take(&mut trailers));
                 }
                 ctx.mock_response = Some(InterceptedResponse {
                     status: 200,
                     headers,
                     body: Bytes::from(body),
+                    trailers,
                     tags: vec!["mock".to_string()],
                     served_mock: Some(crate::middleware::ServedMock {
                         rule_id: rule.id.clone(),
@@ -261,7 +288,7 @@ impl Middleware for MockMiddleware {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
 
-            let mut resp_headers: crate::middleware::HeaderMap = resp.headers.clone().into();
+            let mut resp_headers = resp.headers.clone();
             if !resp_headers.contains_key("content-length") {
                 resp_headers.insert("content-length".to_string(), body.len().to_string());
             }
@@ -270,6 +297,7 @@ impl Middleware for MockMiddleware {
                 status: resp.status,
                 headers: resp_headers,
                 body: Bytes::from(body),
+                trailers: HeaderMap::new(),
                 tags: vec!["mock".to_string()],
                 served_mock: Some(crate::middleware::ServedMock {
                     rule_id: rule.id.clone(),
@@ -325,7 +353,7 @@ mod tests {
         RequestContext {
             method: method.to_string(),
             uri: uri.to_string(),
-            headers: crate::middleware::HeaderMap::new(),
+            headers: HeaderMap::new(),
             body: bytes::Bytes::new(),
             host: host.to_string(),
             ..Default::default()
@@ -347,7 +375,7 @@ mod tests {
             behavior: None,
             responses: vec![MockResponse {
                 status,
-                headers: HashMap::new(),
+                headers: HeaderMap::new(),
                 body: body.to_string(),
                 delay_ms: 0,
             }],
@@ -373,7 +401,7 @@ mod tests {
                     payload_base64: payload_base64.to_string(),
                     delay_ms: 0,
                 }],
-                trailers: crate::middleware::HeaderMap::new(),
+                trailers: HeaderMap::new(),
             }),
             responses: Vec::new(),
             call_count: 0,
@@ -514,10 +542,10 @@ mod tests {
             &[0, 0, 0, 0, 5, 0x0a, 0x03, b'n', b'e', b'w']
         );
         assert_eq!(
-            response.headers.get("grpc-status").map(String::as_str),
-            Some("0"),
-            "grpc script mocks default to grpc-status 0 (Trailers-Only shape)"
+            response.trailers.get("grpc-status").map(String::as_str),
+            Some("0")
         );
+        assert!(!response.headers.contains_key("grpc-status"));
         assert_eq!(response.served_mock.unwrap().behavior, "grpc_script");
         assert_eq!(rules.read().await[0].call_count, 1);
     }
@@ -569,13 +597,13 @@ mod tests {
             responses: vec![
                 MockResponse {
                     status: 200,
-                    headers: HashMap::new(),
+                    headers: HeaderMap::new(),
                     body: "first".to_string(),
                     delay_ms: 0,
                 },
                 MockResponse {
                     status: 201,
-                    headers: HashMap::new(),
+                    headers: HeaderMap::new(),
                     body: "second".to_string(),
                     delay_ms: 0,
                 },
@@ -663,5 +691,19 @@ mod tests {
         let mock = ctx.mock_response.as_ref().unwrap();
         assert_eq!(mock.status, 201);
         assert_eq!(&mock.body[..], b"first");
+    }
+
+    #[test]
+    fn headers_may_repeat_and_older_rules_still_load() {
+        let read = |headers: serde_json::Value| {
+            let response = serde_json::json!({"status": 200, "headers": headers, "body": ""});
+            serde_json::from_value::<MockResponse>(response).unwrap()
+        };
+        let cookies = serde_json::json!({"set-cookie": ["a=1", "b=2"]});
+        let response = read(cookies.clone());
+        assert_eq!(response.headers.get_all("set-cookie").count(), 2);
+        assert_eq!(serde_json::to_value(&response).unwrap()["headers"], cookies);
+        let older = read(serde_json::json!({"X-Old": "1"}));
+        assert_eq!(older.headers.get("x-old").unwrap(), "1");
     }
 }

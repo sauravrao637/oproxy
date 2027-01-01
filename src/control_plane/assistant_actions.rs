@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 fn null_as_empty_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -13,16 +13,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::AppState;
+use crate::core::engine::check_upstream_proxy;
 use crate::middleware::plugins::access_control::AccessRule;
 use crate::middleware::plugins::breakpoints::BreakpointRule;
 use crate::middleware::plugins::capture_filter::CaptureFilterConfig;
+use crate::middleware::plugins::dns_override::by_host;
 use crate::middleware::plugins::lua_engine::LuaScript;
 use crate::middleware::plugins::map_local::MapLocalRule;
 use crate::middleware::plugins::map_remote::MapRemoteRule;
 use crate::middleware::plugins::mock::MockRule;
 use crate::middleware::plugins::routing::ThrottlingConfig;
 use crate::middleware::plugins::rules::RewriteRuleSet;
-use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
+use crate::security::enforce_admin_egress_policy;
 use crate::storage;
 use crate::webhooks::{WebhookConfig, sanitize_webhook_events};
 
@@ -31,7 +33,8 @@ use super::assistant_action_contracts::{
     id_backed_collection_bases, refreshed_resources_for_action,
 };
 use super::assistant_payload_repair::repair_assistant_payload;
-use super::assistant_redaction::{redact_string, redact_value};
+use super::assistant_redaction::{REDACTED, redact_string, redact_value};
+use super::validate::Validate;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AssistantAction {
@@ -137,6 +140,12 @@ pub(super) fn propose_action(args: Value) -> Result<AssistantAction, String> {
         .to_string();
     let route = validate_action_route(&method, &endpoint, &payload)?;
     let payload = normalize_action_payload(&method, &endpoint, payload, &summary)?;
+    if payload.to_string().contains(REDACTED) {
+        return Err(format!(
+            "the payload contains {REDACTED}, which would be saved in place of the secret. \
+             Secrets are hidden from the assistant: tell the user to make this change in the UI"
+        ));
+    }
     validate_action_payload_shape(&method, &endpoint, &payload)?;
     Ok(AssistantAction {
         action_id: String::new(),
@@ -298,48 +307,51 @@ fn validate_action_payload_shape(
     }
 }
 
-fn require_payload<T: for<'de> Deserialize<'de>>(payload: &Value) -> Result<(), String> {
-    serde_json::from_value::<T>(payload.clone())
-        .map(|_| ())
-        .map_err(|e| format!("invalid assistant action payload: {e}"))
+fn require_payload<T: DeserializeOwned + Validate>(payload: &Value) -> Result<(), String> {
+    from_payload::<T>(payload).map(|_| ())
 }
 
 pub(super) fn propose_map_remote_action(args: Value) -> Result<AssistantAction, String> {
-    let source = args
-        .get("source_host")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "propose_map_remote requires source_host".to_string())?;
+    let text = |key| {
+        let value = args.get(key).and_then(Value::as_str)?.trim();
+        (!value.is_empty()).then_some(value)
+    };
     let destination = args
         .get("destination")
         .and_then(Value::as_str)
         .ok_or_else(|| "propose_map_remote requires destination".to_string())?;
-    let name = args
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string);
-    build_map_remote_action(source, destination, name)
+    build_map_remote_action(text("source_host"), text("path"), destination, text("name"))
 }
 
+/// A rule without a host or a path matches any, like one made on the Rules page.
 fn build_map_remote_action(
-    source_host: &str,
+    source_host: Option<&str>,
+    path: Option<&str>,
     destination: &str,
-    name: Option<String>,
+    name: Option<&str>,
 ) -> Result<AssistantAction, String> {
-    let source = normalize_source_host(source_host)?;
     let destination = normalize_destination_origin(destination)?;
-    let (host, port) = split_host_port(&source);
-    let summary = format!("Map all traffic from {source} to {destination}");
-    let mut location = json!({
-        "host": host,
-        "mode": "glob"
-    });
-    if let Some(port) = port {
-        location["port"] = json!(port);
+    let mut location = json!({ "mode": "glob" });
+    let mut source = String::new();
+    if let Some(host) = source_host {
+        source = normalize_source_host(host)?;
+        let (host, port) = split_host_port(&source);
+        location["host"] = json!(host);
+        if let Some(port) = port {
+            location["port"] = json!(port);
+        }
     }
+    if let Some(path) = path {
+        source.push_str(path);
+        location["path"] = json!(path);
+    }
+    if source.is_empty() {
+        source.push_str("any host");
+    }
+    let summary = format!("Map all traffic from {source} to {destination}");
     let payload = json!({
         "id": "",
-        "name": name.unwrap_or_else(|| format!("Map {source} to {destination}")),
+        "name": name.map_or_else(|| format!("Map {source} to {destination}"), str::to_string),
         "enabled": true,
         "location": location,
         "destination": destination
@@ -469,7 +481,7 @@ pub(super) async fn execute_action_payload(
         Some(DirectActionRoute::Dns) => {
             let map: HashMap<String, crate::middleware::plugins::dns_override::DnsEntry> =
                 from_payload(&action.payload)?;
-            *state.dns_overrides.write().await = map;
+            *state.dns_overrides.write().await = by_host(map);
             let snapshot = state.dns_overrides.read().await.clone();
             storage::save_dns_overrides(&state.storage_path, &snapshot)
                 .await
@@ -487,10 +499,8 @@ pub(super) async fn execute_action_payload(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if let Some(ref candidate) = url
-                && reqwest::Proxy::all(candidate).is_err()
-            {
-                return Err("invalid proxy URL".to_string());
+            if let Some(url) = &url {
+                check_upstream_proxy(url)?;
             }
             storage::save_upstream_proxy(&state.storage_path, &url)
                 .await
@@ -509,7 +519,7 @@ pub(super) async fn execute_action_payload(
             ))
         }
         Some(DirectActionRoute::Playback) => {
-            state.api_handler.start_playback().await;
+            super::forward::replay_sessions(state).await;
             Ok((
                 json!({ "ok": true }),
                 action_refresh_resources(&action, &["sessions"]),
@@ -536,7 +546,7 @@ async fn execute_collection_action(
             return Err("DNS item endpoint supports DELETE only".to_string());
         }
         let mut overrides = state.dns_overrides.write().await;
-        if overrides.remove(id).is_none() {
+        if overrides.remove(&id.to_ascii_lowercase()).is_none() {
             return Err("DNS override not found".to_string());
         }
         storage::save_dns_overrides(&state.storage_path, &overrides)
@@ -664,7 +674,7 @@ fn mutate_collection<T>(
     new_id: fn() -> String,
 ) -> Result<(Value, Vec<String>), String>
 where
-    T: CollectionItem + Clone + Serialize + for<'de> Deserialize<'de>,
+    T: CollectionItem + Clone + Serialize + DeserializeOwned + Validate,
 {
     if action.endpoint == base_path && action.method == "POST" {
         let mut item: T = from_payload(&action.payload)?;
@@ -900,11 +910,10 @@ async fn execute_webhook_action(
         if action.method == "PUT" {
             let mut updated: WebhookConfig = from_payload(&action.payload)?;
             validate_webhook(state, &mut updated).await?;
-            updated.id = id.to_string();
             let Some(slot) = hooks.iter_mut().find(|h| h.id == id) else {
                 return Err("webhook not found".to_string());
             };
-            *slot = updated;
+            slot.change_to(updated);
         } else if action.method == "DELETE" {
             let before = hooks.len();
             hooks.retain(|h| h.id != id);
@@ -934,7 +943,7 @@ async fn validate_webhook(state: &Arc<AppState>, hook: &mut WebhookConfig) -> Re
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("unsupported webhook URL scheme: {}", url.scheme()));
     }
-    enforce_admin_egress_policy(&url, AdminEgressPolicy::from_config(&state.config)).await
+    enforce_admin_egress_policy(&url, &state.egress_policy).await
 }
 
 #[derive(Deserialize)]
@@ -958,6 +967,8 @@ struct AssistantForwardReq {
     #[serde(default = "default_true")]
     apply_proxy_rules: bool,
 }
+
+impl Validate for AssistantForwardReq {}
 
 fn default_true() -> bool {
     true
@@ -986,8 +997,9 @@ async fn execute_forward_action(
             kind,
             method: req.method,
             url: req.url,
-            headers: req.headers,
+            headers: req.headers.into(),
             body: req.body,
+            body_encoding: None,
             note: None,
             tags: None,
             apply_proxy_rules: req.apply_proxy_rules,
@@ -1068,9 +1080,11 @@ impl AssistantAction {
     }
 }
 
-fn from_payload<T: for<'de> Deserialize<'de>>(payload: &Value) -> Result<T, String> {
-    serde_json::from_value(payload.clone())
-        .map_err(|e| format!("invalid assistant action payload: {e}"))
+fn from_payload<T: DeserializeOwned + Validate>(payload: &Value) -> Result<T, String> {
+    let invalid = |error: String| format!("invalid assistant action payload: {error}");
+    let value: T = serde_json::from_value(payload.clone()).map_err(|e| invalid(e.to_string()))?;
+    value.validate().map_err(invalid)?;
+    Ok(value)
 }
 
 fn stable_value_hash(value: &Value) -> String {
@@ -1103,6 +1117,7 @@ fn path_id<'a>(endpoint: &'a str, prefix: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::assistant_tools::read_rules;
     use super::*;
 
     #[test]
@@ -1266,6 +1281,45 @@ mod tests {
     }
 
     #[test]
+    fn hidden_secrets_are_never_saved() {
+        let propose = |proxy: &str| {
+            propose_action(json!({
+                "method": "POST",
+                "endpoint": "/admin/upstream-proxy",
+                "payload": { "upstream_proxy": proxy },
+            }))
+        };
+        assert!(propose("http://proxy.test:81").is_ok());
+        let refused = propose("http://[REDACTED]@proxy.test:81").unwrap_err();
+        assert!(refused.contains("in the UI"), "{refused}");
+    }
+
+    #[test]
+    fn propose_map_remote_needs_no_source_host() {
+        let by_path = propose_map_remote_action(json!({
+            "path": "/api/*",
+            "destination": "http://localhost:3000",
+        }))
+        .expect("map remote action");
+        assert_eq!(
+            by_path.payload["location"],
+            json!({ "path": "/api/*", "mode": "glob" })
+        );
+        assert_eq!(
+            by_path.summary,
+            "Map all traffic from /api/* to http://localhost:3000"
+        );
+
+        let everything = propose_map_remote_action(json!({ "destination": "a.test" }))
+            .expect("map remote action");
+        assert_eq!(everything.payload["location"], json!({ "mode": "glob" }));
+        assert_eq!(
+            everything.summary,
+            "Map all traffic from any host to https://a.test"
+        );
+    }
+
+    #[test]
     fn propose_map_remote_normalizes_ports_and_existing_scheme() {
         let action = propose_map_remote_action(json!({
             "source_host": "http://api.test.com:8080/v1",
@@ -1300,5 +1354,131 @@ mod tests {
         let right = json!({ "a": { "c": 3, "d": 4 }, "b": 2 });
 
         assert_eq!(stable_value_hash(&left), stable_value_hash(&right));
+        assert_ne!(stable_value_hash(&left), stable_value_hash(&json!({})));
+    }
+
+    #[tokio::test]
+    async fn webhooks_that_cannot_work_are_refused() {
+        let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
+        let state = AppState::for_tests(&directory).await;
+        for (url, events, reason) in [
+            ("ftp://a.test/", &["request_captured"][..], "scheme: ftp"),
+            ("http://a.test/", &[], "must include request_captured"),
+        ] {
+            let hook = json!({"url": url, "events": events});
+            let request = json!({"method": "POST", "endpoint": "/admin/webhooks", "payload": hook});
+            let action = propose_action(request).unwrap();
+            let refusal = execute_action_payload(&state, &action).await.unwrap_err();
+            assert!(refusal.contains(reason), "{refusal}");
+        }
+        assert!(state.webhooks.read().await.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Creates, changes and deletes one of each, as after a click on Confirm.
+    #[tokio::test]
+    async fn confirmed_actions_change_every_kind_of_rule() {
+        let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
+        let state = AppState::for_tests(&directory).await;
+        let run = async |method: &str, endpoint: String, payload: Value| {
+            let request = json!({"method": method, "endpoint": endpoint, "payload": payload});
+            let action = propose_action(request).unwrap();
+            let done = execute_action_payload(&state, &action).await;
+            done.unwrap_or_else(|error| panic!("{method} {endpoint}: {error}"))
+        };
+        let fixture = directory.to_string_lossy();
+        for (path, kind, rule, field, changed) in [
+            (
+                "rule-sets",
+                "rule_sets",
+                json!({"actions": [{"type": "set_status", "code": 201}]}),
+                "name",
+                "new",
+            ),
+            (
+                "map-remote-rules",
+                "map_remote",
+                json!({"destination": "http://a.test"}),
+                "name",
+                "new",
+            ),
+            (
+                "map-local-rules",
+                "map_local",
+                json!({"file_path": fixture}),
+                "name",
+                "new",
+            ),
+            (
+                "access-rules",
+                "access",
+                json!({"action": "block"}),
+                "action",
+                "allow",
+            ),
+            (
+                "breakpoints",
+                "breakpoints",
+                json!({"bp_type": "Request"}),
+                "bp_type",
+                "Response",
+            ),
+            (
+                "mock/rules",
+                "mock",
+                json!({"responses": [{"status": 200, "headers": {}, "body": ""}]}),
+                "name",
+                "new",
+            ),
+            (
+                "scripts",
+                "scripts",
+                json!({"code": "-- a"}),
+                "code",
+                "-- b",
+            ),
+            (
+                "webhooks",
+                "webhooks",
+                json!({"url": "http://192.0.2.1/", "events": ["request_captured"]}),
+                "url",
+                "http://192.0.2.2/",
+            ),
+        ] {
+            let last = async || {
+                let rules = if kind == "webhooks" {
+                    json!(*state.webhooks.read().await)
+                } else {
+                    read_rules(&state, json!({"resource": kind})).await.unwrap()
+                };
+                rules.as_array().unwrap().last().cloned()
+            };
+            let before = last().await;
+            let collection = format!("/admin/{path}");
+            let wrong = validate_action_payload_shape("POST", &collection, &json!("no rule"));
+            assert!(wrong.is_err(), "{path}");
+            let (created, _) = run("POST", collection.clone(), rule.clone()).await;
+            let id = created["id"].as_str().unwrap();
+            assert_eq!(last().await.unwrap()["id"], id, "{path}");
+
+            let mut rule = rule;
+            rule[field] = changed.into();
+            let item = format!("{collection}/{id}");
+            let wrong = validate_action_payload_shape("PUT", &item, &json!("no rule"));
+            assert!(wrong.is_err(), "{path}");
+            run("PUT", item.clone(), rule).await;
+            let saved = last().await.unwrap();
+            assert_eq!(
+                (&saved["id"], &saved[field]),
+                (&json!(id), &json!(changed)),
+                "{path}"
+            );
+
+            run("DELETE", item, Value::Null).await;
+            assert_eq!(last().await, before, "{path}");
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

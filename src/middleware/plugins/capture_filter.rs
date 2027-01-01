@@ -1,3 +1,5 @@
+use crate::core::forward::BodyHint;
+use crate::middleware::matcher::glob_match;
 use crate::middleware::{Middleware, MiddlewareAction, RequestContext};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -16,25 +18,29 @@ pub enum FilterMode {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CaptureFilterConfig {
     pub mode: FilterMode,
-    /// Substring-matched against request host. Case-insensitive.
+    /// Parts of host names, or globs for whole ones. Case-insensitive.
     pub hosts: Vec<String>,
 }
 
 impl CaptureFilterConfig {
     pub fn should_skip(&self, host: &str) -> bool {
-        let host_lc = host.to_lowercase();
+        let host = host.to_lowercase();
+        let listed = || self.hosts.iter().any(|pattern| names(pattern, &host));
         match self.mode {
             FilterMode::Disabled => false,
-            FilterMode::Allowlist => !self
-                .hosts
-                .iter()
-                .any(|h| host_lc.contains(h.to_lowercase().as_str())),
-            FilterMode::Denylist => self
-                .hosts
-                .iter()
-                .any(|h| host_lc.contains(h.to_lowercase().as_str())),
+            FilterMode::Allowlist => !listed(),
+            FilterMode::Denylist => listed(),
         }
     }
+}
+
+fn names(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.to_lowercase();
+    if !pattern.contains(['*', '?']) {
+        return host.contains(&pattern);
+    }
+    let without_port = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    glob_match(&pattern, host) || glob_match(&pattern, without_port)
 }
 
 pub struct CaptureFilterMiddleware {
@@ -53,13 +59,8 @@ impl Middleware for CaptureFilterMiddleware {
         "CaptureFilterMiddleware"
     }
 
-    fn body_hint(
-        &self,
-        _head: &crate::middleware::RequestContext,
-    ) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
+        BodyHint::PASSING
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
@@ -164,6 +165,18 @@ mod tests {
         let mut ctx = req_ctx("other.net");
         let action = mw.on_request(&mut ctx).await;
         assert_eq!(action, MiddlewareAction::Continue);
+    }
+
+    #[test]
+    fn globs_match_whole_hosts_on_any_port() {
+        let filter = CaptureFilterConfig {
+            mode: FilterMode::Denylist,
+            hosts: vec!["*.Example.com".into()],
+        };
+        assert!(filter.should_skip("api.example.com"));
+        assert!(filter.should_skip("api.example.com:8443"));
+        assert!(!filter.should_skip("example.com"));
+        assert!(!filter.should_skip("api.example.com.evil.net"));
     }
 
     #[test]

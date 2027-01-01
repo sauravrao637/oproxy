@@ -1,7 +1,8 @@
 [package]
 name = "oproxy"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
+rust-version = "1.98"
 build = "build.rs"
 license = "MIT"
 description = "Programmable HTTP/HTTPS proxy for inspecting, debugging, and manipulating network traffic"
@@ -33,20 +34,17 @@ path = "src/lib.rs"
 default = []
 # HTTP/3 (QUIC) support.
 http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:webpki-roots"]
-# OpenTelemetry export of per-exchange protocol spans. Gates the
-# per-exchange emission; the OTLP exporter layer (opentelemetry-otlp /
-# tracing-opentelemetry) is attached at the logging layer when enabled.
-otel = []
 
 [dependencies]
-tokio = { version = "1.53.1", features = ["full"] }
+tokio = { version = "1.53.5", features = ["full"] }
 axum = "0.8.9"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream", "http2"] }
 rcgen = "0.14.10"
-rustls = "0.23.45"
+rustls = "0.23.46"
+rustls-platform-verifier = "0.7.0"
 tokio-rustls = "0.26.5"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_yaml = "0.9.34+deprecated"
 tower = { version = "0.5.3", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["full"] }
@@ -60,7 +58,7 @@ regex = "1.13.1"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 flate2 = "1.1.10"
 brotli = "9.0.0"
-zstd = "0.14.0"
+zstd = "0.14.3"
 bytes = "1.12.1"
 indexmap = { version = "2.14.2", features = ["serde"] }
 hyper = { version = "1.11.1", features = ["http1", "http2", "server"] }
@@ -71,20 +69,24 @@ tracing-appender = "0.2.5"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 thiserror = "2.0.20"
 futures-util = "0.3.34"
+sync_wrapper = { version = "1", features = ["futures"] }
 base64 = "0.23.1"
+encoding_rs = "0.8.35"
+percent-encoding = "2.3"
 similar = "3.2.0"
 graphql-parser = "0.4.1"
 prost = "0.14.4"
+http-body = "1"
 http-body-util = "0.1.5"
 mlua = { version = "0.12.1", features = ["lua54", "vendored", "async", "send"] }
 hmac = "0.13"
 sha2 = "0.11"
 time = "0.3.55"
-tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = "0.30.0"
 quinn        = { version = "0.11.11", optional = true }
 h3           = { version = "0.0.8", optional = true }
 h3-quinn     = { version = "0.0.10", optional = true }
-webpki-roots = { version = "1.0.9", optional = true }
+webpki-roots = { version = "1.0.10", optional = true }
 h2 = {version = "0.4.19"}
 
 [profile.dev]
@@ -100,3 +102,7 @@ split-debuginfo = "unpacked"
 
 [profile.test.package."*"]
 debug = false
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1.53.5", features = ["test-util"] }

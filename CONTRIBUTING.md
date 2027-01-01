@@ -37,9 +37,9 @@ For questions, support, or general discussion, use [GitHub Discussions](https://
 
 ### Prerequisites
 
-- **Rust**: 1.85 or newer (edition 2024)
-- **Node.js**: 22 or newer
-- **Yarn**: 4.15.0 (managed via Corepack)
+- **Rust**: installed through [rustup](https://rustup.rs), which picks up the
+  version pinned in `rust-toolchain.toml`
+- **Node.js**: 22.12 or newer (npm is included)
 
 ### Initial Setup
 
@@ -54,18 +54,12 @@ For questions, support, or general discussion, use [GitHub Discussions](https://
    make setup
    # equivalent to: cargo xtask setup
    ```
-   This checks for required tooling (Node, Python, bash, yarn) and installs
+   This checks for required tooling (Node, npm, Python, bash) and installs
    a pre-commit hook that runs `cargo fmt --all -- --check`. On Windows,
    `cargo xtask setup` works from a plain cmd.exe/PowerShell — no Git
    Bash/WSL required.
 
-3. **Build the UI:**
-   ```bash
-   make ui
-   # equivalent to: cargo xtask build-ui
-   ```
-
-4. **Build and run:**
+3. **Build and run** (the first build also builds the UI):
    ```bash
    cargo run --release
    ```
@@ -75,7 +69,7 @@ For questions, support, or general discussion, use [GitHub Discussions](https://
    cargo run
    ```
 
-5. **Test the proxy:**
+4. **Test the proxy:**
    ```bash
    curl -x http://127.0.0.1:8080 http://example.com
    ```
@@ -156,7 +150,10 @@ This runs `cargo clippy --all-targets --all-features -- -D warnings`.
 
 ### Testing
 
-oproxy has three test suites:
+A bug fix comes with a test that fails without the fix. Undo the fix once and watch the test
+fail: a test that never failed proves nothing.
+
+oproxy has these test suites:
 
 #### Rust Unit and Integration Tests
 
@@ -166,7 +163,18 @@ make test-rust
 
 This runs `RUSTFLAGS="-D warnings" cargo test --all-features`, which:
 - Treats all warnings as errors
-- Tests all feature flags including `http3` and `otel`
+- Tests all feature flags such as `http3`
+
+Four of the integration tests guard what a proxy must never get wrong:
+
+- `tests/test_transparency.rs` sends random exchanges directly and through oproxy, and
+  compares the bytes. `PROPTEST_CASES` sets how many.
+- `tests/test_access.rs` asks for the admin API in every way there is, and compares who gets
+  in with one function that says who should.
+- `tests/test_traffic_changes.rs` applies every kind of change to every way of sending, and
+  compares what arrives with what the session shows.
+- `tests/test_failures.rs` covers sides that stall, leave or break off, full pools and
+  shutdown. `OPROXY_TEST_PATIENCE_SECS` sets how long the slow side waits.
 
 #### Browser Tests (Playwright)
 
@@ -184,15 +192,56 @@ This:
 To run browser tests manually:
 ```bash
 cd tests/browser
-yarn install --frozen-lockfile
-yarn test
+npm ci
+npm test
 ```
 
 Browser tests run against `http://localhost:18080` by default (set via `OPROXY_BASE_URL`).
 
 #### Python E2E Protocol Tests
 
-Protocol-level tests are in `tests/e2e_protocol_test.py` and `tests/proxy_tester.py`. These require Python and test protocol compliance.
+Protocol-level tests are in `tests/e2e_protocol_test.py` and `tests/proxy_tester.py`. `tests/qa_runner.py` builds and starts the proxy for each profile in `tests/qa-matrix.yaml`, then runs them:
+
+```bash
+python -m pip install -r tests/requirements.txt
+make test-qa
+# equivalent to: python tests/qa_runner.py all
+```
+
+#### Fuzzing
+
+Everything that reads bytes from the network or from a file has a target in
+`fuzz/fuzz_targets/`. It needs Linux, nightly Rust and `cargo install cargo-fuzz`:
+
+```bash
+make fuzz FUZZ_SECONDS=60
+```
+
+A failure leaves its input in `fuzz/artifacts/`. Turn it into a unit test next to the parser
+with the fix. When you add a parser, add a target, and turn on the three lints that the
+existing ones have at the top of the file: no unchecked arithmetic, indexing or slicing.
+
+#### Mutation Check
+
+Tests that pass may still notice nothing. This breaks the code you changed in small ways, one
+at a time, and lists the changes that no test notices. It needs
+`cargo install cargo-mutants --locked`:
+
+```bash
+make mutants BASE=origin/master
+```
+
+Add a test for each, unless the change does no harm. PRs that are not drafts get the list in the
+summary of the "Mutation check" workflow.
+
+#### Real Clients
+
+`tests/client_tests.py` sends traffic with curl, Python, Node.js, Java, Go, Chromium, Firefox
+and WebKit, each set up as its own documentation says. It needs Linux and these tools:
+
+```bash
+make test-clients
+```
 
 ### Full Pre-Release Check
 
@@ -223,8 +272,10 @@ oproxy/
 │   └── design/                    # React UI (separate package)
 ├── tests/
 │   ├── browser/                   # Playwright browser tests
+│   ├── clients/                   # Programs for the real-client tests
 │   ├── e2e_protocol_test.py       # Python protocol tests
 │   └── fixtures/                  # Test fixtures
+├── fuzz/                          # Fuzz targets (a separate workspace)
 ├── configs/
 │   └── default.yaml               # Default configuration
 ├── docs/                          # Documentation
@@ -233,12 +284,10 @@ oproxy/
 
 ### UI Development
 
-The React UI lives in `src/design/` and is built separately:
+The React UI lives in `src/design/`. Rebuild it after changing it:
 
 ```bash
-cd src/design
-yarn install --frozen-lockfile
-yarn build
+cargo xtask build-ui
 ```
 
 The build produces `dist/index.html`, `dist/assets/app.js`, and `dist/assets/app.css`, which are embedded into the Rust binary via `build.rs`.
@@ -275,7 +324,7 @@ The UI in `src/design/` uses:
 - React 19
 - Vite for building
 - ES modules (`"type": "module"`)
-- Yarn 4.15.0 (Berry) with `--immutable` flag
+- npm, with versions pinned in `package-lock.json`
 
 ### Commit Messages
 
@@ -295,7 +344,7 @@ Closes #123
 
 ## Pull Request Process
 
-1. **Fork** the repository and create a feature branch from `master`
+1. **Fork** the repository and create a feature branch from the current development branch, such as `v0.1.12-dev`, or from `master` if there is none
 2. **Make your changes** following the code style guidelines
 3. **Add tests** for new functionality
 4. **Run all checks**: `make check`
@@ -320,16 +369,20 @@ Pull requests must pass:
 - `cargo fmt -- --check`
 - `make lint`
 - `make test-rust`
+- `make test-qa`
 - `cargo audit` (security audit for dependencies)
+- `cargo test` from a fresh clone on Windows and macOS
+- the browser tests
+- a minute of fuzzing for each parser
 
-Browser tests are currently optional in CI (commented out) but recommended to run locally.
+"All checks passed" sums them up. Every night, `nightly.yaml` runs the failure tests with long
+waits, the real clients and three hours of load. Every week, `fuzz.yaml` fuzzes for longer.
 
 ## Feature Flags
 
 oproxy uses Cargo feature flags for optional functionality:
 
 - **`http3`**: HTTP/3 (QUIC) support using quinn and h3
-- **`otel`**: OpenTelemetry export for protocol spans
 
 Build with features:
 ```bash
@@ -365,7 +418,7 @@ Update relevant docs when adding features or changing behavior.
 
 ## Security
 
-**Do not open issues for security vulnerabilities.** See [SECURITY.md](docs/security.md) for responsible disclosure guidelines.
+**Do not open issues for security vulnerabilities.** Contact the maintainer, [sauravrao637](https://github.com/sauravrao637), privately instead. [Security](docs/security.md) describes what oproxy protects.
 
 ## Questions?
 

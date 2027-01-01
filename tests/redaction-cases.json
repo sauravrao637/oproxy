@@ -1,0 +1,32 @@
+[
+  { "name": "form field", "input": "api_key=abc123&name=dev", "expected": "api_key=[redacted]&name=dev" },
+  { "name": "bare token in text", "input": "hi token=abc123", "expected": "hi token=[redacted]" },
+  { "name": "value with spaces", "input": "PASSWORD=my pass phrase\nname=dev", "expected": "PASSWORD=[redacted]\nname=dev" },
+  { "name": "header line", "input": "> Authorization: Bearer abc123\n> Accept: */*", "expected": "> Authorization: [redacted]\n> Accept: */*" },
+  { "name": "cookie line", "input": "Set-Cookie: sid=abc123; Path=/", "expected": "Set-Cookie: [redacted]" },
+  { "name": "URL query", "input": "https://x.test/a?user=dev&access_token=abc123&page=2", "expected": "https://x.test/a?user=dev&access_token=[redacted]&page=2" },
+  { "name": "nested form field", "input": "user%5Bpassword%5D=abc123&user[token]=abc123&a=b", "expected": "user%5Bpassword%5D=[redacted]&user[token]=[redacted]&a=b" },
+  { "name": "truncated JSON", "input": "{\"token\": \"abc123\", \"name\": \"dev", "expected": "{\"token\": \"[redacted]\", \"name\": \"dev" },
+  { "name": "JSON cut inside the secret", "input": "{\"client_secret\":\"abc 12", "expected": "{\"client_secret\":\"[redacted]" },
+  { "name": "escaped JSON in text", "input": "log: {\\\"token\\\":\\\"abc123\\\",\\\"name\\\":\\\"dev\\\"}", "expected": "log: {\\\"token\\\":\\\"[redacted]\\\",\\\"name\\\":\\\"dev\\\"}" },
+  { "name": "camelCase JSON key", "input": "{\"accessToken\":\"abc123\"}", "expected": "{\n  \"accessToken\": \"[redacted]\"\n}" },
+  { "name": "URL inside JSON", "input": "{\"next\":\"https://x.test/?token=abc123\"}", "expected": "{\n  \"next\": \"https://x.test/?token=[redacted]\"\n}" },
+  { "name": "lookalike keys stay", "input": "maxTokens=5&tokenizer=bpe&author=dev", "expected": "maxTokens=5&tokenizer=bpe&author=dev" },
+  { "name": "label without a value stays", "input": "<label>Password:</label>", "expected": "<label>Password:</label>" },
+  { "name": "multipart form field", "input": "--b\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\ndev\r\n--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nmy pass\r\n--b--", "expected": "--b\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\ndev\r\n--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n[redacted]\r\n--b--" },
+  {
+    "name": "password in an address",
+    "input": "db=postgres://app:p@ss:1@db.test:5432/x http://u:pw@h/",
+    "expected": "db=postgres://app:[redacted]@db.test:5432/x http://u:[redacted]@h/"
+  },
+  {
+    "name": "port is not a password",
+    "input": "http://a.test:8080/x@y https://a.test/b:c@d",
+    "expected": "http://a.test:8080/x@y https://a.test/b:c@d"
+  },
+  {"name": "private key and passphrase", "input": "{\"db_pwd\":\"abc123\",\"passphrase\":\"abc 123\",\"private_key\":\"abc123\"}", "expected": "{\n  \"db_pwd\": \"[redacted]\",\n  \"passphrase\": \"[redacted]\",\n  \"private_key\": \"[redacted]\"\n}"},
+  {"name": "XML password", "input": "<u:user id=\"1\"><name>dev</name><u:Password type=\"x\">abc123</u:Password><pwd><![CDATA[a<b]]></pwd></u:user>", "expected": "<u:user id=\"1\"><name>dev</name><u:Password type=\"x\">[redacted]</u:Password><pwd>[redacted]</pwd></u:user>"},
+  {"name": "token without a name", "input": "see eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln_-x, ok", "expected": "see [redacted], ok"},
+  {"name": "signed URL", "input": "https://x.test/cb?code=abc123&state=1&X-Amz-Signature=abc123&sig=a%2Fb#top", "expected": "https://x.test/cb?code=[redacted]&state=1&X-Amz-Signature=[redacted]&sig=[redacted]#top"},
+  {"name": "code outside a URL stays", "input": "{\"code\":404,\"signature\":\"fn(a)\"}", "expected": "{\n  \"code\": 404,\n  \"signature\": \"fn(a)\"\n}"}
+]

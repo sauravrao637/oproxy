@@ -2,7 +2,18 @@
 //!
 //! Defines protocol context, body-access requirements, and forwarding plans.
 
+use crate::core::engine::is_binary_content_type;
+use crate::middleware::header_value;
+use crate::middleware::plugins::graphql_inspector::GraphQLInspectorMiddleware;
 use serde::{Deserialize, Serialize};
+
+/// How many headers an HTTP/1 message may have, on either side. The HTTP library would
+/// refuse more than 100, which servers and clients do not.
+pub(crate) const MAX_HTTP1_HEADERS: usize = 1024;
+
+/// How large the headers of an HTTP/2 message may be, on either side. The HTTP library
+/// would refuse more than 16 KB, which large cookies and tokens reach.
+pub(crate) const MAX_HTTP2_HEADER_BYTES: u32 = 1024 * 1024;
 
 /// Protocol family on one side of a proxied exchange. This is deliberately
 /// transport-shaped, not feature-shaped: rules and plugins should reason about
@@ -63,6 +74,45 @@ pub enum ApplicationProtocol {
 }
 
 impl ApplicationProtocol {
+    /// What the headers of a request or a reply announce.
+    pub fn of(headers: &crate::middleware::HeaderMap) -> Self {
+        let accept = header_value(headers, "accept").unwrap_or_default();
+        let wants_events = accept.to_ascii_lowercase().contains("text/event-stream");
+        match Self::of_body(headers) {
+            Self::Grpc => Self::Grpc,
+            _ if wants_events => Self::Sse,
+            of_body => of_body,
+        }
+    }
+
+    /// What the headers say about the body itself, whatever the client accepts.
+    pub(crate) fn of_body(headers: &crate::middleware::HeaderMap) -> Self {
+        let content_type = header_value(headers, "content-type")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if content_type.starts_with("application/grpc") {
+            Self::Grpc
+        } else if content_type.starts_with("text/event-stream") {
+            Self::Sse
+        } else if content_type.contains("graphql") {
+            Self::Graphql
+        } else if content_type.contains("json") {
+            Self::Json
+        } else if is_binary_content_type(&content_type) {
+            Self::Binary
+        } else {
+            Self::Http
+        }
+    }
+
+    /// What a request is once its body is known. Most GraphQL calls name JSON as their type.
+    pub fn of_request(headers: &crate::middleware::HeaderMap, body: &[u8]) -> Self {
+        match GraphQLInspectorMiddleware::inspect(headers, body) {
+            Some(_) => Self::Graphql,
+            None => Self::of(headers),
+        }
+    }
+
     pub fn match_value(self) -> &'static str {
         match self {
             ApplicationProtocol::Http => "http",
@@ -154,14 +204,14 @@ impl ProtocolContext {
         }
     }
 
-    /// Protocol identity for a raw SOCKS5 tunnel (opaque bytes, no HTTP).
-    pub fn socks5_tunnel() -> Self {
+    /// Protocol identity for a tunnel (opaque bytes, no HTTP).
+    pub fn tunnel(downstream: WireProtocol, scheme: impl Into<String>) -> Self {
         Self {
-            downstream: WireProtocol::Socks5,
+            downstream,
             upstream: None,
             application: ApplicationProtocol::Binary,
             body_mode: BodyMode::Tunnel,
-            scheme: "socks5".to_string(),
+            scheme: scheme.into(),
             connection_id: None,
             stream_id: None,
         }
@@ -199,6 +249,13 @@ pub enum BodyHint {
     FullBody,
     /// Observe the streamed body without mutating it (inspectors).
     StreamingInspect { granularity: Granularity },
+}
+
+impl BodyHint {
+    /// For plugins that look at bodies only while they pass, or not at all.
+    pub const PASSING: Self = Self::StreamingInspect {
+        granularity: Granularity::Bytes,
+    };
 }
 
 impl Default for BodyHint {

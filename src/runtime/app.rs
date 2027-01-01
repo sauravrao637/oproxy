@@ -8,10 +8,12 @@ use crate::transport::socks5::ProxySocks5Service;
 use crate::transport::{TransportContext, http::ProxyHttpService};
 
 use super::StartupError;
+use super::listeners::{Sockets, with_certificate};
 
 struct RuntimeTimeouts {
-    connect: Duration,
-    handshake: Duration,
+    connect: Option<Duration>,
+    handshake: Option<Duration>,
+    idle: Option<Duration>,
     shutdown_grace: Duration,
 }
 
@@ -23,9 +25,11 @@ struct BoundListeners {
     http3: Option<h3_quinn::quinn::Endpoint>,
 }
 
-pub(crate) async fn run() -> Result<(), StartupError> {
-    let (config, config_info, config_warnings) = crate::config::Config::load_with_diagnostics();
-    let _logging_guard = super::logging::setup_logging(&config);
+/// Runs oproxy until it is told to stop.
+pub async fn run() -> Result<(), StartupError> {
+    crate::transport::tls::install_default_crypto_provider();
+    let (config, config_info, config_warnings) = crate::config::Config::load_with_diagnostics()?;
+    let _logging_guard = super::logging::setup_logging(&config)?;
 
     // Config-phase diagnostics are buffered by `load_with_diagnostics()` because
     // no tracing subscriber exists yet at that point; flush them now that
@@ -37,7 +41,8 @@ pub(crate) async fn run() -> Result<(), StartupError> {
         tracing::warn!(warning = %w, "Config validation");
     }
 
-    let services = super::state::build_runtime_services(&config).await?;
+    let sockets = Sockets::bind(&config).await?;
+    let services = super::state::build_runtime_services(&config, sockets.ports()).await?;
     let timeouts = build_timeouts(&config);
 
     // Best-effort, non-blocking update check (notify only).
@@ -47,7 +52,13 @@ pub(crate) async fn run() -> Result<(), StartupError> {
         ));
     }
 
-    let listeners = bind_listeners(&config, &services.ca).await?;
+    let listeners = BoundListeners {
+        http: sockets.http,
+        https: with_certificate(sockets.https, &config, &services.ca).await,
+        socks5: sockets.socks5,
+        #[cfg(feature = "http3")]
+        http3: super::listeners::bind_http3_listener(&config, &services.ca).await,
+    };
     log_startup_summary(&config, &listeners);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -128,7 +139,7 @@ enum Severity {
 /// True for addresses that are only reachable from the machine oproxy runs
 /// on. Anything else (a wildcard bind or a specific LAN/public interface) is
 /// reachable from other machines and changes what "no admin token" means.
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     host == "127.0.0.1" || host == "localhost" || host == "::1" || host.starts_with("127.")
 }
@@ -197,17 +208,11 @@ fn security_summary_lines(
                 .to_string(),
         ));
     } else {
-        // Non-loopback bind with no token: config validation already warns
-        // for the wildcard case (0.0.0.0/::); this also covers a specific
-        // non-loopback interface (e.g. a LAN IP). Either way, this is the
-        // exposure that matters at a glance during startup.
         lines.push((
-            Severity::Warn,
-            format!(
-                "Admin auth     none - admin UI has no token and is reachable from the network \
-                 (bind_host={}) - set OPROXY_ADMIN_TOKEN",
-                config.bind_host
-            ),
+            Severity::Info,
+            "Admin auth     none - only this machine can open the admin UI; others need \
+             OPROXY_ALLOW_REMOTE_ADMIN=true and an OPROXY_ADMIN_TOKEN"
+                .to_string(),
         ));
     }
 
@@ -238,65 +243,42 @@ fn log_security_summary(config: &crate::config::Config, ui_host: &str) {
 }
 
 fn build_timeouts(config: &crate::config::Config) -> RuntimeTimeouts {
+    let limit = |seconds| (seconds > 0).then(|| Duration::from_secs(seconds));
     RuntimeTimeouts {
-        connect: Duration::from_secs(config.connect_timeout_secs),
-        handshake: Duration::from_secs(config.handshake_timeout_secs),
+        connect: limit(config.connect_timeout_secs),
+        handshake: limit(config.handshake_timeout_secs),
+        idle: limit(config.idle_timeout_secs),
         shutdown_grace: Duration::from_secs(config.shutdown_grace_secs),
     }
 }
 
-async fn bind_listeners(
-    config: &crate::config::Config,
-    ca: &std::sync::Arc<crate::certs::CertificateAuthority>,
-) -> Result<BoundListeners, StartupError> {
-    Ok(BoundListeners {
-        http: super::listeners::bind_http_listener(config).await?,
-        https: super::listeners::bind_https_listener(config, ca).await?,
-        socks5: super::listeners::bind_socks5_listener(config).await?,
-
-        #[cfg(feature = "http3")]
-        http3: super::listeners::bind_http3_listener(config, ca).await,
-    })
-}
-
 fn build_control_plane_app(state: Arc<super::state::AppState>) -> axum::Router {
-    control_plane::control_plane_router(state.clone()).layer(axum::middleware::from_fn_with_state(
-        state,
-        control_plane::proxy_dispatch_layer,
-    ))
+    // A router applies its layers after matching a route, and adds `Allow` to the
+    // reply. The outer one has no routes, so that proxied traffic meets none.
+    axum::Router::new()
+        .fallback_service(control_plane::control_plane_router(state.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            control_plane::proxy_dispatch_layer,
+        ))
 }
 
-fn build_http_service(
-    state: Arc<super::state::AppState>,
+fn build_transport_context(
+    state: &super::state::AppState,
     config: &crate::config::Config,
     timeouts: &RuntimeTimeouts,
     supervisor: &super::supervisor::RuntimeSupervisor,
-) -> ProxyHttpService {
-    let app = build_control_plane_app(state.clone());
-
-    let context = TransportContext {
+) -> TransportContext {
+    TransportContext {
         session_manager: state.session_manager.clone(),
         breakpoint_manager: state.breakpoint_manager.clone(),
         mock_rules: state.mock_rules.clone(),
+        access_rules: state.access_rules.clone(),
+        capture_filter: state.capture_filter.clone(),
         engine: state.proxy_engine.clone(),
         dns_overrides: state.dns_overrides.clone(),
         connections: supervisor.connections(),
         inspect_ws_frames: config.inspect_ws_frames,
-        connect_timeout: timeouts.connect,
-        handshake_timeout: timeouts.handshake,
-    };
-
-    ProxyHttpService::new(app, context)
-}
-
-fn build_socks5_service(
-    state: Arc<super::state::AppState>,
-    timeouts: &RuntimeTimeouts,
-) -> ProxySocks5Service {
-    ProxySocks5Service {
-        engine: state.proxy_engine.clone(),
-        dns: state.dns_overrides.clone(),
-        mock_rules: state.mock_rules.clone(),
         connect_timeout: timeouts.connect,
         handshake_timeout: timeouts.handshake,
     }
@@ -316,13 +298,16 @@ fn spawn_runtime_listeners(
         std::sync::atomic::Ordering::Relaxed,
     );
 
-    let http_service = build_http_service(state.clone(), config, timeouts, supervisor);
-    let socks5_service = build_socks5_service(state.clone(), timeouts);
+    let context = build_transport_context(&state, config, timeouts, supervisor);
+    let http_service =
+        ProxyHttpService::new(build_control_plane_app(state.clone()), context.clone());
+    let socks5_service = ProxySocks5Service { context };
 
     super::listeners::spawn_http_listener(
         listeners.http,
         http_service.clone(),
         shutdown_rx.clone(),
+        timeouts.idle,
         supervisor,
     );
 
@@ -331,6 +316,7 @@ fn spawn_runtime_listeners(
         http_service,
         shutdown_rx.clone(),
         timeouts.handshake,
+        timeouts.idle,
         supervisor,
     );
 
@@ -338,6 +324,7 @@ fn spawn_runtime_listeners(
         listeners.socks5,
         socks5_service,
         shutdown_rx.clone(),
+        timeouts.idle,
         supervisor,
     );
 
@@ -360,7 +347,12 @@ async fn wait_for_shutdown(
     tracing::info!("Shutdown signal received; stopping listeners");
     let _ = shutdown_tx.send(true);
 
-    supervisor.drain(shutdown_grace).await;
+    tokio::select! {
+        _ = supervisor.drain(shutdown_grace) => {}
+        _ = super::shutdown::wait_for_signal() => {
+            tracing::warn!("Second shutdown signal received; closing open connections");
+        }
+    }
 
     tracing::info!("Proxy stopped");
 }
@@ -388,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn security_summary_warns_when_non_loopback_bind_has_no_admin_token() {
+    fn security_summary_says_who_can_open_the_ui_without_a_token() {
         let mut config = base_config();
         config.bind_host = "192.168.1.5".to_string();
         config.admin_token = None;
@@ -397,8 +389,11 @@ mod tests {
             .iter()
             .find(|(_, msg)| msg.starts_with("Admin auth"))
             .expect("admin auth line present");
-        assert_eq!(admin_line.0, Severity::Warn, "{}", admin_line.1);
-        assert!(admin_line.1.contains("reachable from the network"));
+        assert!(
+            admin_line.1.contains("only this machine"),
+            "{}",
+            admin_line.1
+        );
     }
 
     #[test]

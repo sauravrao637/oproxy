@@ -12,13 +12,12 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::AppState;
-use crate::api::{
-    SessionFileRequest, SessionListFilter, SessionListOptions, SessionSort, SessionSortDirection,
-};
+use crate::api::{SessionListFilter, SessionListOptions, SessionSort, SessionSortDirection};
 use crate::diff::diff_exchanges;
+use crate::transport::http::ShutdownSignal;
+use crate::transport::lifecycle::wait_for_shutdown;
 
 use super::metrics::record_endpoint_timing;
-use super::storage_paths::{resolve_storage_file_for_read, resolve_storage_file_for_write};
 use super::workspace::{SessionsViewState, SortDirection as WorkspaceSortDirection};
 
 #[derive(serde::Deserialize, Default)]
@@ -280,10 +279,8 @@ pub(super) fn aggregate_protocol_metrics(
         if let Some(p) = ex.metrics.as_ref().and_then(|x| x.protocol.clone()) {
             *upstream.entry(p).or_default() += 1;
         }
-        *downstream.entry(downstream_protocol_label(ex)).or_default() += 1;
-        *application
-            .entry(application_protocol_label(ex))
-            .or_default() += 1;
+        *downstream.entry(ex.wire_label()).or_default() += 1;
+        *application.entry(ex.app_label().to_string()).or_default() += 1;
         *source.entry(source_label(ex.source)).or_default() += 1;
         let code = ex
             .metrics
@@ -293,6 +290,7 @@ pub(super) fn aggregate_protocol_metrics(
             .unwrap_or(0);
         let class = match code {
             0 => "pending",
+            100..=199 => "1xx",
             200..=299 => "2xx",
             300..=399 => "3xx",
             400..=499 => "4xx",
@@ -335,56 +333,6 @@ pub(super) fn aggregate_protocol_metrics(
     m.latency_p95_ms = pct(0.95);
     m.latency_max_ms = latencies.last().copied().unwrap_or(0);
     m
-}
-
-fn downstream_protocol_label(ex: &crate::session::Exchange) -> String {
-    if let Some(ctx) = &ex.protocol_context {
-        return ctx.downstream.label().to_string();
-    }
-    match ex.downstream_protocol.as_deref() {
-        Some("admin") | None => ex
-            .metrics
-            .as_ref()
-            .and_then(|m| m.protocol.clone())
-            .unwrap_or_else(|| "HTTP/1.1".to_string()),
-        Some(label) => label.to_string(),
-    }
-}
-
-fn application_protocol_label(ex: &crate::session::Exchange) -> String {
-    if let Some(ctx) = &ex.protocol_context {
-        return match ctx.application {
-            crate::core::forward::ApplicationProtocol::Grpc => "gRPC".to_string(),
-            crate::core::forward::ApplicationProtocol::Http
-                if matches!(
-                    ctx.downstream,
-                    crate::core::forward::WireProtocol::WebSocket
-                ) =>
-            {
-                "WebSocket".to_string()
-            }
-            crate::core::forward::ApplicationProtocol::Http
-                if matches!(ctx.body_mode, crate::core::forward::BodyMode::Tunnel) =>
-            {
-                "Tunnel".to_string()
-            }
-            _ => "HTTP".to_string(),
-        };
-    }
-    if ex.request.method.eq_ignore_ascii_case("WS") {
-        "WebSocket".to_string()
-    } else if ex
-        .inspector_data
-        .as_ref()
-        .and_then(|i| i.grpc.as_ref())
-        .is_some()
-    {
-        "gRPC".to_string()
-    } else if matches!(ex.downstream_protocol.as_deref(), Some("SOCKS5")) {
-        "Tunnel".to_string()
-    } else {
-        "HTTP".to_string()
-    }
 }
 
 fn source_label(source: crate::session::SessionSource) -> String {
@@ -460,16 +408,10 @@ pub(super) async fn list_sessions(
 }
 
 fn session_filter_from_workspace(view: &SessionsViewState) -> SessionListFilter {
-    let mut methods = view.methods.clone();
-    if methods.iter().any(|m| m.eq_ignore_ascii_case("GET"))
-        && !methods.iter().any(|m| m.eq_ignore_ascii_case("WS"))
-    {
-        methods.push("WS".to_string());
-    }
     SessionListFilter {
         query: view.query.clone(),
         regex: view.regex,
-        methods: Some(methods),
+        methods: Some(view.methods.clone()),
         status_buckets: Some(view.status_buckets.clone()),
         host_focus: view.host_focus.clone(),
         host_filter: view.host_filter.clone(),
@@ -504,6 +446,7 @@ fn parse_sort_dir(value: Option<&str>) -> SessionSortDirection {
 /// once and re-fetch sessions on each event rather than polling every 2 s.
 pub(super) async fn sessions_stream(
     State(state): State<Arc<AppState>>,
+    shutdown: Option<axum::Extension<ShutdownSignal>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
     let rx = state.session_manager.subscribe();
     let stream = BroadcastStream::new(rx).map(|result| {
@@ -515,6 +458,15 @@ pub(super) async fn sessions_stream(
             Err(_) => r#"{"kind":"reload"}"#.to_string(),
         };
         Ok::<_, std::convert::Infallible>(Event::default().data(data))
+    });
+    // This stream never ends by itself, and would hold up a shutdown.
+    let stream = futures_util::StreamExt::take_until(stream, async move {
+        match shutdown {
+            Some(axum::Extension(ShutdownSignal(mut shutdown))) => {
+                wait_for_shutdown(&mut shutdown).await;
+            }
+            None => std::future::pending().await,
+        }
     });
     Sse::new(stream).keep_alive(
         axum::response::sse::KeepAlive::new()
@@ -644,6 +596,7 @@ pub(super) async fn get_session_timing(
 pub(super) struct DiffQuery {
     a: String,
     b: String,
+    raw: Option<bool>,
 }
 
 pub(super) async fn diff_sessions(
@@ -670,7 +623,12 @@ pub(super) async fn diff_sessions(
                 .into_response();
         }
     };
-    axum::Json(diff_exchanges(&a, &b)).into_response()
+    let redact = !q.raw.unwrap_or(false);
+    // Large bodies take a while to compare, so stay off the async workers.
+    match tokio::task::spawn_blocking(move || diff_exchanges(&a, &b, redact)).await {
+        Ok(diff) => axum::Json(diff).into_response(),
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -681,14 +639,8 @@ pub(super) struct CurlImportBody {
 pub(super) async fn import_curl(
     axum::extract::Json(body): axum::extract::Json<CurlImportBody>,
 ) -> impl IntoResponse {
-    match crate::export::parse_curl(&body.curl) {
-        Ok(parsed) => axum::Json(serde_json::json!({
-            "method": parsed.method,
-            "url": parsed.url,
-            "headers": parsed.headers,
-            "body": parsed.body,
-        }))
-        .into_response(),
+    match crate::curl::parse(&body.curl) {
+        Ok(request) => axum::Json(request).into_response(),
         Err(e) => (
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             axum::Json(serde_json::json!({ "error": e })),
@@ -730,54 +682,6 @@ pub(super) async fn clear_sessions(State(state): State<Arc<AppState>>) -> impl I
     axum::http::StatusCode::OK
 }
 
-pub(super) async fn save_sessions(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Json(req): axum::extract::Json<SessionFileRequest>,
-) -> impl IntoResponse {
-    let path = match resolve_storage_file_for_write(&state.storage_path, &req.path) {
-        Ok(path) => path,
-        Err(e) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({ "error": e })),
-            )
-                .into_response();
-        }
-    };
-    match state
-        .api_handler
-        .save_session(path.to_string_lossy().to_string())
-        .await
-    {
-        Ok(_) => axum::http::StatusCode::OK.into_response(),
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-    }
-}
-
-pub(super) async fn load_sessions(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Json(req): axum::extract::Json<SessionFileRequest>,
-) -> impl IntoResponse {
-    let path = match resolve_storage_file_for_read(&state.storage_path, &req.path) {
-        Ok(path) => path,
-        Err(e) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({ "error": e })),
-            )
-                .into_response();
-        }
-    };
-    match state
-        .api_handler
-        .load_session(path.to_string_lossy().to_string())
-        .await
-    {
-        Ok(_) => axum::http::StatusCode::OK.into_response(),
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-    }
-}
-
 #[derive(serde::Deserialize)]
 pub(super) struct ImportRequest {
     sessions: Vec<crate::session::Exchange>,
@@ -789,15 +693,28 @@ fn bool_true() -> bool {
     true
 }
 
+/// Import `sessions` and wait until they are readable. Imports are queued to
+/// the background writer, so replying earlier would let a client that reads a
+/// session straight away get "session not found".
+async fn import_and_wait(
+    session_manager: &crate::session::SharedSessionManager,
+    sessions: Vec<crate::session::Exchange>,
+    merge: bool,
+) -> usize {
+    if !merge {
+        session_manager.clear_sessions();
+    }
+    let count = sessions.len();
+    session_manager.import_sessions(sessions);
+    session_manager.flush().await;
+    count
+}
+
 pub(super) async fn import_sessions(
     State(state): State<Arc<AppState>>,
     axum::extract::Json(req): axum::extract::Json<ImportRequest>,
 ) -> impl IntoResponse {
-    if !req.merge {
-        state.session_manager.clear_sessions();
-    }
-    let count = req.sessions.len();
-    state.session_manager.import_sessions(req.sessions);
+    let count = import_and_wait(&state.session_manager, req.sessions, req.merge).await;
     axum::Json(serde_json::json!({ "imported": count }))
 }
 
@@ -830,19 +747,22 @@ pub(super) async fn export_har(
         }
         map
     };
-    let har = if q.raw.unwrap_or(false) {
-        crate::har::exchanges_to_har(&exchanges)
+    let (har, disposition) = if q.raw.unwrap_or(false) {
+        (
+            crate::har::exchanges_to_har(&exchanges),
+            "attachment; filename=\"capture-raw.har\"",
+        )
     } else {
-        crate::har::exchanges_to_har_redacted(&exchanges)
+        (
+            crate::har::exchanges_to_har_redacted(&exchanges),
+            "attachment; filename=\"capture.har\"",
+        )
     };
     match serde_json::to_string_pretty(&har) {
         Ok(json) => (
             [
                 (header::CONTENT_TYPE, "application/json"),
-                (
-                    header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"capture.har\"",
-                ),
+                (header::CONTENT_DISPOSITION, disposition),
             ],
             json,
         )
@@ -862,12 +782,8 @@ pub(super) async fn import_har(
     axum::extract::Query(q): axum::extract::Query<HarImportQuery>,
     axum::extract::Json(har): axum::extract::Json<crate::har::Har>,
 ) -> impl IntoResponse {
-    if !q.merge {
-        state.session_manager.clear_sessions();
-    }
     let exchanges: Vec<_> = crate::har::har_to_exchanges(&har);
-    let count = exchanges.len();
-    state.session_manager.import_sessions(exchanges);
+    let count = import_and_wait(&state.session_manager, exchanges, q.merge).await;
     axum::Json(serde_json::json!({ "imported": count }))
 }
 
@@ -876,6 +792,24 @@ mod tests {
     use super::{aggregate_connections, peak_concurrency};
     use crate::middleware::RequestContext;
     use crate::session::Exchange;
+
+    #[tokio::test]
+    async fn imported_sessions_are_readable_when_import_returns() {
+        let sessions: crate::session::SharedSessionManager =
+            std::sync::Arc::new(crate::session::SessionManager::new(10));
+        let exchange = |id: &str| ex(id, None, None, "example.com", "/");
+
+        let count = super::import_and_wait(&sessions, vec![exchange("first")], true).await;
+        assert_eq!(count, 1);
+        assert!(sessions.get_session("first").is_some());
+
+        super::import_and_wait(&sessions, vec![exchange("merged")], true).await;
+        assert_eq!(sessions.get_all_sessions().len(), 2);
+
+        super::import_and_wait(&sessions, vec![exchange("replacement")], false).await;
+        assert_eq!(sessions.get_all_sessions().len(), 1);
+        assert!(sessions.get_session("replacement").is_some());
+    }
 
     #[test]
     fn peak_concurrency_serial_intervals_is_one() {

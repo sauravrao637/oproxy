@@ -39,18 +39,13 @@ jobs:
         with:
           node-version: '22.x'
 
-      - name: Enable Corepack
-        run: |
-          corepack enable
-          corepack prepare yarn@4.15.0 --activate
-
       # `cargo xtask build-ui` (xtask/src/main.rs) — same command as `make ui`
       # locally, so this step can't drift from what contributors run.
       - name: Build UI
         run: cargo xtask build-ui
 
       - name: Rust tests
-        run: RUSTFLAGS="-D warnings" cargo test
+        run: make test-rust
 
       # `cargo xtask check-dist` (xtask/src/main.rs) — same command as
       # `make check-dist` locally.

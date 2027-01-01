@@ -1,5 +1,9 @@
+use crate::core::forward::BodyHint;
 use crate::middleware::matcher::{Location, MatchTarget};
-use crate::middleware::{InterceptedResponse, Middleware, MiddlewareAction, RequestContext};
+use crate::middleware::{
+    InterceptedResponse, Middleware, MiddlewareAction, RequestContext, hint_for_rules,
+};
+use crate::session::{FlowShortCircuitReason, RequestFlowEvent};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -38,6 +42,19 @@ impl AccessRule {
 
 pub type SharedAccessRules = Arc<RwLock<Vec<AccessRule>>>;
 
+/// Whether the rules keep a request from its server: a block rule matches it, or
+/// there are allow rules and none does.
+pub fn is_blocked(rules: &[AccessRule], target: &MatchTarget) -> bool {
+    let of = |action| {
+        rules
+            .iter()
+            .filter(move |rule| rule.enabled && rule.action == action)
+    };
+    let applies = |rule: &AccessRule| rule.location.matches(target);
+    of(AccessAction::Block).any(applies)
+        || (of(AccessAction::Allow).next().is_some() && !of(AccessAction::Allow).any(applies))
+}
+
 pub struct AccessControlMiddleware {
     pub rules: SharedAccessRules,
 }
@@ -58,7 +75,7 @@ impl AccessControlMiddleware {
             )]),
             body: Bytes::from("Blocked by access control rule"),
             tags: vec!["access-blocked".to_string()],
-            served_mock: None,
+            ..Default::default()
         }
     }
 }
@@ -69,45 +86,26 @@ impl Middleware for AccessControlMiddleware {
         "AccessControlMiddleware"
     }
 
-    fn body_hint(
-        &self,
-        _head: &crate::middleware::RequestContext,
-    ) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
+        // They are being edited right now, so assume that one applies.
+        let Ok(rules) = self.rules.try_read() else {
+            return BodyHint::FullBody;
+        };
+        let enabled = rules.iter().filter(|rule| rule.enabled);
+        hint_for_rules(head, enabled.map(|rule| (&rule.location, false)))
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
-        let rules = self.rules.read().await;
-        let enabled: Vec<&AccessRule> = rules.iter().filter(|r| r.enabled).collect();
-        if enabled.is_empty() {
-            return MiddlewareAction::Continue;
+        if is_blocked(&self.rules.read().await, &MatchTarget::from_request(ctx)) {
+            ctx.mock_response = Some(Self::block_response(403));
+            ctx.push_flow(RequestFlowEvent::ShortCircuited {
+                reason: FlowShortCircuitReason::AccessDenied,
+                status: 403,
+                rule_id: None,
+                rule_name: None,
+            });
+            return MiddlewareAction::StopAndReturn;
         }
-
-        let target = MatchTarget::from_request(ctx);
-
-        // Block rules: any match → 403 immediately.
-        for rule in enabled.iter().filter(|r| r.action == AccessAction::Block) {
-            if rule.location.matches(&target) {
-                ctx.mock_response = Some(Self::block_response(403));
-                return MiddlewareAction::StopAndReturn;
-            }
-        }
-
-        // Allow rules: if any exist, the request must match at least one.
-        let allow_rules: Vec<&&AccessRule> = enabled
-            .iter()
-            .filter(|r| r.action == AccessAction::Allow)
-            .collect();
-        if !allow_rules.is_empty() {
-            let allowed = allow_rules.iter().any(|r| r.location.matches(&target));
-            if !allowed {
-                ctx.mock_response = Some(Self::block_response(403));
-                return MiddlewareAction::StopAndReturn;
-            }
-        }
-
         MiddlewareAction::Continue
     }
 }

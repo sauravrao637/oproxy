@@ -112,7 +112,7 @@ pub(super) fn build_metrics_payload(sessions: &[crate::session::Exchange]) -> se
     let raw: Vec<_> = sessions.iter().filter_map(|s| s.metrics.as_ref()).collect();
     let latency_samples: Vec<u64> = raw.iter().map(|m| m.latency_ms).collect();
     let captured_session_count = sessions.len();
-    let active_requests = sessions.iter().filter(|s| s.response.is_none()).count();
+    let active_requests = sessions.iter().filter(|s| !s.is_finished()).count();
     let completed_requests = captured_session_count.saturating_sub(active_requests);
     let proxied_requests = sessions
         .iter()
@@ -261,6 +261,9 @@ mod tests {
         assert_eq!(metrics["imported_sessions"], 1);
         assert_eq!(metrics["inspected_requests"], 3);
         assert_eq!(metrics["error_count"], 1);
+        assert_eq!(metrics["avg_latency_ms"], 12);
+        assert_eq!(metrics["avg_request_size_bytes"], 3);
+        assert_eq!(metrics["avg_response_size_bytes"], 5);
         assert_eq!(metrics["sessions"]["captured"], 4);
         assert_eq!(metrics["sessions"]["active_without_response"], 1);
         assert_eq!(metrics["sessions"]["completed"], 3);

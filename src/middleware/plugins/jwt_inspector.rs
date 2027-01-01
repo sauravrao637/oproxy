@@ -1,7 +1,18 @@
+// This module reads bytes that others choose.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 
+use crate::core::forward::BodyHint;
 use crate::middleware::{Middleware, MiddlewareAction, RequestContext};
 use crate::session::JwtInfo;
 
@@ -10,26 +21,23 @@ pub struct JwtInspectorMiddleware;
 impl JwtInspectorMiddleware {
     pub fn extract_jwt(headers: &crate::middleware::HeaderMap) -> Option<String> {
         // Authorization: Bearer <token>
-        if let Some(auth) = headers.get("authorization") {
-            let lower = auth.to_lowercase();
-            if lower.starts_with("bearer ") {
-                let token = auth[7..].trim().to_string();
-                if !token.is_empty() {
-                    return Some(token);
-                }
-            }
+        if let Some(auth) = headers.get("authorization")
+            && let Some((scheme, token)) = auth.split_at_checked(7)
+            && scheme.eq_ignore_ascii_case("bearer ")
+            && !token.trim().is_empty()
+        {
+            return Some(token.trim().to_string());
         }
         // Cookie header — look for token=, jwt=, access_token=
         if let Some(cookie) = headers.get("cookie") {
             for part in cookie.split(';') {
                 let part = part.trim();
                 for name in &["token", "jwt", "access_token"] {
-                    let prefix = format!("{}=", name);
-                    if part.starts_with(&prefix) {
-                        let val = part[prefix.len()..].trim().to_string();
-                        if !val.is_empty() {
-                            return Some(val);
-                        }
+                    if let Some((key, value)) = part.split_once('=')
+                        && key == *name
+                        && !value.trim().is_empty()
+                    {
+                        return Some(value.trim().to_string());
                     }
                 }
             }
@@ -38,12 +46,10 @@ impl JwtInspectorMiddleware {
     }
 
     pub fn decode_jwt(token: &str) -> Option<JwtInfo> {
-        let parts: Vec<&str> = token.splitn(3, '.').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        let header_bytes = URL_SAFE_NO_PAD.decode(parts[0]).ok()?;
-        let payload_bytes = URL_SAFE_NO_PAD.decode(parts[1]).ok()?;
+        let (header, rest) = token.split_once('.')?;
+        let (payload, _signature) = rest.split_once('.')?;
+        let header_bytes = URL_SAFE_NO_PAD.decode(header).ok()?;
+        let payload_bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
 
         let header: serde_json::Value = serde_json::from_slice(&header_bytes).ok()?;
         let claims: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
@@ -75,13 +81,8 @@ impl Middleware for JwtInspectorMiddleware {
         "JwtInspectorMiddleware"
     }
 
-    fn body_hint(
-        &self,
-        _head: &crate::middleware::RequestContext,
-    ) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
+        BodyHint::PASSING
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {

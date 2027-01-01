@@ -1,5 +1,6 @@
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -121,6 +122,7 @@ impl CertificateAuthority {
     fn root_params() -> CertificateParams {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.use_authority_key_identifier_extension = true;
         params.distinguished_name = DistinguishedName::new();
         params
@@ -148,27 +150,40 @@ impl CertificateAuthority {
         Ok((params, cert_pem, key_pair))
     }
 
-    pub async fn get_certificate_for_domain(&self, domain: &str) -> CertResult<(Vec<u8>, Vec<u8>)> {
-        debug!(domain = %domain, "Getting certificate for domain");
-        if let Some(pair) = self.cached_certificate(domain).await {
-            debug!(domain = %domain, "Certificate cache hit");
+    /// A certificate for a server that clients may call by any of these names or
+    /// addresses. The first one identifies it.
+    pub async fn get_certificate_for_names(
+        &self,
+        names: &[String],
+    ) -> CertResult<(Vec<u8>, Vec<u8>)> {
+        let key = names.join(",");
+        if let Some(pair) = self.cached_certificate(&key).await {
             return Ok(pair);
         }
-        debug!(domain = %domain, "Certificate cache miss");
-
-        let pair = self.issue_domain_certificate(domain)?;
-        self.cache_certificate(domain, pair.clone()).await;
+        let pair = self.issue_certificate(names)?;
+        self.cache_certificate(&key, pair.clone()).await;
         Ok(pair)
+    }
+
+    pub async fn get_certificate_for_domain(&self, domain: &str) -> CertResult<(Vec<u8>, Vec<u8>)> {
+        self.get_certificate_for_names(&[domain.to_string()]).await
     }
 
     async fn cached_certificate(&self, domain: &str) -> Option<(Vec<u8>, Vec<u8>)> {
         self.cert_cache.read().await.get(domain).cloned()
     }
 
-    fn issue_domain_certificate(&self, domain: &str) -> CertResult<(Vec<u8>, Vec<u8>)> {
-        let mut params = CertificateParams::new(vec![domain.to_string()])?;
+    fn issue_certificate(&self, names: &[String]) -> CertResult<(Vec<u8>, Vec<u8>)> {
+        let mut params = CertificateParams::new(names)?;
+        // Strict clients, such as Python 3.13+, need this and the root's key usage.
+        params.use_authority_key_identifier_extension = true;
+        // Apple's systems refuse servers without the second one.
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.distinguished_name = DistinguishedName::new();
-        params.distinguished_name.push(DnType::CommonName, domain);
+        if let Some(name) = names.first() {
+            params.distinguished_name.push(DnType::CommonName, name);
+        }
 
         // Keep leaf validity below Chrome's 398-day limits.
         let (not_before, not_after) = validity_window(LEAF_CERT_VALIDITY_DAYS);
@@ -293,6 +308,28 @@ mod tests {
             .expect("cert gen failed");
         assert!(!cert_der.is_empty(), "cert DER must not be empty");
         assert!(!key_der.is_empty(), "key DER must not be empty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn certificates_have_what_strict_clients_require() {
+        /// The DER encodings of object identifiers 2.5.29.35, 2.5.29.15 and
+        /// 1.3.6.1.5.5.7.3.1.
+        const AUTHORITY_KEY_IDENTIFIER: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x23];
+        const KEY_USAGE: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0f];
+        const SERVER_AUTH: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+        let has = |der: &[u8], id: &[u8]| der.windows(id.len()).any(|part| part == id);
+
+        let dir = temp_ca_dir();
+        let ca = CertificateAuthority::new(&dir).await.unwrap();
+        let (leaf, _) = ca.get_certificate_for_domain("strict.test").await.unwrap();
+        for id in [AUTHORITY_KEY_IDENTIFIER, KEY_USAGE, SERVER_AUTH] {
+            assert!(has(&leaf, id), "{id:02x?}");
+        }
+        let root = CertificateAuthority::root_params()
+            .self_signed(&ca.root_key)
+            .unwrap();
+        assert!(has(root.der(), KEY_USAGE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,18 +1,6 @@
 // @ts-check
 const { test, expect } = require('@playwright/test');
-const http = require('http');
-const { resetWorkspace } = require('./helpers');
-
-async function withServer(handler, run) {
-  const server = http.createServer(handler);
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  try {
-    await run(port);
-  } finally {
-    await new Promise(resolve => server.close(resolve));
-  }
-}
+const { resetWorkspace, withServer } = require('./helpers');
 
 function session(overrides = {}) {
   return {
@@ -85,7 +73,7 @@ test.describe('P1 developer workflows', () => {
 
     await page.getByRole('button', { name: 'Request' }).click();
     await expect(page.locator('.detail-panel')).not.toContainText('secret-token');
-    await expect(page.locator('.detail-panel')).toContainText('••••••');
+    await expect(page.locator('.detail-panel')).toContainText('[redacted]');
 
     await page.getByRole('button', { name: 'Raw', exact: true }).click();
     await page.getByRole('button', { name: 'Show raw' }).click();
@@ -185,7 +173,7 @@ test.describe('P1 developer workflows', () => {
     await page.getByRole('button', { name: 'DNS Override', exact: true }).click();
     await page.getByRole('button', { name: 'Add override' }).click();
     await expect(page.locator('.ui-dialog')).toContainText('Hostname');
-    await expect(page.locator('.ui-dialog')).toContainText('Override IP');
+    await expect(page.locator('.ui-dialog')).toContainText('Address to use');
     await page.getByRole('button', { name: 'Cancel' }).click();
 
     await page.getByRole('button', { name: 'Webhooks', exact: true }).click();

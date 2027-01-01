@@ -6,7 +6,7 @@ test.describe('Theme toggle', () => {
     await page.goto('/');
     const html = page.locator('html');
     const before = await html.getAttribute('data-theme');
-    await page.getByTitle('Toggle theme · ⌘D').click();
+    await page.getByTitle('Toggle theme').click();
     await expect(html).toHaveAttribute('data-theme', before === 'dark' ? 'light' : 'dark');
   });
 
@@ -14,8 +14,8 @@ test.describe('Theme toggle', () => {
     await page.goto('/');
     const html = page.locator('html');
     const before = await html.getAttribute('data-theme');
-    await page.getByTitle('Toggle theme · ⌘D').click();
-    await page.getByTitle('Toggle theme · ⌘D').click();
+    await page.getByTitle('Toggle theme').click();
+    await page.getByTitle('Toggle theme').click();
     await expect(html).toHaveAttribute('data-theme', before || 'dark');
   });
 

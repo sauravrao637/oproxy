@@ -2,7 +2,7 @@ use axum::{extract::State, response::IntoResponse};
 use std::sync::Arc;
 
 use crate::AppState;
-use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
+use crate::security::enforce_admin_egress_policy;
 use crate::storage;
 use crate::webhooks::{WebhookConfig, sanitize_webhook_events};
 
@@ -46,10 +46,7 @@ pub(super) async fn create_webhook(
                 .into_response();
         }
     };
-    if let Err(e) =
-        enforce_admin_egress_policy(&webhook_url, AdminEgressPolicy::from_config(&state.config))
-            .await
-    {
+    if let Err(e) = enforce_admin_egress_policy(&webhook_url, &state.egress_policy).await {
         return admin_egress_policy_response(e);
     }
     if hook.id.is_empty() {
@@ -97,15 +94,12 @@ pub(super) async fn update_webhook(
                 .into_response();
         }
     };
-    if let Err(e) =
-        enforce_admin_egress_policy(&webhook_url, AdminEgressPolicy::from_config(&state.config))
-            .await
-    {
+    if let Err(e) = enforce_admin_egress_policy(&webhook_url, &state.egress_policy).await {
         return admin_egress_policy_response(e);
     }
     let mut hooks = state.webhooks.write().await;
     if let Some(h) = hooks.iter_mut().find(|h| h.id == id) {
-        *h = updated;
+        h.change_to(updated);
         if let Err(e) = storage::save_webhooks(&state.storage_path, &hooks).await {
             return storage_error_response(e);
         }

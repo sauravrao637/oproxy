@@ -1,19 +1,17 @@
 use serde::{Deserialize, Serialize};
+use serde_yaml::Value;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::str::FromStr;
 use tracing::{info, warn};
 
+/// Settings that oproxy cannot start with, in words for whoever wrote them.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ConfigError(String);
+
 fn default_timeout_secs() -> u64 {
     30
-}
-
-fn default_connect_timeout_secs() -> u64 {
-    10
-}
-
-fn default_handshake_timeout_secs() -> u64 {
-    10
 }
 
 fn default_shutdown_grace_secs() -> u64 {
@@ -46,6 +44,14 @@ fn default_max_retained_body_bytes() -> usize {
 
 fn default_max_connections() -> usize {
     1024
+}
+
+fn default_lua_timeout_ms() -> u64 {
+    500
+}
+
+fn default_lua_memory_limit_mb() -> usize {
+    64
 }
 
 fn default_bind_host() -> String {
@@ -130,27 +136,30 @@ pub struct Config {
     /// Path to the storage directory.
     #[serde(default = "default_storage_path")]
     pub storage_path: PathBuf,
-    /// Upstream request timeout in seconds.
+    /// Limit in seconds for requests that oproxy makes itself. 0 waits forever.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
-    /// TCP connect timeout for CONNECT, SOCKS5, and WebSocket upstream dials.
-    #[serde(default = "default_connect_timeout_secs")]
+    /// Limit in seconds for connecting a tunnel to its server. 0, the default,
+    /// leaves it to the operating system.
+    #[serde(default)]
     pub connect_timeout_secs: u64,
-    /// Timeout for client-side SOCKS5 and TLS handshake phases.
-    #[serde(default = "default_handshake_timeout_secs")]
+    /// Limit in seconds for the SOCKS5 and TLS handshakes of clients. 0, the
+    /// default, waits until the place of the connection is needed.
+    #[serde(default)]
     pub handshake_timeout_secs: u64,
+    /// Close a client connection after this long without a byte in either
+    /// direction (seconds). 0, the default, never does.
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
     /// Time to wait for listener tasks and accepted connections after shutdown signal.
     #[serde(default = "default_shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
-    /// Maximum request/response body buffered in memory (bytes). Default 10 MB.
+    /// How much of a body sessions keep, and how much is held for a rule that needs
+    /// it. Larger bodies still pass. Default 10 MB.
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
-    /// Responses at or below this size are buffered (so inspection/rewrite
-    /// middleware can see the full body); larger ones - and any chunked/SSE
-    /// response regardless of size - are streamed straight through instead.
-    /// Default 512 KB. Raising this lets more responses be captured/rewritten
-    /// at the cost of buffering more per exchange; see "max_body_bytes and
-    /// large request/response bodies" in docs/configuration.md.
+    /// Requests with a larger body count as streams for rules: they match the body
+    /// mode `stream_bytes`, and breakpoints hold only their head. Default 512 KB.
     #[serde(default = "default_stream_threshold_bytes")]
     pub stream_threshold_bytes: u64,
     /// Max idle connections kept per upstream host.
@@ -169,6 +178,13 @@ pub struct Config {
     /// Maximum concurrent accepted downstream connections across all listeners.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Time one Lua script may run per message (milliseconds). 0 means no limit.
+    #[serde(default = "default_lua_timeout_ms")]
+    pub lua_timeout_ms: u64,
+    /// Memory one Lua script may use (MB), on top of room for copies of the
+    /// message body. 0 means no limit.
+    #[serde(default = "default_lua_memory_limit_mb")]
+    pub lua_memory_limit_mb: usize,
     /// Optional second listener port that accepts TLS connections (HTTPS proxy).
     /// When set, the proxy accepts CONNECT and plain requests over TLS on this port.
     /// Requires the CA cert to be trusted by the client. Disabled by default.
@@ -206,14 +222,6 @@ pub struct Config {
     /// explicitly (`alt-svc: h3=":<http3_port>"`). Disabled when None.
     #[serde(default)]
     pub http3_port: Option<u16>,
-    /// Export per-exchange protocol spans over OpenTelemetry. Requires
-    /// the `otel` build feature and `otel_endpoint`. Disabled by default.
-    #[serde(default)]
-    pub otel_enabled: bool,
-    /// OTLP collector endpoint (e.g. "http://localhost:4317"). The exporter layer
-    /// is attached at startup when `otel_enabled` and the `otel` feature are on.
-    #[serde(default)]
-    pub otel_endpoint: Option<String>,
     /// Base directory for map_local fixture files. When set, MapLocalRule.file_path
     /// is resolved relative to this directory. When unset, paths are absolute.
     /// In containerized deployments, set via OPROXY_MAP_LOCAL_BASE_PATH env var.
@@ -253,8 +261,9 @@ impl Default for Config {
             mitm: default_mitm_config(),
             storage_path: default_storage_path(),
             timeout_secs: default_timeout_secs(),
-            connect_timeout_secs: default_connect_timeout_secs(),
-            handshake_timeout_secs: default_handshake_timeout_secs(),
+            connect_timeout_secs: 0,
+            handshake_timeout_secs: 0,
+            idle_timeout_secs: 0,
             shutdown_grace_secs: default_shutdown_grace_secs(),
             max_body_bytes: default_max_body_bytes(),
             stream_threshold_bytes: default_stream_threshold_bytes(),
@@ -263,6 +272,8 @@ impl Default for Config {
             max_sessions: default_max_sessions(),
             max_retained_body_bytes: default_max_retained_body_bytes(),
             max_connections: default_max_connections(),
+            lua_timeout_ms: default_lua_timeout_ms(),
+            lua_memory_limit_mb: default_lua_memory_limit_mb(),
             log: LogConfig::default(),
             https_port: None,
             inspect_ws_frames: default_inspect_ws_frames(),
@@ -273,8 +284,6 @@ impl Default for Config {
             socks5_port: None,
             http3_enabled: false,
             http3_port: None,
-            otel_enabled: false,
-            otel_endpoint: None,
             map_local_base_path: default_map_local_base_path(),
             update_check: default_update_check(),
             advertised_host: None,
@@ -292,19 +301,20 @@ impl Config {
     ///
     /// Config file path: `OPROXY_CONFIG` env var -> `./configs/default.yaml`.
     ///
-    /// Loading panics if `OPROXY_CONFIG` is set explicitly but the file it
-    /// points at cannot be read, or if the selected file cannot be parsed.
+    /// Loading fails if `OPROXY_CONFIG` is set explicitly but the file it
+    /// points at cannot be read, if the selected file cannot be parsed, or if a
+    /// variable has a value that makes no sense.
     /// If `OPROXY_CONFIG` is *not* set and the default `./configs/default.yaml`
-    /// is missing, this falls back to [`Config::default()`] with a warning
-    /// because built-in defaults are the final documented precedence tier.
+    /// is missing, this falls back to [`Config::default()`] because built-in
+    /// defaults are the final documented precedence tier.
     ///
     /// Emits config-phase diagnostics (loaded-from-file / validation warnings)
     /// via `tracing` immediately. Callers that run before the tracing
     /// subscriber is installed (i.e. the main startup path) should use
     /// [`Config::load_with_diagnostics`] instead so these messages aren't
     /// silently dropped.
-    pub fn load() -> Self {
-        let (config, infos, warnings) = Self::load_with_diagnostics();
+    pub fn load() -> Result<Self, ConfigError> {
+        let (config, infos, warnings) = Self::load_with_diagnostics()?;
 
         for m in &infos {
             info!("{m}");
@@ -313,7 +323,7 @@ impl Config {
             warn!(warning = %w, "Config validation");
         }
 
-        config
+        Ok(config)
     }
 
     /// Like [`Config::load`], but returns config-phase diagnostics (informational
@@ -325,8 +335,8 @@ impl Config {
     /// `load()` itself is silently dropped on the real startup path. The
     /// runtime entry point calls this, sets up logging, then flushes the
     /// returned diagnostics.
-    pub fn load_with_diagnostics() -> (Self, Vec<String>, Vec<String>) {
-        let explicit_path = env_value("OPROXY_CONFIG");
+    pub fn load_with_diagnostics() -> Result<(Self, Vec<String>, Vec<String>), ConfigError> {
+        let explicit_path = env_value("OPROXY_CONFIG")?;
         let is_explicit = explicit_path.is_some();
         let path = explicit_path.unwrap_or_else(|| "./configs/default.yaml".to_string());
 
@@ -337,32 +347,40 @@ impl Config {
     /// path and whether it was explicitly requested (via `OPROXY_CONFIG`) so
     /// the fallback-to-defaults behaviour is unit-testable without touching
     /// the process environment or working directory.
-    fn load_from_path(path: &str, explicit: bool) -> (Self, Vec<String>, Vec<String>) {
+    fn load_from_path(
+        path: &str,
+        explicit: bool,
+    ) -> Result<(Self, Vec<String>, Vec<String>), ConfigError> {
         let mut infos = Vec::new();
         let mut warnings = Vec::new();
 
         let mut config = match std::fs::read_to_string(path) {
             Ok(contents) => {
-                let parsed = serde_yaml::from_str::<Config>(&contents)
-                    .unwrap_or_else(|e| panic!("Failed to parse config file '{path}': {e}"));
+                let parsed = serde_yaml::from_str::<Config>(&contents).map_err(|e| {
+                    ConfigError(format!("Failed to parse config file '{path}': {e}"))
+                })?;
                 infos.push(format!("Loaded config from file: {path}"));
+                warnings.extend(unknown_settings(&contents));
                 parsed
             }
-            Err(e) if !explicit => {
+            Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => {
                 // Default config path missing (e.g. running the bare binary
                 // outside Docker/without a YAML present) - fall back to
-                // built-in defaults instead of panicking. An explicitly-set
-                // OPROXY_CONFIG pointing at a missing file is still fatal
-                // (the user asked for that specific file).
-                warnings.push(format!(
-                    "Config file '{path}' not found - using built-in defaults ({e})"
+                // built-in defaults. An explicitly-set OPROXY_CONFIG pointing at a
+                // missing file is fatal (the user asked for that specific file).
+                infos.push(format!(
+                    "Config file '{path}' not found - using built-in defaults"
                 ));
                 Config::default()
             }
-            Err(e) => panic!("Failed to read config file '{path}': {e}"),
+            Err(e) => {
+                return Err(ConfigError(format!(
+                    "Failed to read config file '{path}': {e}"
+                )));
+            }
         };
 
-        config.apply_env_overrides();
+        config.apply_env_overrides()?;
 
         // max_connections: 0 silently breaks the proxy - every downstream
         // connection is accepted then immediately dropped by the connection
@@ -378,114 +396,122 @@ impl Config {
 
         warnings.extend(config.validate());
 
-        (config, infos, warnings)
+        Ok((config, infos, warnings))
     }
 
     /// Override config values from environment variables
-    fn apply_env_overrides(&mut self) {
-        self.apply_network_env();
-        self.apply_runtime_env();
-        self.apply_security_env();
-        self.apply_observability_env();
-        self.apply_path_env();
+    fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
+        self.apply_network_env()?;
+        self.apply_runtime_env()?;
+        self.apply_security_env()?;
+        self.apply_observability_env()?;
+        self.apply_path_env()
     }
 
-    fn apply_network_env(&mut self) {
-        if let Some(value) = env_value("OPROXY_PORT") {
-            self.port = parse_env("OPROXY_PORT", &value);
+    fn apply_network_env(&mut self) -> Result<(), ConfigError> {
+        if let Some(value) = env_value("OPROXY_PORT")? {
+            self.port = parse_env("OPROXY_PORT", &value)?;
             info!(port = self.port, "OPROXY_PORT override applied");
         }
-        if let Some(value) = env_value("OPROXY_BIND_HOST") {
+        if let Some(value) = env_value("OPROXY_BIND_HOST")? {
             self.bind_host = value;
         }
-        if let Some(value) = env_value("OPROXY_HTTPS_PORT") {
-            self.https_port = Some(parse_env("OPROXY_HTTPS_PORT", &value));
+        if let Some(value) = env_value("OPROXY_HTTPS_PORT")? {
+            self.https_port = Some(parse_env("OPROXY_HTTPS_PORT", &value)?);
         }
-        if let Some(value) = env_value("OPROXY_HTTP3_ENABLED") {
-            self.http3_enabled = parse_env_bool("OPROXY_HTTP3_ENABLED", &value);
+        if let Some(value) = env_value("OPROXY_HTTP3_ENABLED")? {
+            self.http3_enabled = parse_env_bool("OPROXY_HTTP3_ENABLED", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_HTTP3_PORT") {
-            self.http3_port = Some(parse_env("OPROXY_HTTP3_PORT", &value));
+        if let Some(value) = env_value("OPROXY_HTTP3_PORT")? {
+            self.http3_port = Some(parse_env("OPROXY_HTTP3_PORT", &value)?);
         }
-        if let Some(value) = env_value("OPROXY_SOCKS5_PORT") {
-            self.socks5_port = parse_optional_port("OPROXY_SOCKS5_PORT", &value);
+        if let Some(value) = env_value("OPROXY_SOCKS5_PORT")? {
+            self.socks5_port = parse_optional_port("OPROXY_SOCKS5_PORT", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_ADVERTISED_HOST") {
+        if let Some(value) = env_value("OPROXY_ADVERTISED_HOST")? {
             self.advertised_host = non_empty(value);
         }
+        Ok(())
     }
 
-    fn apply_runtime_env(&mut self) {
-        if let Some(value) = env_value("OPROXY_MAX_BODY_BYTES") {
-            self.max_body_bytes = parse_env("OPROXY_MAX_BODY_BYTES", &value);
+    fn apply_runtime_env(&mut self) -> Result<(), ConfigError> {
+        if let Some(value) = env_value("OPROXY_MAX_BODY_BYTES")? {
+            self.max_body_bytes = parse_env("OPROXY_MAX_BODY_BYTES", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_STREAM_THRESHOLD_BYTES") {
-            self.stream_threshold_bytes = parse_env("OPROXY_STREAM_THRESHOLD_BYTES", &value);
+        if let Some(value) = env_value("OPROXY_STREAM_THRESHOLD_BYTES")? {
+            self.stream_threshold_bytes = parse_env("OPROXY_STREAM_THRESHOLD_BYTES", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_MAX_SESSIONS") {
-            self.max_sessions = parse_env("OPROXY_MAX_SESSIONS", &value);
+        if let Some(value) = env_value("OPROXY_MAX_SESSIONS")? {
+            self.max_sessions = parse_env("OPROXY_MAX_SESSIONS", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_MAX_RETAINED_BODY_BYTES") {
-            self.max_retained_body_bytes = parse_env("OPROXY_MAX_RETAINED_BODY_BYTES", &value);
+        if let Some(value) = env_value("OPROXY_MAX_RETAINED_BODY_BYTES")? {
+            self.max_retained_body_bytes = parse_env("OPROXY_MAX_RETAINED_BODY_BYTES", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_MAX_CONNECTIONS") {
-            self.max_connections = parse_env("OPROXY_MAX_CONNECTIONS", &value);
+        if let Some(value) = env_value("OPROXY_MAX_CONNECTIONS")? {
+            self.max_connections = parse_env("OPROXY_MAX_CONNECTIONS", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_CONNECT_TIMEOUT_SECS") {
-            self.connect_timeout_secs = parse_env("OPROXY_CONNECT_TIMEOUT_SECS", &value);
+        if let Some(value) = env_value("OPROXY_LUA_TIMEOUT_MS")? {
+            self.lua_timeout_ms = parse_env("OPROXY_LUA_TIMEOUT_MS", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_HANDSHAKE_TIMEOUT_SECS") {
-            self.handshake_timeout_secs = parse_env("OPROXY_HANDSHAKE_TIMEOUT_SECS", &value);
+        if let Some(value) = env_value("OPROXY_LUA_MEMORY_LIMIT_MB")? {
+            self.lua_memory_limit_mb = parse_env("OPROXY_LUA_MEMORY_LIMIT_MB", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_SHUTDOWN_GRACE_SECS") {
-            self.shutdown_grace_secs = parse_env("OPROXY_SHUTDOWN_GRACE_SECS", &value);
+        if let Some(value) = env_value("OPROXY_CONNECT_TIMEOUT_SECS")? {
+            self.connect_timeout_secs = parse_env("OPROXY_CONNECT_TIMEOUT_SECS", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_INSPECT_WS_FRAMES") {
-            self.inspect_ws_frames = parse_env_bool("OPROXY_INSPECT_WS_FRAMES", &value);
+        if let Some(value) = env_value("OPROXY_HANDSHAKE_TIMEOUT_SECS")? {
+            self.handshake_timeout_secs = parse_env("OPROXY_HANDSHAKE_TIMEOUT_SECS", &value)?;
         }
+        if let Some(value) = env_value("OPROXY_IDLE_TIMEOUT_SECS")? {
+            self.idle_timeout_secs = parse_env("OPROXY_IDLE_TIMEOUT_SECS", &value)?;
+        }
+        if let Some(value) = env_value("OPROXY_SHUTDOWN_GRACE_SECS")? {
+            self.shutdown_grace_secs = parse_env("OPROXY_SHUTDOWN_GRACE_SECS", &value)?;
+        }
+        if let Some(value) = env_value("OPROXY_INSPECT_WS_FRAMES")? {
+            self.inspect_ws_frames = parse_env_bool("OPROXY_INSPECT_WS_FRAMES", &value)?;
+        }
+        Ok(())
     }
 
-    fn apply_security_env(&mut self) {
-        if let Some(value) = env_value("OPROXY_MITM_ENABLED") {
-            self.mitm.enabled = parse_env_bool("OPROXY_MITM_ENABLED", &value);
+    fn apply_security_env(&mut self) -> Result<(), ConfigError> {
+        if let Some(value) = env_value("OPROXY_MITM_ENABLED")? {
+            self.mitm.enabled = parse_env_bool("OPROXY_MITM_ENABLED", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_ALLOW_REMOTE_ADMIN") {
-            self.allow_remote_admin = parse_env_bool("OPROXY_ALLOW_REMOTE_ADMIN", &value);
+        if let Some(value) = env_value("OPROXY_ALLOW_REMOTE_ADMIN")? {
+            self.allow_remote_admin = parse_env_bool("OPROXY_ALLOW_REMOTE_ADMIN", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_ADMIN_TOKEN") {
+        if let Some(value) = env_value("OPROXY_ADMIN_TOKEN")? {
             self.admin_token = non_empty(value);
         }
-        if let Some(value) = env_value("OPROXY_ALLOW_PRIVATE_ADMIN_EGRESS") {
+        if let Some(value) = env_value("OPROXY_ALLOW_PRIVATE_ADMIN_EGRESS")? {
             self.allow_private_admin_egress =
-                parse_env_bool("OPROXY_ALLOW_PRIVATE_ADMIN_EGRESS", &value);
+                parse_env_bool("OPROXY_ALLOW_PRIVATE_ADMIN_EGRESS", &value)?;
         }
+        Ok(())
     }
 
-    fn apply_observability_env(&mut self) {
-        if let Some(value) = env_value("OPROXY_LOG_LEVEL") {
+    fn apply_observability_env(&mut self) -> Result<(), ConfigError> {
+        if let Some(value) = env_value("OPROXY_LOG_LEVEL")? {
             self.log.level = value;
         }
-        if let Some(value) = env_value("OPROXY_LOG_DIR") {
+        if let Some(value) = env_value("OPROXY_LOG_DIR")? {
             self.log.dir = PathBuf::from(value);
         }
-        if let Some(value) = env_value("OPROXY_OTEL_ENABLED") {
-            self.otel_enabled = parse_env_bool("OPROXY_OTEL_ENABLED", &value);
+        if let Some(value) = env_value("OPROXY_UPDATE_CHECK")? {
+            self.update_check = parse_env_bool("OPROXY_UPDATE_CHECK", &value)?;
         }
-        if let Some(value) = env_value("OPROXY_OTEL_ENDPOINT") {
-            self.otel_endpoint = non_empty(value);
-        }
-        if let Some(value) = env_value("OPROXY_UPDATE_CHECK") {
-            self.update_check = parse_env_bool("OPROXY_UPDATE_CHECK", &value);
-        }
+        Ok(())
     }
 
-    fn apply_path_env(&mut self) {
-        if let Some(value) = env_value("OPROXY_STORAGE_PATH") {
+    fn apply_path_env(&mut self) -> Result<(), ConfigError> {
+        if let Some(value) = env_value("OPROXY_STORAGE_PATH")? {
             self.storage_path = PathBuf::from(value);
         }
-        if let Some(value) = env_value("OPROXY_MAP_LOCAL_BASE_PATH") {
+        if let Some(value) = env_value("OPROXY_MAP_LOCAL_BASE_PATH")? {
             self.map_local_base_path = non_empty(value).map(PathBuf::from);
         }
+        Ok(())
     }
 
     /// Returns a list of human-readable validation warnings (non-fatal).
@@ -499,39 +525,37 @@ impl Config {
     }
 
     fn validate_limits(&self, warnings: &mut Vec<String>) {
+        if self.log.level.parse::<tracing::Level>().is_err() {
+            warnings.push(format!(
+                "log.level '{}' is none of error, warn, info, debug and trace - using info",
+                self.log.level
+            ));
+        }
         if self.port == 0 {
             warnings.push("port is 0 - OS will assign an ephemeral port".to_string());
         }
         if self.timeout_secs == 0 {
             warnings.push("timeout_secs is 0 - upstream requests will never time out".to_string());
         }
-        if self.connect_timeout_secs == 0 {
-            warnings.push(
-                "connect_timeout_secs is 0 - TCP connect attempts time out immediately".to_string(),
-            );
-        }
-        if self.handshake_timeout_secs == 0 {
-            warnings.push(
-                "handshake_timeout_secs is 0 - protocol handshakes time out immediately"
-                    .to_string(),
-            );
-        }
         if self.shutdown_grace_secs == 0 {
             warnings
                 .push("shutdown_grace_secs is 0 - active connections are not drained".to_string());
         }
         if self.max_body_bytes == 0 {
-            warnings.push(
-                "max_body_bytes is 0 - request/response bodies will not be buffered".to_string(),
-            );
+            warnings.push("max_body_bytes is 0 - bodies are neither shown nor changed".to_string());
         }
         if self.stream_threshold_bytes == 0 {
             warnings.push(
-                "stream_threshold_bytes is 0 - every non-empty response will be streamed, so \
-                 response-mutating middleware (rewrite/mock/lua replace_body) will have no \
-                 effect on any response"
+                "stream_threshold_bytes is 0 - breakpoints cannot hold a request with its body"
                     .to_string(),
             );
+        }
+        if self.lua_timeout_ms == 0 {
+            warnings
+                .push("lua_timeout_ms is 0 - a script that never ends holds its request".into());
+        }
+        if self.lua_memory_limit_mb == 0 {
+            warnings.push("lua_memory_limit_mb is 0 - a script can use all memory".into());
         }
         if self.max_connections == 0 {
             warnings.push(
@@ -541,24 +565,11 @@ impl Config {
     }
 
     fn validate_paths(&self, warnings: &mut Vec<String>) {
-        if !self.storage_path.exists() {
-            warnings.push(format!(
-                "storage_path '{}' does not exist - it will be created on startup",
-                self.storage_path.display()
-            ));
-        } else if std::fs::metadata(&self.storage_path)
-            .map(|m| m.permissions().readonly())
-            .unwrap_or(true)
-        {
+        let storage = std::fs::metadata(&self.storage_path);
+        if storage.is_ok_and(|storage| storage.permissions().readonly()) {
             warnings.push(format!(
                 "storage_path '{}' appears to be read-only",
                 self.storage_path.display()
-            ));
-        }
-        if self.mitm.enabled && !self.mitm.root_ca_path.exists() {
-            warnings.push(format!(
-                "mitm.root_ca_path '{}' does not exist - CA will be generated on first start",
-                self.mitm.root_ca_path.display()
             ));
         }
         if let Some(path) = &self.map_local_base_path
@@ -589,20 +600,6 @@ impl Config {
             if !cfg!(feature = "http3") {
                 warnings.push(
                     "http3_port is set but the binary was built without the `http3` feature - HTTP/3 is unavailable"
-                        .to_string(),
-                );
-            }
-        }
-        if self.otel_enabled {
-            if self.otel_endpoint.is_none() {
-                warnings.push(
-                    "otel_enabled is true but otel_endpoint is not set - no spans will be exported"
-                        .to_string(),
-                );
-            }
-            if !cfg!(feature = "otel") {
-                warnings.push(
-                    "otel_enabled is true but the binary was built without the `otel` feature - OpenTelemetry export is unavailable"
                         .to_string(),
                 );
             }
@@ -641,31 +638,57 @@ impl Config {
     }
 }
 
-fn env_value(name: &str) -> Option<String> {
+/// Names what a config file sets that oproxy does not know, such as a misspelled
+/// setting, which would have no effect.
+fn unknown_settings(contents: &str) -> Vec<String> {
+    fn compare(given: &Value, known: &Value, within: &str, unknown: &mut Vec<String>) {
+        let (Value::Mapping(given), Value::Mapping(known)) = (given, known) else {
+            return;
+        };
+        for (name, value) in given {
+            let shown = format!("{within}{}", name.as_str().unwrap_or("?"));
+            match known.get(name) {
+                Some(known) => compare(value, known, &format!("{shown}."), unknown),
+                None => unknown.push(format!("'{shown}' is not a setting - it has no effect")),
+            }
+        }
+    }
+    let given = serde_yaml::from_str(contents).unwrap_or_default();
+    let known = serde_yaml::to_value(Config::default()).unwrap_or_default();
+    let mut unknown = Vec::new();
+    compare(&given, &known, "", &mut unknown);
+    unknown
+}
+
+fn env_value(name: &str) -> Result<Option<String>, ConfigError> {
     match std::env::var(name) {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(e) => panic!("Environment variable {name} is invalid: {e}"),
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(ConfigError(format!(
+            "Environment variable {name} is invalid: {e}"
+        ))),
     }
 }
 
-fn parse_env<T>(name: &str, value: &str) -> T
+fn parse_env<T>(name: &str, value: &str) -> Result<T, ConfigError>
 where
     T: FromStr,
     T::Err: Display,
 {
-    value
-        .parse()
-        .unwrap_or_else(|e| panic!("Environment variable {name} has invalid value '{value}': {e}"))
+    value.parse().map_err(|e| {
+        ConfigError(format!(
+            "Environment variable {name} has invalid value '{value}': {e}"
+        ))
+    })
 }
 
-fn parse_env_bool(name: &str, value: &str) -> bool {
+fn parse_env_bool(name: &str, value: &str) -> Result<bool, ConfigError> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" => true,
-        "0" | "false" | "no" => false,
-        _ => panic!(
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(ConfigError(format!(
             "Environment variable {name} has invalid boolean value '{value}'; expected true/false, 1/0, or yes/no"
-        ),
+        ))),
     }
 }
 
@@ -674,12 +697,12 @@ fn non_empty(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-fn parse_optional_port(name: &str, value: &str) -> Option<u16> {
+fn parse_optional_port(name: &str, value: &str) -> Result<Option<u16>, ConfigError> {
     let value = value.trim();
     if value.is_empty() || value == "0" {
-        None
+        Ok(None)
     } else {
-        Some(parse_env(name, value))
+        parse_env(name, value).map(Some)
     }
 }
 
@@ -760,8 +783,8 @@ mod tests {
         assert_eq!(cfg.mitm.root_ca_path, PathBuf::from("./certs"));
         assert_eq!(cfg.storage_path, PathBuf::from("./storage"));
         assert_eq!(cfg.timeout_secs, 30);
-        assert_eq!(cfg.connect_timeout_secs, 10);
-        assert_eq!(cfg.handshake_timeout_secs, 10);
+        assert_eq!(cfg.connect_timeout_secs, 0);
+        assert_eq!(cfg.handshake_timeout_secs, 0);
         assert_eq!(cfg.shutdown_grace_secs, 10);
         assert_eq!(cfg.max_body_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.max_retained_body_bytes, 64 * 1024 * 1024);
@@ -778,20 +801,14 @@ mod tests {
     }
 
     #[test]
-    fn load_panics_when_file_does_not_exist() {
+    fn load_fails_when_file_does_not_exist() {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", "/tmp/oproxy_no_such_file.yaml");
 
-        let result = std::panic::catch_unwind(Config::load);
+        let message = Config::load().unwrap_err().to_string();
 
         env.remove("OPROXY_CONFIG");
 
-        let panic = result.expect_err("missing config should panic");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
         assert!(message.contains("Failed to read config file"));
         assert!(message.contains("/tmp/oproxy_no_such_file.yaml"));
     }
@@ -801,7 +818,7 @@ mod tests {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_PORT", "9090");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_PORT");
         assert_eq!(cfg.port, 9090);
@@ -813,7 +830,7 @@ mod tests {
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_HTTP3_ENABLED", "true");
         env.set("OPROXY_HTTP3_PORT", "8443");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_HTTP3_ENABLED");
         env.remove("OPROXY_HTTP3_PORT");
@@ -837,6 +854,17 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_do_not_exist_are_named() {
+        let unknown = unknown_settings("prot: 9000\nport: 9001\nmitm:\n  enabeld: false\n");
+        assert_eq!(unknown.len(), 2, "{unknown:?}");
+        assert!(unknown[0].starts_with("'prot' "), "{unknown:?}");
+        assert!(unknown[1].starts_with("'mitm.enabeld' "), "{unknown:?}");
+
+        let shipped = std::fs::read_to_string(DEFAULT_CONFIG_PATH).unwrap();
+        assert_eq!(unknown_settings(&shipped), Vec::<String>::new());
+    }
+
+    #[test]
     fn http3_disabled_by_default() {
         let cfg = Config::default();
         assert!(!cfg.http3_enabled);
@@ -844,79 +872,31 @@ mod tests {
     }
 
     #[test]
-    fn otel_env_vars_override_enabled_and_endpoint() {
-        let mut env = EnvGuard::new();
-        env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
-        env.set("OPROXY_OTEL_ENABLED", "true");
-        env.set("OPROXY_OTEL_ENDPOINT", "http://localhost:4317");
-        let cfg = Config::load();
-        env.remove("OPROXY_CONFIG");
-        env.remove("OPROXY_OTEL_ENABLED");
-        env.remove("OPROXY_OTEL_ENDPOINT");
-        assert!(cfg.otel_enabled);
-        assert_eq!(cfg.otel_endpoint.as_deref(), Some("http://localhost:4317"));
-    }
-
-    #[test]
-    fn otel_enabled_without_endpoint_warns() {
-        let cfg = Config {
-            otel_enabled: true,
-            otel_endpoint: None,
-            ..Default::default()
-        };
-        assert!(
-            cfg.validate()
-                .iter()
-                .any(|w| w.contains("otel_endpoint is not set")),
-            "must warn when otel is enabled without an endpoint"
-        );
-    }
-
-    #[test]
-    fn otel_disabled_by_default() {
-        let cfg = Config::default();
-        assert!(!cfg.otel_enabled);
-        assert_eq!(cfg.otel_endpoint, None);
-    }
-
-    #[test]
-    fn invalid_oproxy_port_panics() {
+    fn invalid_oproxy_port_is_an_error() {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_PORT", "not_a_number");
 
-        let result = std::panic::catch_unwind(Config::load);
+        let message = Config::load().unwrap_err().to_string();
 
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_PORT");
 
-        let panic = result.expect_err("invalid environment variable should panic");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
         assert!(message.contains("OPROXY_PORT"));
         assert!(message.contains("not_a_number"));
     }
 
     #[test]
-    fn invalid_boolean_env_var_panics() {
+    fn invalid_boolean_env_var_is_an_error() {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_MITM_ENABLED", "sometimes");
 
-        let result = std::panic::catch_unwind(Config::load);
+        let message = Config::load().unwrap_err().to_string();
 
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_MITM_ENABLED");
 
-        let panic = result.expect_err("invalid boolean environment variable should panic");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
         assert!(message.contains("OPROXY_MITM_ENABLED"));
         assert!(message.contains("sometimes"));
     }
@@ -927,7 +907,7 @@ mod tests {
         for val in ["1", "true", "yes", "TRUE", "YES"] {
             env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
             env.set("OPROXY_MITM_ENABLED", val);
-            let cfg = Config::load();
+            let cfg = Config::load().unwrap();
             env.remove("OPROXY_CONFIG");
             env.remove("OPROXY_MITM_ENABLED");
             assert!(cfg.mitm.enabled, "expected mitm enabled for value '{val}'");
@@ -939,10 +919,18 @@ mod tests {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_STORAGE_PATH", "/tmp/my_storage");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_STORAGE_PATH");
         assert_eq!(cfg.storage_path, PathBuf::from("/tmp/my_storage"));
+    }
+
+    #[test]
+    fn ports_can_be_turned_off() {
+        for (value, expected) in [("", None), (" 0 ", None), ("1080", Some(1080))] {
+            let port = parse_optional_port("PORT", value).unwrap();
+            assert_eq!(port, expected, "{value}");
+        }
     }
 
     #[test]
@@ -950,7 +938,7 @@ mod tests {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_BIND_HOST", "127.0.0.1");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_BIND_HOST");
         assert_eq!(cfg.bind_host, "127.0.0.1");
@@ -963,7 +951,7 @@ mod tests {
         env.set("OPROXY_ALLOW_REMOTE_ADMIN", "true");
         env.set("OPROXY_ADMIN_TOKEN", "secret-token");
         env.set("OPROXY_ALLOW_PRIVATE_ADMIN_EGRESS", "true");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_ALLOW_REMOTE_ADMIN");
         env.remove("OPROXY_ADMIN_TOKEN");
@@ -1015,7 +1003,7 @@ mod tests {
         env.set("OPROXY_CONNECT_TIMEOUT_SECS", "3");
         env.set("OPROXY_HANDSHAKE_TIMEOUT_SECS", "4");
         env.set("OPROXY_SHUTDOWN_GRACE_SECS", "5");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_MAX_BODY_BYTES");
         env.remove("OPROXY_STREAM_THRESHOLD_BYTES");
@@ -1041,17 +1029,31 @@ mod tests {
     }
 
     #[test]
-    fn stream_threshold_bytes_zero_warns() {
-        let cfg = Config {
-            stream_threshold_bytes: 0,
-            ..Config::default()
-        };
-        assert!(
-            cfg.validate()
-                .iter()
-                .any(|w| w.contains("stream_threshold_bytes")),
-            "a 0 threshold silently streams every response and should warn"
-        );
+    fn limits_of_zero_warn() {
+        fn warnings(config: &Config) -> Vec<String> {
+            let mut warnings = Vec::new();
+            config.validate_limits(&mut warnings);
+            warnings
+        }
+        assert_eq!(warnings(&Config::default()), [""; 0]);
+        type Clear = fn(&mut Config);
+        let limits: [(&str, Clear); 8] = [
+            ("port", |c| c.port = 0),
+            ("timeout_secs", |c| c.timeout_secs = 0),
+            ("shutdown_grace_secs", |c| c.shutdown_grace_secs = 0),
+            ("max_body_bytes", |c| c.max_body_bytes = 0),
+            ("stream_threshold_bytes", |c| c.stream_threshold_bytes = 0),
+            ("lua_timeout_ms", |c| c.lua_timeout_ms = 0),
+            ("lua_memory_limit_mb", |c| c.lua_memory_limit_mb = 0),
+            ("max_connections", |c| c.max_connections = 0),
+        ];
+        for (name, clear) in limits {
+            let mut config = Config::default();
+            clear(&mut config);
+            let warnings = warnings(&config);
+            assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+            assert!(warnings[0].starts_with(name), "{warnings:?}");
+        }
     }
 
     #[test]
@@ -1059,7 +1061,7 @@ mod tests {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_LOG_LEVEL", "debug");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_LOG_LEVEL");
         assert_eq!(cfg.log.level, "debug");
@@ -1070,7 +1072,7 @@ mod tests {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_LOG_DIR", "/var/log/oproxy");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_LOG_DIR");
         assert_eq!(cfg.log.dir, PathBuf::from("/var/log/oproxy"));
@@ -1129,8 +1131,8 @@ mod tests {
         assert_eq!(cfg.mitm.root_ca_path, PathBuf::from("./certs"));
         assert_eq!(cfg.storage_path, PathBuf::from("./storage"));
         assert_eq!(cfg.timeout_secs, 30);
-        assert_eq!(cfg.connect_timeout_secs, 10);
-        assert_eq!(cfg.handshake_timeout_secs, 10);
+        assert_eq!(cfg.connect_timeout_secs, 0);
+        assert_eq!(cfg.handshake_timeout_secs, 0);
         assert_eq!(cfg.shutdown_grace_secs, 10);
         assert_eq!(cfg.max_body_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.stream_threshold_bytes, 512 * 1024);
@@ -1151,7 +1153,7 @@ mod tests {
         std::fs::write(&path, "port: 7777\nmitm:\n  enabled: true\n  root_ca_path: ./certs\nstorage_path: ./storage\n").unwrap();
         env.set("OPROXY_CONFIG", path.to_str().unwrap());
         env.remove("OPROXY_PORT");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         let _ = std::fs::remove_file(&path);
         assert_eq!(cfg.port, 7777);
@@ -1159,60 +1161,64 @@ mod tests {
     }
 
     #[test]
-    fn load_panics_when_yaml_file_is_invalid() {
+    fn load_fails_when_yaml_file_is_invalid() {
         let mut env = EnvGuard::new();
         let path = std::env::temp_dir().join("oproxy_test_invalid_config.yaml");
         std::fs::write(&path, "port: not-a-number\n").unwrap();
         env.set("OPROXY_CONFIG", &path);
 
-        let result = std::panic::catch_unwind(Config::load);
+        let message = Config::load().unwrap_err().to_string();
 
         env.remove("OPROXY_CONFIG");
         let _ = std::fs::remove_file(&path);
 
-        let panic = result.expect_err("invalid config should panic");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
         assert!(message.contains("Failed to parse config file"));
         assert!(message.contains(path.to_str().unwrap()));
     }
 
     #[test]
     fn load_from_path_falls_back_to_defaults_when_default_missing() {
-        // A missing default config file falls back to built-in defaults with
-        // a warning. An explicitly configured path remains required.
+        // That is how oproxy starts for the first time, so nothing is wrong with
+        // it. An explicitly configured path remains required.
         let _env = EnvGuard::new();
-        let (cfg, _infos, warnings) =
-            Config::load_from_path("/tmp/oproxy_definitely_missing_default.yaml", false);
+        let (cfg, infos, warnings) =
+            Config::load_from_path("/tmp/oproxy_definitely_missing_default.yaml", false).unwrap();
 
         assert_eq!(cfg.port, Config::default().port);
         assert_eq!(cfg.max_connections, Config::default().max_connections);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("not found") && w.contains("built-in defaults"))
-        );
+        assert!(infos[0].contains("built-in defaults"), "{infos:?}");
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     #[test]
-    fn load_from_path_panics_when_explicit_path_missing() {
+    fn load_from_path_fails_when_explicit_path_missing() {
         // An explicitly-set OPROXY_CONFIG pointing at a missing file is still
         // fatal - the user asked for that specific file.
         let _env = EnvGuard::new();
-        let result = std::panic::catch_unwind(|| {
-            Config::load_from_path("/tmp/oproxy_definitely_missing_explicit.yaml", true)
-        });
-
-        let panic = result.expect_err("explicit missing config should panic");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
+        let error = Config::load_from_path("/tmp/oproxy_definitely_missing_explicit.yaml", true)
+            .unwrap_err();
+        let message = error.to_string();
         assert!(message.contains("Failed to read config file"));
+    }
+
+    #[test]
+    fn load_from_path_fails_when_the_default_cannot_be_read() {
+        // Its settings would be ignored without anyone noticing.
+        let _env = EnvGuard::new();
+        let path = std::env::temp_dir().join(format!("oproxy-{}.yaml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"port: 1 # \xff").unwrap();
+        let error = Config::load_from_path(path.to_str().unwrap(), false).unwrap_err();
+        let _ = std::fs::remove_file(path);
+        assert!(error.to_string().contains("Failed to read config file"));
+    }
+
+    #[test]
+    fn log_levels_that_do_not_exist_are_named() {
+        let mut config = Config::default();
+        config.log.level = "loud".into();
+        assert!(config.validate().iter().any(|w| w.contains("'loud'")));
+        config.log.level = "DEBUG".into();
+        assert!(!config.validate().iter().any(|w| w.contains("log.level")));
     }
 
     #[test]
@@ -1222,7 +1228,7 @@ mod tests {
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_MAX_CONNECTIONS", "0");
 
-        let (cfg, _infos, warnings) = Config::load_with_diagnostics();
+        let (cfg, _infos, warnings) = Config::load_with_diagnostics().unwrap();
 
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_MAX_CONNECTIONS");
@@ -1263,7 +1269,7 @@ mod tests {
         let mut env = EnvGuard::new();
         env.set("OPROXY_CONFIG", DEFAULT_CONFIG_PATH);
         env.set("OPROXY_MAP_LOCAL_BASE_PATH", "/fixtures");
-        let cfg = Config::load();
+        let cfg = Config::load().unwrap();
         env.remove("OPROXY_CONFIG");
         env.remove("OPROXY_MAP_LOCAL_BASE_PATH");
         assert_eq!(cfg.map_local_base_path, Some(PathBuf::from("/fixtures")));

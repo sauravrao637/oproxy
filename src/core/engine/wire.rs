@@ -4,7 +4,8 @@
 //! that module focused on request handling.
 
 use crate::core::forward::{ApplicationProtocol, BodyMode};
-use crate::middleware::{header_value, remove_header};
+use crate::middleware::{header_value, is_grpc, remove_header, split_origin};
+use crate::security::ADMIN_TOKEN_HEADER;
 
 pub fn is_binary_content_type(ct: &str) -> bool {
     let ct = ct.split(';').next().unwrap_or("").trim();
@@ -39,27 +40,6 @@ pub fn protocol_label(v: axum::http::Version) -> &'static str {
     }
 }
 
-pub(super) fn infer_application_protocol(
-    headers: &crate::middleware::HeaderMap,
-) -> ApplicationProtocol {
-    let content_type = header_value(headers, "content-type")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if content_type.starts_with("application/grpc") {
-        ApplicationProtocol::Grpc
-    } else if content_type.starts_with("text/event-stream") {
-        ApplicationProtocol::Sse
-    } else if content_type.contains("graphql") {
-        ApplicationProtocol::Graphql
-    } else if content_type.contains("json") {
-        ApplicationProtocol::Json
-    } else if is_binary_content_type(&content_type) {
-        ApplicationProtocol::Binary
-    } else {
-        ApplicationProtocol::Http
-    }
-}
-
 pub(super) fn infer_body_mode(
     method: &axum::http::Method,
     headers: &crate::middleware::HeaderMap,
@@ -71,7 +51,7 @@ pub(super) fn infer_body_mode(
     {
         return BodyMode::Frames;
     }
-    if infer_application_protocol(headers) == ApplicationProtocol::Grpc {
+    if ApplicationProtocol::of(headers) == ApplicationProtocol::Grpc {
         return BodyMode::StreamMessages;
     }
     if (method == axum::http::Method::GET
@@ -96,42 +76,56 @@ pub(super) fn infer_body_mode(
     }
 }
 
-/// Drops client-supplied `x-oproxy-*` headers (side-channel spoofing) and
-/// hop-by-hop headers — illegal in HTTP/2 and never forwarded. Exception:
+/// Drops the admin token and hop-by-hop headers — illegal in HTTP/2 and never forwarded. Exception:
 /// `te: trailers` is required by gRPC and explicitly allowed in HTTP/2 requests
 /// (RFC 7540 §8.1.2.2), so `te` is stripped only for any other value.
 /// Shared by the buffered and streaming forward paths.
 pub(super) fn sanitize_forwarded_request_headers(headers: &mut crate::middleware::HeaderMap) {
-    headers.retain(|name, _| !name.trim().to_ascii_lowercase().starts_with("x-oproxy-"));
-    for hdr in &[
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "transfer-encoding",
-        "trailer",
-        "trailers",
-        "upgrade",
-    ] {
-        headers.remove(hdr);
-    }
+    headers.remove(ADMIN_TOKEN_HEADER);
+    remove_connection_headers(headers);
     headers.retain(|name, value| name != "te" || value.trim().eq_ignore_ascii_case("trailers"));
+}
+
+/// A transfer coding besides `chunked`, such as `gzip`. The body still has it, but
+/// the header that says so is about one connection and does not go further.
+pub(super) fn unknown_transfer_coding(headers: &crate::middleware::HeaderMap) -> Option<&str> {
+    headers
+        .get_all("transfer-encoding")
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("chunked"))
+}
+
+/// Whether a reply ends after its headers, whatever they say about a body.
+pub(super) fn has_no_body(request_method: &str, status: u16) -> bool {
+    request_method == "HEAD" || matches!(status, 204 | 304)
 }
 
 /// Strips hop-by-hop headers from an upstream response before it is replayed
 /// to the downstream client. Shared by the buffered and streaming paths.
 pub(super) fn strip_hop_by_hop_response_headers(headers: &mut crate::middleware::HeaderMap) {
-    for hdr in &[
+    remove_connection_headers(headers);
+    remove_header(headers, "te");
+}
+
+/// Removes what concerns a single connection: the standard headers, and those
+/// that `Connection` names.
+fn remove_connection_headers(headers: &mut crate::middleware::HeaderMap) {
+    const STANDARD: [&str; 5] = [
         "connection",
         "keep-alive",
         "proxy-connection",
         "transfer-encoding",
-        "te",
-        "trailer",
-        "trailers",
         "upgrade",
-    ] {
-        remove_header(headers, hdr);
-    }
+    ];
+    let named: Vec<String> = headers
+        .get_all("connection")
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        // `TE` has a rule of its own.
+        .filter(|name| name != "te")
+        .collect();
+    headers.retain(|name, _| !STANDARD.contains(&name) && !named.iter().any(|named| named == name));
 }
 
 pub(super) fn request_scheme(uri: &axum::http::Uri, mitm_destination: Option<&str>) -> String {
@@ -162,69 +156,85 @@ pub(super) fn display_request_uri(
     format!("http://{}{}", host, path_and_query)
 }
 
-pub(super) fn upstream_path(uri: &axum::http::Uri, fallback: &str) -> String {
-    uri.path_and_query()
-        .map(|value| value.as_str().to_string())
-        .unwrap_or_else(|| {
-            if fallback.starts_with('/') {
-                fallback.to_string()
-            } else {
-                "/".to_string()
-            }
-        })
+/// Whether a reply sends events as they happen, so that waiting for its end
+/// would withhold them, perhaps forever.
+pub(crate) fn is_live_stream(content_type: &str) -> bool {
+    const LIVE: [&str; 7] = [
+        "text/event-stream",
+        "application/x-ndjson",
+        "application/ndjson",
+        "application/jsonl",
+        "application/stream+json",
+        "application/json-seq",
+        "multipart/x-mixed-replace",
+    ];
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    LIVE.iter().any(|live| mime.eq_ignore_ascii_case(live))
 }
 
-pub(super) fn target_url(
-    destination: Option<&str>,
-    request_host: &str,
-    path: &str,
-    headers: &mut crate::middleware::HeaderMap,
-) -> String {
-    let Some(destination) = destination else {
-        return format!("http://{request_host}{path}");
-    };
+/// The path and query to ask the upstream server for.
+pub(super) fn upstream_path(uri: &str) -> String {
+    let (_, target) = split_origin(uri);
+    let target = target.split('#').next().unwrap_or(target);
+    if target.starts_with('/') {
+        target.to_string()
+    } else {
+        format!("/{target}")
+    }
+}
 
+/// Makes a destination, which may be a bare host, the start of a URL.
+pub(super) fn destination_origin(destination: &str) -> String {
     let destination = destination.trim_end_matches('/');
-    let base = if destination.starts_with("http://") || destination.starts_with("https://") {
+    if destination.starts_with("http://") || destination.starts_with("https://") {
         destination.to_string()
     } else {
         format!("http://{destination}")
-    };
-
-    if let Ok(url) = reqwest::Url::parse(&base)
-        && let Some(host) = url.host_str()
-    {
-        let host = url
-            .port()
-            .map(|port| format!("{host}:{port}"))
-            .unwrap_or_else(|| host.to_string());
-        headers.insert("host".to_string(), host);
     }
-
-    format!("{base}{path}")
 }
 
+/// The host of a URL as a `Host` header names it.
+pub(super) fn host_header(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+/// The headers for a request to `url`.
 pub(super) fn upstream_headers(
     headers: &crate::middleware::HeaderMap,
+    url: &str,
 ) -> reqwest::header::HeaderMap {
-    let mut upstream = reqwest::header::HeaderMap::new();
-    for (name, value) in headers {
-        if name == "host" || name == "content-length" {
-            continue;
-        }
-        if let (Ok(name), Ok(value)) = (
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
-        ) {
-            upstream.append(name, value);
-        }
+    let mut upstream = headers.to_http();
+    upstream.remove(reqwest::header::CONTENT_LENGTH);
+    // Keeps a `Host` only where it matters: see `PreparedUpstream::needs_http1`. gRPC
+    // cannot do without HTTP/2.
+    let is_implied = || {
+        headers
+            .get("host")
+            .is_some_and(|host| names_server_of(host, url))
+    };
+    if url.starts_with("https://") && (is_grpc(headers) || is_implied()) {
+        upstream.remove(reqwest::header::HOST);
     }
     upstream
+}
+
+fn names_server_of(host: &str, url: &str) -> bool {
+    let server = |url: &str| {
+        let url = reqwest::Url::parse(url).ok()?;
+        Some((url.host_str()?.to_string(), url.port_or_known_default()))
+    };
+    server(&format!("https://{host}/")).is_some_and(|named| Some(named) == server(url))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::Uri;
 
     fn headers_with_content_length(len: u64) -> crate::middleware::HeaderMap {
         let mut headers = crate::middleware::HeaderMap::new();
@@ -270,5 +280,49 @@ mod tests {
             infer_body_mode(&axum::http::Method::GET, &headers, 512 * 1024),
             BodyMode::Empty
         );
+    }
+
+    #[test]
+    fn display_request_uri_uses_mitm_destination_for_origin_form_requests() {
+        let uri: Uri = "/login?next=1".parse().unwrap();
+
+        assert_eq!(
+            display_request_uri(&uri, Some("https://example.com"), "example.com"),
+            "https://example.com/login?next=1"
+        );
+    }
+
+    #[test]
+    fn display_request_uri_preserves_absolute_forward_proxy_uri() {
+        let uri: Uri = "http://api.example.test/v1?q=1".parse().unwrap();
+
+        assert_eq!(
+            display_request_uri(&uri, None, "api.example.test"),
+            "http://api.example.test/v1?q=1"
+        );
+    }
+
+    #[test]
+    fn display_request_uri_keeps_root_path_for_mitm_requests() {
+        let uri: Uri = "/".parse().unwrap();
+
+        assert_eq!(
+            display_request_uri(&uri, Some("https://example.com"), "example.com"),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn upstream_path_is_what_follows_the_host() {
+        for (uri, path) in [
+            ("http://h/a?b=1", "/a?b=1"),
+            ("http://h", "/"),
+            ("http://h?b=1", "/?b=1"),
+            ("https://h:1/a?u=http://x/y", "/a?u=http://x/y"),
+            ("/a?u=http://x/y", "/a?u=http://x/y"),
+            ("http://h/a#part", "/a"),
+        ] {
+            assert_eq!(upstream_path(uri), path, "{uri}");
+        }
     }
 }

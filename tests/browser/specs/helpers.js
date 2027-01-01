@@ -1,4 +1,5 @@
 // @ts-check
+const http = require('node:http');
 const { expect } = require('@playwright/test');
 
 async function gotoRail(page, name, heading = name) {
@@ -15,11 +16,13 @@ async function resetWorkspace(request) {
         sessions_view: {
           query: '',
           regex: false,
-          methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'CONNECT', 'OPTIONS', 'HEAD'],
+          methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'CONNECT', 'OPTIONS', 'HEAD', 'OTHER'],
           status_buckets: ['1', '2', '3', '4', '5', '-'],
           host_focus: [],
           host_filter: null,
-          sort: null,
+          sort: { key: 'ts', dir: 'desc' },
+          wire_filter: [],
+          app_filter: [],
           view_mode: 'sequence',
           selected_session_id: null,
         },
@@ -74,4 +77,21 @@ async function importSession(request, session, merge = false) {
   expect(res.ok()).toBeTruthy();
 }
 
-module.exports = { gotoRail, sampleSession, importSession, resetWorkspace };
+async function exportHar(page, choice) {
+  await page.getByTitle('Export as HAR').click();
+  await page.getByRole('menuitem', { name: choice }).click();
+}
+
+/** Runs `run` with the port of a server that answers with `handler`. */
+async function withServer(handler, run) {
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await run(server.address().port);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+module.exports = { exportHar, gotoRail, sampleSession, importSession, resetWorkspace, withServer };

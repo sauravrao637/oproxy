@@ -27,6 +27,14 @@ const sessionFixture = {
   },
 };
 
+const sessionList = sessions => JSON.stringify({
+  sessions,
+  not_matching: [],
+  total: 1,
+  overview: { status_buckets: {}, hosts: {}, bytes: 0 },
+  as_of: new Date().toISOString(),
+});
+
 test.describe('beta UI smoke', () => {
   test.beforeEach(async ({ page, request }) => {
     await resetWorkspace(request);
@@ -47,9 +55,7 @@ test.describe('beta UI smoke', () => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({
-          sessions: [sessionFixture],
-        }),
+        body: sessionList([sessionFixture]),
       });
     });
 
@@ -66,30 +72,32 @@ test.describe('beta UI smoke', () => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ sessions: [] }),
+        body: sessionList([]),
       });
     });
     await page.reload();
     await expect(page.getByText('No sessions captured yet.')).toBeVisible();
-    await expect(page.getByText('No sessions match the current filters.')).toHaveCount(0);
+    await expect(page.getByText('No sessions match the search and filters.')).toHaveCount(0);
 
     await page.unroute(SESSIONS_API);
     await page.route(SESSIONS_API, async route => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ sessions: [sessionFixture] }),
+        body: sessionList([sessionFixture]),
       });
     });
     await page.reload();
-    // Switch mock to return empty sessions before filling filter, so the re-fetch after
-    // workspace patch returns no results (server-side filtering, not client-side).
+    // The page takes no input before it has loaded.
+    await expect(page.locator('tbody tr').filter({ hasText: 'api.example.test' })).toHaveCount(1);
+    // Switch mock to return empty sessions before filling filter, so the next list
+    // holds no results (server-side filtering, not client-side).
     await page.unroute(SESSIONS_API);
     await page.route(SESSIONS_API, async route => {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) });
+      await route.fulfill({ status: 200, contentType: 'application/json', body: sessionList([]) });
     });
     await page.getByPlaceholder('Filter requests by method, host, path, status, or tag').fill('does-not-match');
-    await expect(page.getByText('No sessions match the current filters.')).toBeVisible();
+    await expect(page.getByText('No sessions match the search and filters.')).toBeVisible();
 
     await page.unroute(SESSIONS_API);
     await page.route(SESSIONS_API, async route => {
@@ -153,7 +161,7 @@ test.describe('beta UI smoke', () => {
 
     await page.getByTitle('Clear all sessions').click();
     await page.getByRole('button', { name: 'Clear', exact: true }).click();
-    expect(deleteCalls).toBe(1);
+    await expect.poll(() => deleteCalls).toBe(1);
   });
 
   test('Root CA surface remains factual', async ({ page }) => {

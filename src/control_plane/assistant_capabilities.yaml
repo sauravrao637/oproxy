@@ -41,14 +41,15 @@ workspace_actions:
           properties:
             query:
               type: string
-              description: Search expression such as host:api.test.com, method:GET, status:500, tag:auth, graphql, grpc, or free text.
+              description: Words that must all appear, such as host:api.test.com, method:GET, status:500, status:4xx, tag:auth, graphql, grpc, or free text.
             regex:
               type: boolean
             methods:
               type: array
               items:
                 type: string
-                enum: [GET, POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, HEAD]
+                enum: [GET, POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, HEAD, OTHER]
+              description: OTHER stands for every method that is not listed.
             status_buckets:
               type: array
               items:
@@ -78,7 +79,7 @@ workspace_actions:
               properties:
                 key:
                   type: string
-                  enum: [idx, method, status, host, path, type, reqSize, total, ts, protocol]
+                  enum: [idx, method, status, host, path, type, reqSize, total, ts, protocol, app, source, tls, size]
                 dir:
                   type: string
                   enum: [asc, desc]
@@ -175,7 +176,11 @@ features:
       - clear captured sessions
     notes:
       - Session reads are automatic; clearing captured sessions requires confirmation.
-      - Saving, loading, importing, and HAR export/import are UI-only actions the assistant cannot perform; direct the user to the Sessions toolbar buttons instead of proposing an action.
+      - Saving, loading, importing, and HAR export are UI-only actions the assistant cannot perform; direct the user to the toolbar buttons (Import HAR or JSON, Export as HAR, Saved sessions) instead of proposing an action.
+      - Saved sessions stores everything captured, unredacted, on the machine running oproxy. Loading a file replaces the current sessions.
+      - To compare two sessions, tick both in the list and choose Compare. Secrets are hidden until Raw is chosen, but a changed secret still shows as a difference.
+      - A request can be copied as cURL, Fetch or Python from the row's right-click menu or the detail panel.
+      - The Export as HAR button offers a redacted file (default, for sharing) and a raw file with every body and secret, which asks for confirmation.
       - Bodies and sensitive headers must be redacted before model context.
       - Sessions carry protocol identity (downstream protocol, negotiated upstream protocol, connection_id, stream_id) and can be sorted by the protocol column.
       - Streamed exchanges record an event timeline (gRPC messages, WebSocket frames, breakpoint pauses, served mocks, tunnel open/close).
@@ -433,7 +438,7 @@ features:
       - limit bandwidth to 128 kbps
     notes:
       - Throttle config is global for matching proxy behavior.
-      - Prefer propose_throttling so omitted fields preserve the current throttling config.
+      - Prefer propose_throttling so omitted fields keep the limits that are in force.
 
   - id: lua_scripts
     title: Lua Scripts
@@ -601,24 +606,6 @@ features:
       - Requires a binary built with the http3 feature AND http3_enabled + http3_port config; otherwise the listener does not start and config validation warns.
       - HTTP/3 uses UDP, so the port is independent of the TCP proxy port; clients must trust the oproxy CA for QUIC TLS.
       - Listener configuration is config/env only; there is no admin endpoint to toggle it at runtime.
-
-  - id: telemetry
-    title: OpenTelemetry Export
-    category: integrate
-    purpose: Export one OpenTelemetry span per completed exchange, carrying protocol, connection/stream identity, latency, and gRPC status attributes.
-    ui_steps:
-      - Build oproxy with the otel Cargo feature.
-      - Set otel_enabled and otel_endpoint (OTLP collector, e.g. http://localhost:4317) in YAML config or OPROXY_OTEL_ENABLED / OPROXY_OTEL_ENDPOINT env vars.
-      - Restart oproxy and watch spans arrive in your collector; group by oproxy.connection_id to reconstruct connections.
-    use_when:
-      - The user wants proxy traffic visible in an observability stack (Jaeger, Grafana, etc.).
-    read_tools: [get_config]
-    action_endpoints: []
-    examples:
-      - export traffic spans to my OTLP collector
-    notes:
-      - Disabled by default; requires both the otel build feature and otel_enabled config, otherwise validation warns and nothing is exported.
-      - Configuration is config/env only; there is no admin endpoint to toggle it at runtime.
 
   - id: settings
     title: Runtime Settings
@@ -827,14 +814,17 @@ tools:
       type: function
       function:
         name: propose_map_remote
-        description: Prepare a confirmed Map Remote rule. Use when the user asks to map, route, proxy, or forward all traffic from one host to another. This creates POST /admin/map-remote-rules, replacing only the upstream origin and preserving path/query.
+        description: Prepare a confirmed Map Remote rule. Use when the user asks to map, route, proxy, or forward traffic from one host, path, or both to another host. This creates POST /admin/map-remote-rules, replacing only the upstream origin and preserving path/query.
         parameters:
           type: object
-          required: [source_host, destination]
+          required: [destination]
           properties:
             source_host:
               type: string
-              description: Original request host to match, for example api.test.com. Do not include a path.
+              description: Original request host to match, for example api.test.com. Do not include a path. Without it the rule matches every host.
+            path:
+              type: string
+              description: Original request path to match, for example /api/*. Without it the rule matches every path.
             destination:
               type: string
               description: Destination origin, for example https://google.com or http://localhost:3000.
@@ -849,7 +839,7 @@ tools:
       type: function
       function:
         name: propose_dns_override
-        description: Prepare a confirmed DNS override change. Use when the user asks to resolve a hostname to an IP address or delete one DNS override. For set/update, this preserves existing overrides and changes only the requested host.
+        description: Prepare a confirmed DNS override change. Use when the user asks to resolve a hostname to another address or delete one DNS override. For set/update, this preserves existing overrides and changes only the requested host.
         parameters:
           type: object
           required: [operation, host]
@@ -862,7 +852,7 @@ tools:
               description: Hostname whose DNS override should be changed, for example api.test.com.
             ip:
               type: string
-              description: IP address to use for operation=set, for example 10.0.0.5 or 2001:db8::1.
+              description: Address to use for operation=set, for example 10.0.0.5, 2001:db8::1 or the host name staging.test.com.
 
   - name: propose_throttling
     category: mutate
@@ -871,7 +861,7 @@ tools:
       type: function
       function:
         name: propose_throttling
-        description: Prepare a confirmed throttling change. Use when the user asks to enable, disable, add latency, or set bandwidth throttling. Omitted fields preserve the current throttling config.
+        description: Prepare a confirmed throttling change. Use when the user asks to enable, disable, add latency, or set bandwidth throttling. Omitted fields keep the limits that are in force.
         parameters:
           type: object
           properties:

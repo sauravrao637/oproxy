@@ -10,10 +10,12 @@ Open the `Assistant` and enter:
 
 - Provider base URL, for example `https://api.openai.com/v1`
 - For Ollama on the host while oproxy runs in Docker, use `http://host.docker.internal:11434`; oproxy normalizes this to `/v1/chat/completions`
-- Model name
+- Model name, for example `gpt-4.1-mini`
 - API key, unless the provider is a local no-auth provider such as Ollama
 
 The key is stored in browser `sessionStorage` for the current tab/session and is sent only with `/admin/assistant/chat`. oproxy does not persist the key to `storage_path`.
+
+To use Claude, enter `https://api.anthropic.com/v1`, a model such as `claude-haiku-5-5` (the cheapest one) and an API key from the [Claude Console](https://platform.claude.com/keys/api-keys). A Claude subscription is not an API key.
 
 Any OpenAI-compatible provider that supports chat completions and function-style tool calls can be used.
 
@@ -34,6 +36,8 @@ Changes require confirmation:
 
 When the assistant proposes a change, review the action card and click `Apply` to execute it.
 
+The chat and the action cards stay when you close the panel, until you reload the page. `New chat` starts over and keeps the cards. Enter sends a message, Shift+Enter starts a new line.
+
 ## Capability Architecture
 
 The assistant is intentionally structured as a control-plane client rather than an autonomous backdoor.
@@ -45,7 +49,7 @@ The assistant is intentionally structured as a control-plane client rather than 
 - For general how-to/setup questions, the assistant should answer with UI steps first, then mention assistant automation or API details.
 - `src/control_plane/assistant_context.rs` owns the assistant-visible backend context envelope. It combines workspace state, visible Sessions summaries, selected session summary, and redacted browser hints.
 - `src/control_plane/assistant_action_contracts.rs` owns confirmed admin-action endpoint contracts: allowed path shape, supported methods, risk classification, action kind, and affected resources.
-- `src/control_plane/assistant_payload_repair.rs` owns conservative model-output repair for known scalar fields, such as numeric and boolean strings, before domain validation.
+- `src/control_plane/assistant_payload_repair.rs` owns conservative model-output repair for known scalar fields, such as numbers and booleans given as text or the other way round, before domain validation.
 - `src/control_plane/assistant_actions.rs` owns proposal defaults, payload shape validation, and confirmed action execution through existing control-plane services.
 - `src/control_plane/assistant_tools.rs` owns allowlisted tool dispatch and read-tool implementations. It delegates workspace UI tools to workspace actions and proposal tools to assistant actions.
 - `src/control_plane/assistant_provider.rs` owns OpenAI-compatible provider config, URL normalization, local no-auth provider handling, request dispatch, and response parsing.
@@ -65,7 +69,8 @@ This keeps product knowledge maintainable: new oproxy features should add or upd
 ## Security Model
 
 - API keys are never written to oproxy storage.
-- Sensitive keys such as `authorization`, `cookie`, `token`, `secret`, and `api_key` are redacted before context is sent to a model.
+- Whatever the redacted view of a session hides, such as `authorization`, `cookie`, `x-api-key` and passwords in bodies, is redacted before context is sent to a model.
+- Secrets that you type into the chat are hidden from the model where they are recognised, such as passwords in URLs, bearer tokens and `password=…`. The rest of the message is sent. Changes that need such a secret are made in the UI, since the model cannot fill it in.
 - The model can call only server-side allowlisted tools.
 - Mutating, destructive, replay, and network actions are stored server-side with short-lived confirmation tokens.
 - Existing admin auth, CSRF checks, and admin egress policy still apply.

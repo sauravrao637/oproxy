@@ -79,7 +79,8 @@ services:
       # login page also accepts it directly.
       OPROXY_ADMIN_TOKEN: "change-me-to-a-strong-secret"
       # Allow admin-initiated requests (/admin/forward, webhooks, replay) to reach
-      # private/local IPs. Disabled by default to reduce SSRF exposure.
+      # private/local IPs. Disabled by default to reduce SSRF exposure. The switch
+      # under Settings, Private addresses does the same without a restart.
       # OPROXY_ALLOW_PRIVATE_ADMIN_EGRESS: "false"
 
       # ── Capture limits ────────────────────────────────────────────────────────
@@ -92,14 +93,20 @@ services:
       # OPROXY_MAX_RETAINED_BODY_BYTES: "67108864"
       # Max concurrent downstream connections across all listeners. (default: 1024)
       # OPROXY_MAX_CONNECTIONS: "1024"
+      # Time one Lua script may run per message, milliseconds; 0 = no limit. (default: 500)
+      # OPROXY_LUA_TIMEOUT_MS: "500"
+      # Memory one Lua script may use, MB; 0 = no limit. (default: 64)
+      # OPROXY_LUA_MEMORY_LIMIT_MB: "64"
       # Parse and record individual WebSocket frames. (default: true)
       # OPROXY_INSPECT_WS_FRAMES: "true"
 
       # ── Timeouts ──────────────────────────────────────────────────────────────
-      # TCP connect timeout for upstream dials, seconds. (default: 10)
+      # TCP connect timeout for upstream dials, seconds; 0 = never. (default: 0)
       # OPROXY_CONNECT_TIMEOUT_SECS: "10"
-      # SOCKS5/TLS handshake phase timeout, seconds. (default: 10)
+      # SOCKS5/TLS handshake phase timeout, seconds; 0 = never. (default: 0)
       # OPROXY_HANDSHAKE_TIMEOUT_SECS: "10"
+      # Close client connections idle this long, seconds; 0 = never. (default: 0)
+      # OPROXY_IDLE_TIMEOUT_SECS: "0"
       # Graceful shutdown: time to drain active connections, seconds. (default: 10)
       # OPROXY_SHUTDOWN_GRACE_SECS: "10"
       # Per-request upstream read timeout has no env var; set timeout_secs in YAML.
@@ -175,8 +182,8 @@ services:
     build:
       context: .
       dockerfile: tests/fixtures/Dockerfile
-    # Publish on host loopback so host-network oproxy, browser tests, and local
-    # CLI clients all target the same addresses (see docs/docker.md).
+    # For clients on the host. Through oproxy, use the name protocol-fixtures
+    # instead of 127.0.0.1 (see docs/docker.md).
     ports:
       - "127.0.0.1:18080:18080" # HTTP/1.1 origin
       - "127.0.0.1:18443:18443" # HTTP/2 TLS origin

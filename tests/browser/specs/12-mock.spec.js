@@ -170,4 +170,72 @@ test.describe('Mock rules', () => {
     const list = await (await request.get('/admin/mock/rules')).json();
     expect(list.map(r => r.behavior?.type).sort()).toEqual(['grpc_script', 'tunnel_decision', 'web_socket_script']);
   });
+
+  test('editing a mock keeps everything it does not change', async ({ page, request }) => {
+    const location = { ...mockRule().location, path: '/kept', mode: 'glob' };
+    const rules = [
+      { ...mockRule(), location, name: 'http', responses: [
+        { status: 201, headers: { 'content-type': 'text/plain', 'x-one': '1', 'x-two': '2' }, body: 'a', delay_ms: 5 },
+        { status: 503, headers: {}, body: 'b', delay_ms: 0 },
+      ] },
+      { ...mockRule(), location, name: 'ws', responses: [], behavior: { type: 'web_socket_script', frames: [
+        { opcode: 1, payload: 'first', delay_ms: 0 }, { opcode: 2, payload: 'second', delay_ms: 7 },
+      ] } },
+      { ...mockRule(), location, name: 'grpc', responses: [], behavior: { type: 'grpc_script', messages: [
+        { compressed: false, payload_base64: 'aGVsbG8=', delay_ms: 0 }, { compressed: true, payload_base64: 'CgH/AA==', delay_ms: 3 },
+      ], trailers: { 'grpc-status': '5', 'grpc-message': 'gone' } } },
+    ];
+    const stored = async () => (await (await request.get('/admin/mock/rules')).json()).map(({ name, ...rule }) => rule);
+    for (const rule of rules) expect((await request.post('/admin/mock/rules', { data: rule })).ok()).toBeTruthy();
+    const before = await stored();
+    await page.reload();
+    for (const { name } of rules) {
+      await page.locator('.rule-row', { hasText: name }).first().getByRole('button', { name: /^Edit/ }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(`${name} renamed`);
+      await dialog.getByRole('button', { name: 'Save' }).click();
+      await expect(dialog).toBeHidden();
+    }
+    expect(await stored()).toEqual(before);
+  });
+
+  test('a mock that cannot be saved stays open, and closing asks first', async ({ page, request }) => {
+    await page.getByRole('button', { name: /Add mock/ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add mock' });
+    await dialog.getByLabel('Status code').fill('');
+    await dialog.getByRole('button', { name: 'Save' }).click();
+    await expect(page.locator('.ui-toast')).toContainText('status');
+    await expect(dialog).toBeVisible();
+    expect(await (await request.get('/admin/mock/rules')).json()).toEqual([]);
+
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Cancel' }).last().click();
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Discard' }).click();
+    await expect(dialog).toBeHidden();
+  });
+
+  test('headers may repeat, and large messages are encoded', async ({ page, request }) => {
+    const stored = async () => (await (await request.get('/admin/mock/rules')).json()).at(-1);
+    await page.getByRole('button', { name: /Add mock/ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add mock' });
+    await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('cookies');
+    await dialog.getByLabel(/headers/i).first().fill('Set-Cookie: a=1\nSet-Cookie: b=2');
+    await dialog.getByRole('button', { name: 'Save' }).dblclick();
+    await expect(dialog).toBeHidden();
+    expect((await stored()).responses[0].headers['set-cookie']).toEqual(['a=1', 'b=2']);
+    expect(await (await request.get('/admin/mock/rules')).json()).toHaveLength(1);
+
+    await clearMockRules(request);
+    const behavior = { type: 'grpc_script', messages: [{ compressed: false, payload_base64: 'aGVsbG8=', delay_ms: 0 }], trailers: {} };
+    await request.post('/admin/mock/rules', { data: { ...mockRule(), name: 'large', responses: [], behavior } });
+    await page.reload();
+    await page.locator('.rule-row', { hasText: 'large' }).getByRole('button', { name: /^Edit/ }).click();
+    const edit = page.getByRole('dialog');
+    await edit.locator('textarea').first().fill('x'.repeat(300_000));
+    await edit.getByRole('button', { name: 'Save' }).click();
+    await expect(edit).toBeHidden();
+    expect((await stored()).behavior.messages[0].payload_base64).toHaveLength(400_000);
+  });
 });

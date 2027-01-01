@@ -49,18 +49,20 @@ impl RuntimeSupervisor {
 mod tests {
     use super::*;
 
-    #[test]
-    fn connection_supervisor_enforces_limit() {
+    #[tokio::test]
+    async fn connection_supervisor_enforces_limit() {
+        let peer = ([127, 0, 0, 1], 1).into();
         let supervisor = RuntimeSupervisor::new(1);
         let connections = supervisor.connections();
 
-        let permit = connections
-            .try_acquire("test", None)
-            .expect("first permit should be available");
-        assert!(connections.try_acquire("test", None).is_none());
+        let slot = connections
+            .admit("test", peer)
+            .await
+            .expect("the first place should be free");
+        assert!(connections.admit("test", peer).await.is_none());
 
-        drop(permit);
-        assert!(connections.try_acquire("test", None).is_some());
+        drop(slot);
+        assert!(connections.admit("test", peer).await.is_some());
     }
 
     #[tokio::test]

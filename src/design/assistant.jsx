@@ -1,8 +1,9 @@
 import React from 'react';
 
-const { Icon, SurfaceShell, notifyError } = window;
+const { Icon, SurfaceShell } = window;
 
 const STORAGE_KEY = 'oproxy_assistant_config_v1';
+const GREETING = 'Tell me what you want to inspect, change, or see in the UI. I can apply Sessions filters directly, read oproxy state, and I will ask before applying any backend change.';
 const DEFAULT_CONFIG = {
   base_url: 'https://api.openai.com/v1',
   model: 'gpt-4.1-mini',
@@ -65,6 +66,8 @@ function describeRuleActions(actions = []) {
   });
 }
 
+const describeBandwidth = (kbps) => (kbps ? `${kbps} kbps` : 'No limit');
+
 function buildActionPresentation(action) {
   const payload = action.payload || {};
   const details = [];
@@ -74,11 +77,11 @@ function buildActionPresentation(action) {
   if (action.endpoint === '/admin/throttling') {
     title = payload.enabled ? 'Enable throttling' : 'Disable throttling';
     subtitle = payload.enabled
-      ? `Limit bandwidth to ${formatScalar(payload.bandwidth_limit_kbps)} kbps with ${formatScalar(payload.latency_ms)} ms latency.`
+      ? 'Slow down every request that goes through oproxy.'
       : 'Turn off traffic throttling.';
     details.push(['Status', payload.enabled ? 'Enabled' : 'Disabled']);
     details.push(['Latency', `${formatScalar(payload.latency_ms)} ms`]);
-    details.push(['Bandwidth limit', `${formatScalar(payload.bandwidth_limit_kbps)} kbps`]);
+    details.push(['Bandwidth limit', describeBandwidth(payload.bandwidth_limit_kbps)]);
   } else if (action.endpoint === '/admin/capture-filter') {
     title = 'Update capture filter';
     subtitle = `Set capture mode to ${titleCase(payload.mode || 'disabled')}.`;
@@ -89,10 +92,9 @@ function buildActionPresentation(action) {
     subtitle = payload.upstream_proxy || 'oproxy will connect directly.';
     details.push(['Proxy', payload.upstream_proxy || 'None']);
   } else if (action.endpoint === '/admin/dns') {
-    title = 'Update DNS overrides';
     subtitle = `${Object.keys(payload).length} override${Object.keys(payload).length === 1 ? '' : 's'} will be saved.`;
-    for (const [host, ip] of Object.entries(payload).slice(0, 6)) {
-      details.push([host, ip]);
+    for (const [host, { ip, enabled }] of Object.entries(payload)) {
+      details.push([host, enabled === false ? `${ip} (off)` : ip]);
     }
   } else if (action.endpoint === '/admin/map-remote-rules') {
     title = payload.name || 'Create Map Remote rule';
@@ -112,7 +114,7 @@ function buildActionPresentation(action) {
     details.push(['Rule status', payload.enabled === false ? 'Disabled' : 'Enabled']);
     details.push(['Applies to', titleCase(payload.applies_to || 'both')]);
     details.push(['Match', summarizeLocation(payload.location)]);
-    for (const actionText of describeRuleActions(payload.actions).slice(0, 4)) {
+    for (const actionText of describeRuleActions(payload.actions)) {
       details.push(['Action', actionText]);
     }
   } else if (action.endpoint === '/admin/access-rules') {
@@ -357,14 +359,18 @@ function MarkdownContent({ text = '' }) {
   return <div className="assistant-md">{blocks}</div>;
 }
 
-function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurface = 'sessions', mode = 'surface', onClose, attachment, onClearAttachment }) {
+function ChatMessage({ role, content, failed }) {
+  return (
+    <div className={`assistant-msg ${role}${failed ? ' failed' : ''}`}>
+      <div className="assistant-role">{role === 'user' ? 'You' : 'Assistant'}</div>
+      <div className="assistant-bubble"><MarkdownContent text={content} /></div>
+    </div>
+  );
+}
+
+function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurface = 'sessions', mode = 'surface', open = true, onClose, attachment, onClearAttachment }) {
   const [config, setConfig] = React.useState(loadConfig);
-  const [messages, setMessages] = React.useState([
-    {
-      role: 'assistant',
-      content: 'Tell me what you want to inspect, change, or see in the UI. I can apply Sessions filters directly, read oproxy state, and I will ask before applying any backend change.',
-    },
-  ]);
+  const [messages, setMessages] = React.useState([]);
   const [draft, setDraft] = React.useState('');
   const [toolEvents, setToolEvents] = React.useState([]);
   const [proposedActions, setProposedActions] = React.useState([]);
@@ -372,16 +378,27 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
   const [compat, setCompat] = React.useState(null);
   const [compatBusy, setCompatBusy] = React.useState(false);
   const inputRef = React.useRef(null);
+  const threadRef = React.useRef(null);
 
   React.useEffect(() => {
     saveConfig(config);
   }, [config]);
 
   React.useEffect(() => {
-    if (attachment) {
-      requestAnimationFrame(() => inputRef.current?.focus());
-    }
-  }, [attachment]);
+    if (open) inputRef.current?.focus();
+  }, [open, attachment]);
+
+  React.useLayoutEffect(() => {
+    if (open) threadRef.current.scrollTop = threadRef.current.scrollHeight;
+  }, [open, messages, busy]);
+
+  const say = (content, failed = false) => setMessages(prev => [...prev, { role: 'assistant', content, failed }]);
+
+  const startNewChat = () => {
+    setMessages([]);
+    setToolEvents([]);
+    inputRef.current?.focus();
+  };
 
   const testCompatibility = async () => {
     setCompatBusy(true);
@@ -399,7 +416,6 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
       if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
       setCompat(body);
     } catch (err) {
-      notifyError(err.message || err);
       setCompat({ compatible: false, summary: `Compatibility check failed: ${err.message || err}`, checks: [] });
     } finally {
       setCompatBusy(false);
@@ -434,7 +450,7 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
         body: JSON.stringify({
           provider: { base_url: config.base_url, model: config.model },
           api_key: config.api_key,
-          messages: nextMessages.filter(m => m.role === 'user' || m.role === 'assistant').slice(-12),
+          messages: nextMessages.filter(m => !m.failed).slice(-12).map(({ role, content }) => ({ role, content })),
           client_context: {
             active_surface: activeSurface,
             ui_state: effectiveUiState,
@@ -445,7 +461,7 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-      setMessages(prev => [...prev, { role: 'assistant', content: body.message || 'I finished the request.' }]);
+      say(body.message || 'I finished the request.');
       setToolEvents(body.tool_events || []);
       // Merge new proposals with any still-pending ones, deduped by action_id,
       // so earlier prepared actions remain visible and applyable.
@@ -461,8 +477,7 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
         onWorkspaceChanged?.();
       }
     } catch (err) {
-      notifyError(err.message || err);
-      setMessages(prev => [...prev, { role: 'assistant', content: `Assistant request failed: ${err.message || err}` }]);
+      say(`Assistant request failed. ${err.message || err}`, true);
     } finally {
       setBusy(false);
     }
@@ -482,17 +497,10 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
       setProposedActions(prev => prev.filter(a => a.action_id !== action.action_id));
-      setMessages(prev => [...prev, {
-        role: 'assistant',
-        content: `Applied: ${action.summary}`,
-      }]);
+      say(`Applied: ${action.summary}`);
       onRefresh?.(body.refreshed_resources || []);
     } catch (err) {
-      notifyError(err.message || err);
-      setMessages(prev => [...prev, {
-        role: 'assistant',
-        content: `Apply failed: ${err.message || err}`,
-      }]);
+      say(`Apply failed: ${err.message || err}`, true);
     } finally {
       setBusy(false);
     }
@@ -528,14 +536,10 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
   const content = (
       <div className="assistant-grid">
         <div className="assistant-chat">
-          <div className="assistant-thread">
-            {messages.map((message, idx) => (
-              <div key={idx} className={`assistant-msg ${message.role}`}>
-                <div className="assistant-role">{message.role === 'user' ? 'You' : 'Assistant'}</div>
-                <div className="assistant-bubble"><MarkdownContent text={message.content} /></div>
-              </div>
-            ))}
-            {busy && <div className="assistant-msg assistant"><div className="assistant-role">Assistant</div><div className="assistant-bubble"><MarkdownContent text="Working..." /></div></div>}
+          <div className="assistant-thread" ref={threadRef} role="log">
+            <ChatMessage role="assistant" content={GREETING} />
+            {messages.map((message, idx) => <ChatMessage key={idx} {...message} />)}
+            {busy && <ChatMessage role="assistant" content="Working..." />}
           </div>
           {attachment && (
             <div className="assistant-context-chip" aria-label={`Assistant context ${attachment.label || attachment.kind}`}>
@@ -554,18 +558,20 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
           <form className="assistant-input" onSubmit={send}>
             <textarea
               ref={inputRef}
-              className="cmp-textarea"
+              className="cmp-input"
               aria-label="Assistant message"
               value={draft}
               onChange={e => setDraft(e.target.value)}
               onKeyDown={e => {
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') send(e);
+                // Enter also ends a word typed with an input method, as for Japanese.
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) send(e);
               }}
               placeholder="Ask: explain this request flow, show failed requests, create a mock..."
             />
             <button className="btn primary" type="submit" disabled={busy || !draft.trim()}>
               <Icon name="bolt" size={13} stroke={1.8} /> Send
             </button>
+            <small>Enter sends, Shift+Enter starts a new line.</small>
           </form>
         </div>
 
@@ -647,7 +653,10 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
             <h2>Assistant</h2>
             <p>Ask me to navigate, filter Sessions, explain setup, or prepare confirmed changes.</p>
           </div>
-          <button className="icon-btn" type="button" aria-label="Close assistant" onClick={onClose}>×</button>
+          <div className="assistant-drawer-actions">
+            {messages.length > 0 && <button className="btn sm ghost" type="button" disabled={busy} onClick={startNewChat}>New chat</button>}
+            <button className="icon-btn" type="button" aria-label="Close assistant" onClick={onClose}>×</button>
+          </div>
         </div>
         {actions}
         {content}

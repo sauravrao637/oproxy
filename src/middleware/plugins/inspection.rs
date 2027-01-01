@@ -1,23 +1,21 @@
-use crate::middleware::{
-    BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext,
+use crate::core::{
+    decompression::SentBody,
+    engine::{end_of_response, is_live_stream},
+    forward::BodyHint,
 };
-use crate::session::RequestFlowEvent;
-use crate::session::SharedSessionManager;
+use crate::middleware::{
+    BodyObserver, Middleware, MiddlewareAction, RequestContext, ResponseContext, StreamEnd,
+    header_value,
+};
+use crate::session::{BodySizes, RESPONSE_CUT, SharedSessionManager};
 use async_trait::async_trait;
 use bytes::Bytes;
-use uuid::Uuid;
-
-/// Fallback cap on the streamed-response body retained for session recording
-/// when a middleware chain is built without an explicit value (matches
-/// `Config::default().max_body_bytes` / `ProxyEngineConfig`'s own default).
-/// Production wiring (`runtime/state.rs`) passes the real configured value via
-/// `with_max_retained_body_bytes` instead of relying on this constant.
-const DEFAULT_MAX_RETAINED_BODY_BYTES: usize = 10 * 1024 * 1024;
+use std::time::Instant;
 
 pub struct InspectionMiddleware {
     session_manager: SharedSessionManager,
     label: &'static str,
-    max_retained_body_bytes: usize,
+    observes: bool,
 }
 
 impl InspectionMiddleware {
@@ -25,7 +23,7 @@ impl InspectionMiddleware {
         Self {
             session_manager,
             label: "InspectionMiddleware",
-            max_retained_body_bytes: DEFAULT_MAX_RETAINED_BODY_BYTES,
+            observes: true,
         }
     }
 
@@ -35,18 +33,8 @@ impl InspectionMiddleware {
         Self {
             session_manager,
             label: "InspectionMiddleware:response-pass",
-            max_retained_body_bytes: DEFAULT_MAX_RETAINED_BODY_BYTES,
+            observes: false,
         }
-    }
-
-    /// Caps how much of a streamed response body `InspectionObserver` retains
-    /// for the session record (the client still receives every byte
-    /// regardless of this cap - only what's kept in the in-memory log is
-    /// bounded). Mirrors the equivalent cap the engine's own manual
-    /// SSE/chunked-buffering path enforces via `max_body_bytes`.
-    pub fn with_max_retained_body_bytes(mut self, max: usize) -> Self {
-        self.max_retained_body_bytes = max;
-        self
     }
 }
 
@@ -56,54 +44,36 @@ impl Middleware for InspectionMiddleware {
         self.label
     }
 
-    fn body_hint(&self, _head: &RequestContext) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
+    fn body_hint(&self, _head: &RequestContext) -> BodyHint {
+        BodyHint::PASSING
     }
 
-    fn stream_observer(&self, req: &RequestContext) -> Option<Box<dyn BodyObserver>> {
-        if req.skip_recording {
+    fn stream_observer(
+        &self,
+        req: &RequestContext,
+        body_limit: usize,
+    ) -> Option<Box<dyn BodyObserver>> {
+        if req.skip_recording || !self.observes {
             return None;
         }
         let session_id = req.session_id.clone()?;
         Some(Box::new(InspectionObserver {
             session_manager: self.session_manager.clone(),
             session_id,
-            res_ctx: None,
-            start: None,
-            byte_count: 0,
-            retained: Vec::new(),
-            max_retained_body_bytes: self.max_retained_body_bytes,
+            request: Some(Copy::new(body_limit)),
+            request_size: None,
+            reply: None,
+            response: Copy::new(body_limit),
         }))
     }
 
     async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
-        if ctx.session_id.is_some() {
-            return MiddlewareAction::Continue;
-        }
-
-        // CaptureFilterMiddleware signals "don't record this host" via a typed flag.
-        if ctx.skip_recording {
-            return MiddlewareAction::Continue;
-        }
-
-        // Inspector data is populated by the upstream inspector middlewares into the
-        // typed `ctx.inspector` side-channel.
         let inspector = std::mem::take(&mut ctx.inspector);
-
-        let id = Uuid::new_v4().to_string();
-        ctx.session_id = Some(id.clone());
-
-        let mut recorded = ctx.clone();
-        strip_internal_headers(&mut recorded.headers);
-        self.session_manager.record_request(id.clone(), recorded);
-        let _ = ctx.take_flow();
-
-        if inspector.jwt.is_some() || inspector.graphql.is_some() || inspector.grpc.is_some() {
-            self.session_manager.update_inspector_data(&id, inspector);
+        // Compose, or a breakpoint that held it, may have recorded it already.
+        self.session_manager.begin_exchange(ctx);
+        if let Some(id) = ctx.session_id.as_ref().filter(|_| !inspector.is_empty()) {
+            self.session_manager.update_inspector_data(id, inspector);
         }
-
         MiddlewareAction::Continue
     }
 
@@ -114,182 +84,156 @@ impl Middleware for InspectionMiddleware {
         if ctx.response_body_observer_pending || ctx.terminal_recording_pending {
             return MiddlewareAction::Continue;
         }
-        let tags = std::mem::take(&mut ctx.tags);
-        // Use the session ID injected during on_request for exact lookup.
-        // This fixes correlation when multiple concurrent requests target the same URI.
-        let session = match ctx.session_id {
-            Some(ref id) => self.session_manager.get_session(id),
-            None => {
-                // No correlated request session. The previous URI-match fallback was
-                // removed because it mis-attributed responses under concurrent
-                // same-URI requests; dropping the record is safer than corrupting one.
-                tracing::warn!(
-                    uri = %ctx.request_uri,
-                    "response has no session_id; skipping correlation"
-                );
-                None
-            }
-        };
-
-        if let Some(session) = session {
-            if session.response.is_some() {
-                return MiddlewareAction::Continue;
-            }
-
-            let latency_ms = (chrono::Utc::now() - session.timestamp).num_milliseconds() as u64;
-            // `body` is now the canonical decoded bytes, so its length is the real
-            // response size. Fall back to Content-Length only when the body wasn't
-            // buffered (e.g. streamed responses leave it empty).
-            let response_size_bytes = if ctx.body.is_empty() {
-                content_length(&ctx.headers).unwrap_or(0)
-            } else {
-                ctx.body.len()
-            };
-            let metrics = crate::session::InspectionMetrics {
-                latency_ms,
-                request_size_bytes: session.request.body.len(),
-                response_size_bytes,
-                status_code: ctx.status,
-                ttfb_ms: ctx.ttfb_ms,
-                body_ms: ctx.body_ms,
-                protocol: ctx.protocol.clone(),
-                ..Default::default()
-            };
-            // Telemetry: emit a per-exchange OTel span. Gated to the
-            // `otel` feature — the finalized-exchange clone only happens when the
-            // feature is on, so default builds pay nothing.
-            #[cfg(feature = "otel")]
-            {
-                let mut finalized = session.clone();
-                finalized.response = Some(ctx.clone());
-                finalized.metrics = Some(metrics.clone());
-                crate::telemetry::export_exchange(&finalized);
-            }
-            self.session_manager.record_response_with_metrics(
-                session.id.clone(),
-                ctx.clone(),
-                metrics,
-            );
-            if !tags.is_empty() {
-                let mut merged = session.tags.clone();
-                for tag in tags {
-                    if !merged.iter().any(|existing| existing == &tag) {
-                        merged.push(tag);
-                    }
-                }
-                self.session_manager
-                    .annotate(&session.id, None, Some(merged))
-                    .await;
-            }
-        }
-
+        self.session_manager
+            .finish_exchange(ctx.clone(), BodySizes::default())
+            .await;
         MiddlewareAction::Continue
     }
 }
 
-/// Per-stream observer that records an exchange after the response body has
-/// been fully streamed. Created by [`InspectionMiddleware::stream_observer`];
-/// driven by `forward_stream` in the engine.
+/// The part of a passing body that the session keeps.
+struct Copy {
+    kept: Vec<u8>,
+    limit: usize,
+    /// How much has passed, kept or not.
+    size: usize,
+}
+
+impl Copy {
+    fn new(limit: usize) -> Self {
+        Self {
+            kept: Vec::new(),
+            limit,
+            size: 0,
+        }
+    }
+
+    /// Returns how much of the chunk is kept.
+    fn add(&mut self, chunk: &[u8]) -> usize {
+        let room = self.limit.saturating_sub(self.kept.len());
+        let kept = chunk.len().min(room);
+        self.kept.extend_from_slice(&chunk[..kept]);
+        self.size += chunk.len();
+        kept
+    }
+
+    fn is_cut(&self) -> bool {
+        self.size > self.kept.len()
+    }
+}
+
+/// Records an exchange whose bodies pass as they arrive.
 struct InspectionObserver {
     session_manager: SharedSessionManager,
     session_id: String,
-    /// Set in `on_response_head` once the upstream response head is available.
-    res_ctx: Option<ResponseContext>,
-    start: Option<std::time::Instant>,
-    byte_count: u64,
-    /// Body bytes retained so far for the session record. Bounded by
-    /// `max_retained_body_bytes`; the client still receives every byte
-    /// regardless (this only caps what's kept in memory for the log).
-    retained: Vec<u8>,
-    max_retained_body_bytes: usize,
+    /// Until it is recorded.
+    request: Option<Copy>,
+    request_size: Option<usize>,
+    reply: Option<Reply>,
+    response: Copy,
+}
+
+/// A reply whose body is arriving.
+struct Reply {
+    head: ResponseContext,
+    exchange_started_at: Instant,
+    body_started_at: Instant,
+    /// Whether people read the body while it arrives, because it may never end.
+    is_live: bool,
+}
+
+impl InspectionObserver {
+    fn record_request(&mut self) {
+        // Nothing passes if the engine held the body, and it has recorded that.
+        if let Some(copy) = self.request.take().filter(|copy| copy.size > 0) {
+            self.request_size = Some(copy.size);
+            self.session_manager
+                .record_request_body(&self.session_id, copy.kept.into(), copy.size);
+        }
+    }
+}
+
+impl Drop for InspectionObserver {
+    fn drop(&mut self) {
+        self.record_request();
+        if self.reply.is_some() {
+            let Copy { size, .. } = self.response;
+            self.session_manager.record_arrived_size(
+                &self.session_id,
+                size,
+                self.response.is_cut(),
+            );
+        }
+    }
 }
 
 #[async_trait]
 impl BodyObserver for InspectionObserver {
-    async fn on_response_head(&mut self, res: &ResponseContext, start: std::time::Instant) {
-        self.res_ctx = Some(res.clone());
-        self.start = Some(start);
-    }
-
-    async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
-        self.byte_count += chunk.len() as u64;
-        if self.retained.len() < self.max_retained_body_bytes {
-            let remaining = self.max_retained_body_bytes - self.retained.len();
-            let take = remaining.min(chunk.len());
-            self.retained.extend_from_slice(&chunk[..take]);
+    async fn on_request_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
+        if let Some(copy) = &mut self.request {
+            copy.add(&chunk);
         }
         Some(chunk)
     }
 
-    async fn finish(self: Box<Self>) {
-        let Some(mut res_ctx) = self.res_ctx else {
+    async fn on_request_end(&mut self) {
+        self.record_request();
+    }
+
+    async fn on_response_head(&mut self, res: &ResponseContext, start: Instant) {
+        self.session_manager
+            .begin_response(&self.session_id, res.clone());
+        let mime = header_value(&res.headers, "content-type").unwrap_or_default();
+        self.reply = Some(Reply {
+            head: res.clone(),
+            exchange_started_at: start,
+            body_started_at: Instant::now(),
+            is_live: is_live_stream(&mime) && !res.headers.contains_key("content-encoding"),
+        });
+    }
+
+    async fn on_chunk(&mut self, chunk: Bytes) -> Option<Bytes> {
+        let kept = self.response.add(&chunk);
+        if kept > 0 && self.reply.as_ref().is_some_and(|reply| reply.is_live) {
+            self.session_manager
+                .append_response_body(&self.session_id, chunk.slice(..kept));
+        }
+        Some(chunk)
+    }
+
+    async fn finish(mut self: Box<Self>, end: &StreamEnd<'_>) {
+        let Some(reply) = self.reply.take() else {
             return;
         };
-        let start = self.start.unwrap_or_else(std::time::Instant::now);
-        let latency_ms = start.elapsed().as_millis() as u64;
-        res_ctx.body = Bytes::from(self.retained);
-        res_ctx.push_flow(RequestFlowEvent::Completed {
-            status: res_ctx.status,
-            latency_ms,
-        });
-        let metrics = crate::session::InspectionMetrics {
-            latency_ms,
-            request_size_bytes: 0, // body not buffered on streaming path
-            response_size_bytes: self.byte_count as usize,
-            status_code: res_ctx.status,
-            ttfb_ms: res_ctx.ttfb_ms,
-            body_ms: latency_ms.saturating_sub(res_ctx.ttfb_ms),
-            protocol: res_ctx.protocol.clone(),
-            ..Default::default()
-        };
-        let tags = res_ctx.tags.clone();
-        self.session_manager.record_response_with_metrics(
-            self.session_id.clone(),
-            res_ctx,
-            metrics,
-        );
-        if !tags.is_empty() {
-            self.session_manager
-                .annotate(&self.session_id, None, Some(tags))
-                .await;
+        self.record_request();
+        let mut response = reply.head;
+        response.trailers = end.trailers.clone();
+        response.body_ms = reply.body_started_at.elapsed().as_millis() as u64;
+        let outcome = end_of_response(&end.error, response.status, reply.exchange_started_at);
+        response.push_flow(outcome);
+        let mut size = self.response.size;
+        let is_cut = self.response.is_cut();
+        response.body = std::mem::take(&mut self.response.kept).into();
+        if is_cut {
+            response.tags.push(RESPONSE_CUT.to_string());
+        } else {
+            // People want to read the body; the client got it as the server sent it.
+            SentBody::decode(&mut response, self.response.limit);
+            size = response.body.len();
         }
+        let sizes = BodySizes {
+            request: self.request_size,
+            response: Some(size),
+        };
+        self.session_manager.finish_exchange(response, sizes).await;
     }
-}
-
-/// Internal engine headers that must never appear in session recordings.
-/// Only THESE specific names are stripped. User-defined rewrite rules that
-/// inject headers with `x-oproxy-*` names are preserved so users can verify
-/// the injected values in the session detail panel.
-const INTERNAL_HEADERS: &[&str] = &[
-    "x-oproxy-session-id",
-    "x-oproxy-destination",
-    "x-oproxy-mock-response",
-    "x-oproxy-tags",
-    "x-oproxy-grpc-direction",
-    "x-oproxy-grpc-compressed",
-    "x-oproxy-frame-direction",
-    "x-oproxy-frame-opcode",
-    "x-oproxy-admin-token",
-];
-
-fn strip_internal_headers(headers: &mut crate::middleware::HeaderMap) {
-    headers.retain(|name, _| {
-        let name = name.trim().to_ascii_lowercase();
-        !INTERNAL_HEADERS.contains(&name.as_str())
-    });
-}
-
-fn content_length(headers: &crate::middleware::HeaderMap) -> Option<usize> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::middleware::{Middleware, MiddlewareAction, RequestContext, ResponseContext};
+    use crate::security::ADMIN_TOKEN_HEADER;
     use crate::session::SessionManager;
     use std::sync::Arc;
 
@@ -325,19 +269,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_request_does_not_store_internal_proxy_headers() {
+    async fn on_request_does_not_store_the_admin_token() {
         let sm = Arc::new(SessionManager::new(10_000));
         let mw = InspectionMiddleware::new(sm.clone());
         let mut ctx = req("/test");
-        ctx.headers.insert(
-            "x-oproxy-destination".to_string(),
-            "https://example.com".to_string(),
-        );
+        ctx.headers.insert(ADMIN_TOKEN_HEADER, "secret");
+        ctx.headers.insert("x-oproxy-destination", "of the client");
         mw.on_request(&mut ctx).await;
         sm.flush().await;
         let ex = sm.get_all_sessions().pop().unwrap();
-        assert!(!ex.request.headers.contains_key("x-oproxy-session-id"));
-        assert!(!ex.request.headers.contains_key("x-oproxy-destination"));
+        assert!(!ex.request.headers.contains_key(ADMIN_TOKEN_HEADER));
+        assert!(ex.request.headers.contains_key("x-oproxy-destination"));
     }
 
     #[tokio::test]
@@ -362,6 +304,31 @@ mod tests {
         let mw = InspectionMiddleware::new(sm.clone());
         let mut ctx = req("/test");
         assert_eq!(mw.on_request(&mut ctx).await, MiddlewareAction::Continue);
+    }
+
+    // No flush between request and response: on the single-threaded test
+    // runtime the writer has not run yet, which is the race a fast upstream
+    // hits in production.
+    #[tokio::test]
+    async fn on_response_waits_for_queued_request() {
+        let sm = Arc::new(SessionManager::new(10_000));
+        let mw = InspectionMiddleware::new(sm.clone());
+        let mut rq = req("/fast");
+        mw.on_request(&mut rq).await;
+        let id = rq.session_id.clone().unwrap();
+        assert!(
+            sm.get_session(&id).is_none(),
+            "request must still be queued"
+        );
+
+        let mut rs = res("/fast", 200, "resp-body");
+        rs.session_id = Some(id.clone());
+        mw.on_response(&mut rs).await;
+        sm.flush().await;
+
+        let session = sm.get_session(&id).unwrap();
+        assert!(session.response.is_some(), "response must not be dropped");
+        assert!(session.metrics.is_some(), "metrics must be recorded");
     }
 
     #[tokio::test]
@@ -511,14 +478,24 @@ mod tests {
 
         let start = std::time::Instant::now();
         let mut obs = mw
-            .stream_observer(&rq)
+            .stream_observer(&rq, usize::MAX)
             .expect("stream_observer must return Some");
         obs.on_response_head(&rs, start).await;
         let chunk1 = bytes::Bytes::from_static(b"hello ");
         let chunk2 = bytes::Bytes::from_static(b"world");
         assert_eq!(obs.on_chunk(chunk1.clone()).await, Some(chunk1));
         assert_eq!(obs.on_chunk(chunk2.clone()).await, Some(chunk2));
-        obs.finish().await;
+        sm.flush().await;
+        let arriving = sm.get_session(&session_id).unwrap().response.unwrap();
+        assert!(
+            arriving.body.is_empty(),
+            "only live streams show their start"
+        );
+        obs.finish(&StreamEnd {
+            trailers: &crate::middleware::HeaderMap::new(),
+            error: None,
+        })
+        .await;
         sm.flush().await;
 
         let ex = sm.get_session(&session_id).unwrap();

@@ -1,5 +1,8 @@
-use crate::middleware::{Middleware, MiddlewareAction, RequestContext};
-use async_trait::async_trait;
+//! Addresses to use for chosen hostnames instead of asking DNS.
+//!
+//! Like an entry in a hosts file, an override only changes the address that
+//! oproxy connects to. The URL, `Host` header and TLS name keep the hostname.
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,47 +40,40 @@ fn enabled_default() -> bool {
 
 pub type DnsOverrides = HashMap<String, DnsEntry>;
 
-pub struct DnsOverrideMiddleware {
-    pub overrides: Arc<RwLock<DnsOverrides>>,
+/// Overrides by host name, which has one spelling however it was typed.
+pub fn by_host(entries: impl IntoIterator<Item = (String, DnsEntry)>) -> DnsOverrides {
+    let entries = entries.into_iter();
+    entries
+        .map(|(host, entry)| (host.to_ascii_lowercase(), entry))
+        .collect()
 }
 
-#[async_trait]
-impl Middleware for DnsOverrideMiddleware {
-    fn name(&self) -> &str {
-        "dns_override"
-    }
+pub type SharedDnsOverrides = Arc<RwLock<DnsOverrides>>;
 
-    fn body_hint(
-        &self,
-        _head: &crate::middleware::RequestContext,
-    ) -> crate::core::forward::BodyHint {
-        crate::core::forward::BodyHint::StreamingInspect {
-            granularity: crate::core::forward::Granularity::Bytes,
-        }
-    }
+/// The address to use for `host`, if an enabled override names one.
+pub async fn overridden(overrides: &RwLock<DnsOverrides>, host: &str) -> Option<String> {
+    let overrides = overrides.read().await;
+    let entry = overrides.get(&host.to_ascii_lowercase())?;
+    entry.enabled.then(|| entry.ip.clone())
+}
 
-    async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
-        let ovr = self.overrides.read().await;
-        if ovr.is_empty() {
-            return MiddlewareAction::Continue;
-        }
-        // Strip port from host to get the bare hostname for lookup.
-        let (hostname, port) = if let Some(colon) = ctx.host.rfind(':') {
-            (&ctx.host[..colon], &ctx.host[colon + 1..])
-        } else {
-            (ctx.host.as_str(), "")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_enabled_overrides_apply_whatever_their_case() {
+        let entry = |ip: &str, enabled| DnsEntry {
+            ip: ip.into(),
+            enabled,
         };
-        if let Some(entry) = ovr.get(hostname).filter(|e| e.enabled) {
-            let new_host = if port.is_empty() {
-                entry.ip.clone()
-            } else {
-                format!("{}:{}", entry.ip, port)
-            };
-            let scheme_port = if port == "443" { "https" } else { "http" };
-            let dest = format!("{}://{}", scheme_port, new_host);
-            ctx.host = new_host;
-            ctx.destination = Some(dest);
-        }
-        MiddlewareAction::Continue
+        let overrides = RwLock::new(by_host([
+            ("Shop.Example".into(), entry("10.0.0.1", true)),
+            ("off.example".into(), entry("10.0.0.2", false)),
+        ]));
+        let address = overridden(&overrides, "shop.example").await;
+        assert_eq!(address.as_deref(), Some("10.0.0.1"));
+        assert_eq!(overridden(&overrides, "off.example").await, None);
+        assert_eq!(overridden(&overrides, "other.example").await, None);
     }
 }

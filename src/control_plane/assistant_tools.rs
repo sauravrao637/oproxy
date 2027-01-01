@@ -1,15 +1,16 @@
-use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::api::{SessionListFilter, SessionListOptions};
+use crate::middleware::HeaderMap;
 use crate::middleware::matcher::{Location, MatchMode};
 use crate::middleware::plugins::capture_filter::CaptureFilterConfig;
 use crate::middleware::plugins::mock::MockResponse;
 use crate::middleware::plugins::routing::ThrottlingConfig;
+use crate::redaction::redact_exchange;
+use crate::session::Exchange;
 use crate::storage;
 
 use super::assistant_actions::{
@@ -245,6 +246,14 @@ async fn read_list_sessions(state: &Arc<AppState>, args: Value) -> Result<Value,
     }))
 }
 
+/// The start of `redacted`, which is the body as the redacted view shows it.
+fn body_preview(body: &[u8], headers: &HeaderMap, redacted: &str) -> String {
+    if !crate::middleware::body::is_text(body, headers) {
+        return format!("[{} bytes of binary data]", body.len());
+    }
+    redact_string(&redacted.chars().take(500).collect::<String>())
+}
+
 async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, String> {
     let id = args
         .get("id")
@@ -253,24 +262,30 @@ async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, S
     let Some(detail) = state.api_handler.get_session_details(id).await else {
         return Err("session not found".to_string());
     };
-    let exchange = detail.exchange;
-    Ok(json!({
+    Ok(session_for_model(detail.exchange))
+}
+
+fn session_for_model(exchange: Exchange) -> Value {
+    let shown = redact_exchange(exchange.clone());
+    let responses = exchange.response.as_ref().zip(shown.response.as_ref());
+    json!({
         "id": exchange.id,
         "timestamp": exchange.timestamp,
         "updated_at": exchange.updated_at,
         "request": {
             "method": exchange.request.method,
-            "uri": redact_uri(&exchange.request.uri),
+            "uri": redact_uri(&shown.request.uri),
             "host": exchange.request.host,
-            "headers": redact_value(&json!(exchange.request.headers)),
+            "headers": redact_value(&json!(shown.request.headers)),
             "body_bytes": exchange.request.body.len(),
-            "body_preview": redact_string(&exchange.request.body_text().chars().take(500).collect::<String>()),
+            "body_preview": body_preview(&exchange.request.body, &exchange.request.headers, &shown.request.body_text()),
         },
-        "response": exchange.response.map(|response| json!({
+        "response": responses.map(|(response, shown)| json!({
             "status": response.status,
-            "headers": redact_value(&json!(response.headers)),
+            "headers": redact_value(&json!(shown.headers)),
+            "trailers": redact_value(&json!(shown.trailers)),
             "body_bytes": response.body.len(),
-            "body_preview": redact_string(&response.body_text().chars().take(500).collect::<String>()),
+            "body_preview": body_preview(&response.body, &response.headers, &shown.body_text()),
         })),
         "metrics": exchange.metrics,
         "source": exchange.source,
@@ -284,7 +299,7 @@ async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, S
         "ws_frame_count": exchange.ws_frames.len(),
         "event_count": exchange.events.len(),
         "paused_at": exchange.paused_at,
-    }))
+    })
 }
 
 /// `get_connections`: connection → stream tree built from recorded exchanges
@@ -316,20 +331,19 @@ async fn read_config(state: &Arc<AppState>) -> Result<Value, String> {
         "socks5_port": state.config.socks5_port,
         "http3_enabled": state.config.http3_enabled,
         "http3_port": state.config.http3_port,
-        "otel_enabled": state.config.otel_enabled,
         "max_body_bytes": state.proxy_engine.max_body_bytes(),
         "max_sessions": state.config.max_sessions,
         "max_connections": state.config.max_connections,
         "inspect_ws_frames": state.config.inspect_ws_frames,
         "allow_remote_admin": state.config.allow_remote_admin,
-        "allow_private_admin_egress": state.config.allow_private_admin_egress,
+        "allow_private_admin_egress": state.egress_policy.allows_private_targets(),
         "admin_auth_enabled": state.config.admin_token.as_deref().is_some_and(|token| !token.trim().is_empty()),
         "storage_path": state.storage_path.display().to_string(),
         "uptime_secs": state.started_at.elapsed().as_secs(),
     }))
 }
 
-async fn read_rules(state: &Arc<AppState>, args: Value) -> Result<Value, String> {
+pub(super) async fn read_rules(state: &Arc<AppState>, args: Value) -> Result<Value, String> {
     let resource = args
         .get("resource")
         .and_then(Value::as_str)
@@ -383,10 +397,8 @@ fn propose_dns_override_action_from_map(
 
     match operation.as_str() {
         "set" | "update" => {
-            let ip =
-                normalize_dns_ip(args.get("ip").and_then(Value::as_str).ok_or_else(|| {
-                    "propose_dns_override operation=set requires ip".to_string()
-                })?)?;
+            let ip = non_empty_string_arg(&args, "ip")
+                .ok_or_else(|| "propose_dns_override operation=set requires ip".to_string())?;
             let mut next: crate::middleware::plugins::dns_override::DnsOverrides =
                 serde_json::from_value(current_state.clone())
                     .map_err(|e| format!("invalid current DNS state: {e}"))?;
@@ -447,13 +459,6 @@ fn normalize_dns_host(raw: &str) -> Result<String, String> {
     Ok(host)
 }
 
-fn normalize_dns_ip(raw: &str) -> Result<String, String> {
-    let ip = raw.trim();
-    ip.parse::<IpAddr>()
-        .map(|addr| addr.to_string())
-        .map_err(|_| "DNS override ip must be a valid IPv4 or IPv6 address".to_string())
-}
-
 async fn propose_throttling_action(
     state: &Arc<AppState>,
     args: Value,
@@ -480,23 +485,31 @@ fn propose_throttling_action_from_config(
         );
     }
 
+    // Asking for one limit must not bring back another that was saved but switched off.
+    let sets_a_limit = latency_ms.is_some() || bandwidth_limit_kbps.is_some();
+    let enabled = enabled.unwrap_or(true);
+    let keep = |saved| {
+        if enabled && sets_a_limit && !current.enabled {
+            0
+        } else {
+            saved
+        }
+    };
     let next = ThrottlingConfig {
-        enabled: enabled.unwrap_or_else(|| {
-            if latency_ms.is_some() || bandwidth_limit_kbps.is_some() {
-                true
-            } else {
-                current.enabled
-            }
-        }),
-        latency_ms: latency_ms.unwrap_or(current.latency_ms),
-        bandwidth_limit_kbps: bandwidth_limit_kbps.unwrap_or(current.bandwidth_limit_kbps),
+        enabled,
+        latency_ms: latency_ms.unwrap_or(keep(current.latency_ms)),
+        bandwidth_limit_kbps: bandwidth_limit_kbps.unwrap_or(keep(current.bandwidth_limit_kbps)),
     };
     let summary = if !next.enabled {
         "Disable throttling".to_string()
     } else {
+        let bandwidth = match next.bandwidth_limit_kbps {
+            0 => "no bandwidth limit".to_string(),
+            limit => format!("a limit of {limit} kbps"),
+        };
         format!(
-            "Set throttling to {} ms latency and {} kbps bandwidth",
-            next.latency_ms, next.bandwidth_limit_kbps
+            "Set throttling to {} ms latency and {bandwidth}",
+            next.latency_ms
         )
     };
 
@@ -822,15 +835,15 @@ fn mock_responses_from_args(args: &Value) -> Result<Vec<MockResponse>, String> {
     let mut headers = args
         .get("headers")
         .cloned()
-        .map(serde_json::from_value::<HashMap<String, String>>)
+        .map(serde_json::from_value::<HeaderMap>)
         .transpose()
         .map_err(|e| format!("invalid mock headers: {e}"))?
         .unwrap_or_default();
     let content_type = non_empty_string_arg(args, "content_type")
         .unwrap_or_else(|| "application/json".to_string());
-    headers
-        .entry("content-type".to_string())
-        .or_insert(content_type);
+    if !headers.contains_key("content-type") {
+        headers.insert("content-type", content_type);
+    }
     let delay_ms = optional_u64_arg(args, "delay_ms")?.unwrap_or(0);
 
     Ok(vec![MockResponse {
@@ -899,6 +912,7 @@ pub(super) fn tool_summary(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde::Deserialize;
+    use std::collections::HashMap;
 
     #[derive(Debug, Deserialize)]
     struct AssistantEvalSuite {
@@ -930,54 +944,37 @@ mod tests {
         payload: Value,
     }
 
-    /// Executor coverage: every tool exposed to the model must dispatch to a
-    /// real executor. `contract_for_tool` already gates unknown names, and a
-    /// separate test guarantees contracts == exposed tools, but neither catches
-    /// a tool that has a contract yet falls through `execute_assistant_tool` to
-    /// the "no executor" arm. This locks the match arms against the registry so
-    /// adding a tool to the manifest without wiring an executor fails in CI.
+    #[test]
+    fn the_model_sees_trailers_but_no_secrets() {
+        let mut response = crate::middleware::ResponseContext::default();
+        response.trailers.insert("grpc-status", "5");
+        response.trailers.insert("x-api-key", "hidden");
+        // The second one only shows once the body is cut.
+        let list = format!(r#"{{"password":["pw1","pw2"],"z":"{}"}}"#, "z".repeat(600));
+        response.body = list.into();
+        let exchange = Exchange {
+            response: Some(response),
+            ..Exchange::default()
+        };
+        let response = &session_for_model(exchange)["response"];
+        let body = response["body_preview"].as_str().unwrap();
+        assert!(body.contains("zzz") && !body.contains("pw"), "{body}");
+        let shown = response["trailers"].to_string();
+        assert!(
+            shown.contains("grpc-status") && shown.contains('5'),
+            "{shown}"
+        );
+        assert!(!shown.contains("hidden"), "{shown}");
+    }
+
     #[test]
     fn every_model_tool_has_an_executor() {
-        use std::collections::BTreeSet;
-        let handled: BTreeSet<&str> = [
-            "list_sessions",
-            "get_session",
-            "get_config",
-            "get_feature_catalog",
-            "get_rules",
-            "get_protocol_metrics",
-            "get_connections",
-            "get_breakpoint_diagnostics",
-            "get_throttling",
-            "get_dns",
-            "get_capture_filter",
-            "get_webhooks",
-            "get_upstream_proxy",
-            "propose_map_remote",
-            "propose_dns_override",
-            "propose_throttling",
-            "propose_rewrite_rule",
-            "propose_mock_rule",
-            "propose_access_rule",
-            "propose_capture_filter",
-            "propose_upstream_proxy",
-            "propose_action",
-        ]
-        .into_iter()
-        .collect();
-
         for name in super::super::assistant_registry::openai_tool_names() {
-            if name.starts_with("workspace_") {
-                assert!(
-                    workspace_action_name_for_tool(&name).is_some(),
-                    "workspace tool '{name}' has no backing workspace action executor"
-                );
-            } else {
-                assert!(
-                    handled.contains(name.as_str()),
-                    "model tool '{name}' is exposed but has no executor arm in execute_assistant_tool"
-                );
-            }
+            assert!(
+                StaticAssistantTool::from_name(&name).is_some()
+                    || workspace_action_name_for_tool(&name).is_some(),
+                "nothing runs '{name}'"
+            );
         }
     }
 
@@ -1020,6 +1017,21 @@ mod tests {
     }
 
     #[test]
+    fn dns_overrides_take_what_the_dns_page_takes() {
+        let propose = |ip: &str| {
+            let args = json!({ "host": "api.test.com", "ip": ip });
+            propose_dns_override_action_from_map(HashMap::new(), args)
+        };
+        for address in ["10.0.0.5", "2001:db8::1", "staging.test.com"] {
+            let action = propose(address).expect("dns proposal");
+            assert_eq!(action.payload["api.test.com"]["ip"], address);
+        }
+        for address in ["", "999.1.1.1", "http://staging.test.com"] {
+            assert!(propose(address).is_err(), "{address:?}");
+        }
+    }
+
+    #[test]
     fn dns_override_delete_proposes_item_delete() {
         use crate::middleware::plugins::dns_override::DnsOverrides;
         let action = propose_dns_override_action_from_map(
@@ -1037,21 +1049,35 @@ mod tests {
     }
 
     #[test]
-    fn throttling_proposal_preserves_unspecified_fields() {
-        let action = propose_throttling_action_from_config(
-            ThrottlingConfig {
-                enabled: false,
+    fn throttling_proposal_keeps_only_limits_in_force() {
+        let propose = |enabled, args| {
+            let saved = ThrottlingConfig {
+                enabled,
                 latency_ms: 50,
                 bandwidth_limit_kbps: 128,
-            },
-            json!({ "latency_ms": "250" }),
-        )
-        .expect("throttling proposal");
+            };
+            propose_throttling_action_from_config(saved, args).expect("throttling proposal")
+        };
+        for (was_on, args, on, latency, bandwidth) in [
+            (true, json!({ "latency_ms": "250" }), true, 250, 128),
+            (false, json!({ "latency_ms": 250 }), true, 250, 0),
+            (false, json!({ "bandwidth_limit_kbps": 64 }), true, 0, 64),
+            (false, json!({ "enabled": true }), true, 50, 128),
+            (true, json!({ "enabled": false }), false, 50, 128),
+        ] {
+            let payload = propose(was_on, args).payload;
+            assert_eq!(
+                payload,
+                json!({ "enabled": on, "latency_ms": latency, "bandwidth_limit_kbps": bandwidth })
+            );
+        }
 
+        let action = propose(false, json!({ "latency_ms": 250 }));
         assert_eq!(action.endpoint, "/admin/throttling");
-        assert_eq!(action.payload["enabled"], true);
-        assert_eq!(action.payload["latency_ms"], 250);
-        assert_eq!(action.payload["bandwidth_limit_kbps"], 128);
+        assert_eq!(
+            action.summary,
+            "Set throttling to 250 ms latency and no bandwidth limit"
+        );
         assert_eq!(action.preconditions.len(), 1);
         assert_eq!(action.preconditions[0].resource, "throttling");
     }

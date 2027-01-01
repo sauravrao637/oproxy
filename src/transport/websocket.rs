@@ -1,215 +1,190 @@
+//! WebSockets through the proxy: rules, relaying, and what sessions keep of them.
+
+use std::net::SocketAddr;
+use std::time::Instant;
+
 use axum::body::Body;
+use axum::http::StatusCode;
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hyper::body::Incoming;
 use hyper::{Request, Response};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    WebSocketStream,
     tungstenite::{
-        handshake::client::generate_key,
+        handshake::derive_accept_key,
         protocol::{CloseFrame, Message, Role},
     },
 };
 
-use crate::middleware::plugins::mock::{MockBehavior, SharedMockRules, WsFrameAction};
-use crate::session::SharedSessionManager;
+use crate::core::engine::{NotOpened, UpstreamWebSocket, new_websocket, protocol_label};
+use crate::core::forward::ProtocolContext;
+use crate::middleware::matcher::MatchTarget;
+use crate::middleware::plugins::access_control::is_blocked;
+use crate::middleware::plugins::breakpoints::BreakpointTier;
+use crate::middleware::plugins::mock::{MockBehavior, WsFrameAction, serve_first};
+use crate::middleware::{HeaderMap, RequestContext, ResponseContext};
+use crate::session::{InspectionMetrics, SessionEvent};
 use crate::transport::TransportContext;
-use crate::transport::lifecycle::{ConnectionSupervisor, wait_for_shutdown};
+use crate::transport::http::{ArrivedThrough, DownstreamConn};
+use crate::transport::lifecycle::{wait_for_shutdown, within};
 
-struct WebSocketRequest {
-    headers: hyper::HeaderMap,
-    host: String,
-    port: u16,
-    scheme: &'static str,
-    url: String,
-    connection_id: Option<String>,
-    stream_id: Option<u64>,
-    downstream_protocol: Option<String>,
+/// A client's connection after the upgrade.
+type ClientWebSocket = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
+
+/// The server that a WebSocket goes to, as `ws://host:port`. Requests from a tunnel
+/// do not say; `tunnel_origin` does.
+fn websocket_origin(uri: &hyper::Uri, host: &str, tunnel_origin: Option<&str>) -> String {
+    if let Some(origin) = tunnel_origin {
+        return origin.replacen("http", "ws", 1);
+    }
+    let authority = uri.authority().map_or(host, |authority| authority.as_str());
+    let secure = matches!(uri.scheme_str(), Some("wss" | "https")) || authority.ends_with(":443");
+    let scheme = if secure { "wss" } else { "ws" };
+    format!("{scheme}://{authority}")
 }
 
-struct MockWebSocketContext {
-    session_manager: SharedSessionManager,
-    connections: ConnectionSupervisor,
+/// The session of one WebSocket, up to its handshake.
+struct Handshake {
+    context: TransportContext,
     session_id: String,
-    peer: Option<std::net::SocketAddr>,
-    shutdown: watch::Receiver<bool>,
+    request: RequestContext,
+    /// The client sent a path without saying which server it is for.
+    is_bare: bool,
+    recorded: bool,
+    started_at: Instant,
 }
 
-type UpstreamWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-/// Resolves the (host, port, scheme) triple a WS upgrade should dial upstream.
-///
-/// A MITM'd (TLS-decrypted) request line carries no scheme of its own - the
-/// client sent an origin-form request (`GET /path HTTP/1.1` + `Host:`) inside
-/// what is, from hyper's perspective, just another plaintext connection, so
-/// `uri.scheme_str()`/`uri.port_u16()` are always `None` here even though the
-/// real upstream is `wss://` on whatever port the CONNECT tunnel targeted.
-/// Without this, `connect_upstream` would dial `ws://host:80` instead of
-/// `wss://host:<real-port>`.
-/// (the `https://{authority}` the MITM TLS layer already resolved for the
-/// buffered HTTP path) is authoritative when present, mirroring
-/// `core::engine::wire::request_scheme`.
-fn resolve_ws_target(
-    uri: &hyper::Uri,
-    header_host: &str,
-    mitm_destination: Option<&str>,
-) -> (String, u16, &'static str) {
-    if let Some(destination) = mitm_destination {
-        let authority = destination
-            .split_once("://")
-            .map(|(_, rest)| rest)
-            .unwrap_or(destination);
-        let (host, port_str) = authority.rsplit_once(':').unwrap_or((authority, "443"));
-        let port = port_str.parse::<u16>().unwrap_or(443);
-        (host.to_string(), port, "wss")
-    } else {
-        let host = uri.host().map(str::to_string).unwrap_or_else(|| {
-            header_host
-                .split(':')
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        });
-        let requested_scheme = uri.scheme_str().unwrap_or("ws");
-        let default_port = if matches!(requested_scheme, "wss" | "https") {
-            443
-        } else {
-            80
-        };
-        let port = uri.port_u16().unwrap_or(default_port);
-        let scheme = if matches!(requested_scheme, "wss" | "https") || port == 443 {
-            "wss"
-        } else {
-            "ws"
-        };
-        (host, port, scheme)
-    }
-}
-
-impl WebSocketRequest {
-    fn prepare(req: &Request<Incoming>, mitm_destination: Option<&str>) -> Self {
-        let uri = req.uri();
-        let headers = req.headers().clone();
-        let header_host = headers
-            .get("host")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        let (host, port, scheme) = resolve_ws_target(uri, header_host, mitm_destination);
-        let path = uri
-            .path_and_query()
-            .map(hyper::http::uri::PathAndQuery::as_str)
-            .unwrap_or("/");
-        let connection = req
-            .extensions()
-            .get::<crate::transport::http::DownstreamConn>();
-
-        Self {
+impl Handshake {
+    async fn begin(
+        req: &Request<Incoming>,
+        context: TransportContext,
+        peer: Option<SocketAddr>,
+        tunnel_origin: Option<&str>,
+    ) -> Self {
+        let headers = HeaderMap::from(req.headers());
+        let host = headers.get("host").cloned().unwrap_or_default();
+        let origin = websocket_origin(req.uri(), &host, tunnel_origin);
+        let (scheme, authority) = origin.split_once("://").unwrap_or(("ws", &origin));
+        let path = req.uri().path_and_query().map_or("/", |path| path.as_str());
+        let connection = req.extensions().get::<DownstreamConn>();
+        let connection_id = connection.map(|connection| connection.id.clone());
+        // Counts up, so it must be read once per request.
+        let stream_id = connection.map(DownstreamConn::next_stream);
+        let arrived_through = req.extensions().get::<ArrivedThrough>();
+        let request = RequestContext {
+            method: "WS".to_string(),
+            tags: arrived_through.map_or_else(Vec::new, |through| through.tags()),
+            uri: format!("{origin}{path}"),
+            host: authority.to_string(),
             headers,
-            host: host.clone(),
-            port,
-            scheme,
-            url: format!("{scheme}://{host}:{port}{path}"),
-            connection_id: connection.map(|value| value.id.clone()),
-            stream_id: connection.map(|value| value.next_stream()),
-            downstream_protocol: Some(
-                crate::core::engine::protocol_label(req.version()).to_string(),
+            connection_id: connection_id.clone(),
+            stream_id,
+            downstream_protocol: Some(protocol_label(req.version()).to_string()),
+            remote_addr: peer.map(|peer| peer.to_string()),
+            protocol_context: Some(
+                ProtocolContext::websocket(scheme).with_identity(connection_id, stream_id),
             ),
+            ..Default::default()
+        };
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let recorded = context.records(&request.host).await;
+        if recorded {
+            let sessions = &context.session_manager;
+            sessions.record_request(session_id.clone(), request.clone());
+        }
+        Self {
+            context,
+            session_id,
+            request,
+            is_bare: tunnel_origin.is_none() && req.uri().authority().is_none(),
+            recorded,
+            started_at: Instant::now(),
         }
     }
 
-    fn request_context(&self) -> crate::middleware::RequestContext {
-        ws_request_context(
-            &self.url,
-            &self.headers,
-            &self.host,
-            self.connection_id.clone(),
-            self.stream_id,
-            self.downstream_protocol.clone(),
-            self.scheme,
-        )
+    /// Records the reply, and makes it.
+    fn answer(&self, status: StatusCode, headers: HeaderMap, body: Bytes) -> Response<Body> {
+        let mut response = Response::new(Body::from(body.clone()));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers.to_http();
+        if !self.recorded {
+            return response;
+        }
+        let latency_ms = self.started_at.elapsed().as_millis() as u64;
+        let metrics = InspectionMetrics {
+            latency_ms,
+            ttfb_ms: latency_ms,
+            response_size_bytes: body.len(),
+            status_code: status.as_u16(),
+            protocol: Some("WebSocket".to_string()),
+            ..Default::default()
+        };
+        let recorded = ResponseContext {
+            status: status.as_u16(),
+            headers,
+            body,
+            request_uri: self.request.uri.clone(),
+            request_host: self.request.host.clone(),
+            request_method: self.request.method.clone(),
+            session_id: Some(self.session_id.clone()),
+            ttfb_ms: latency_ms,
+            tags: vec!["ws".to_string()],
+            protocol: Some("WebSocket".to_string()),
+            protocol_context: self.request.protocol_context.clone(),
+            ..Default::default()
+        };
+        let sessions = &self.context.session_manager;
+        sessions.record_response(self.session_id.clone(), recorded, metrics);
+        response
     }
 
-    fn response_context(&self, subprotocol: Option<&str>) -> crate::middleware::ResponseContext {
-        ws_response_context(
-            &self.url,
-            &self.headers,
-            &self.host,
-            self.connection_id.clone(),
-            self.stream_id,
-            self.scheme,
-            subprotocol,
-        )
+    fn refuse(&self, status: StatusCode, message: &str) -> Response<Body> {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "text/plain; charset=utf-8");
+        self.answer(status, headers, Bytes::copy_from_slice(message.as_bytes()))
     }
 
-    fn upstream_request(
-        &self,
-    ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
-        let mut request = tokio_tungstenite::tungstenite::http::Request::builder()
-            .uri(&self.url)
-            .header("host", format!("{}:{}", self.host, self.port))
-            .header("upgrade", "websocket")
-            .header("connection", "Upgrade")
-            .header("sec-websocket-version", "13")
-            .header("sec-websocket-key", generate_key());
+    /// Completes the client's handshake, with what the server's reply added to it.
+    fn accept(&self, mut headers: HeaderMap) -> Response<Body> {
+        headers.insert("upgrade", "websocket");
+        headers.insert("connection", "Upgrade");
+        headers.remove("sec-websocket-accept");
+        if let Some(key) = self.request.headers.get("sec-websocket-key") {
+            headers.insert("sec-websocket-accept", derive_accept_key(key.as_bytes()));
+        }
+        self.answer(StatusCode::SWITCHING_PROTOCOLS, headers, Bytes::new())
+    }
 
-        for (name, value) in &self.headers {
-            if is_websocket_handshake_header(name.as_str()) {
-                continue;
+    async fn is_blocked(&self) -> bool {
+        let rules = self.context.access_rules.read().await;
+        is_blocked(&rules, &MatchTarget::from_request(&self.request))
+    }
+
+    async fn connect(&self) -> Result<(UpstreamWebSocket, HeaderMap), Box<Response<Body>>> {
+        let RequestContext { uri, headers, .. } = &self.request;
+        let opening = self
+            .context
+            .engine
+            .open_websocket(uri, headers, self.is_bare);
+        // The HTTP client does both in one step.
+        let limits = (self.context.connect_timeout).zip(self.context.handshake_timeout);
+        match within(limits.map(|(connect, reply)| connect + reply), opening).await {
+            Some(Ok(opened)) => Ok(opened),
+            Some(Err(NotOpened::Declined(status, headers, body))) => {
+                Err(self.answer(status, headers, body).into())
             }
-            if let Ok(value) = value.to_str() {
-                request = request.header(name.as_str(), value);
+            Some(Err(NotOpened::Failed(reason))) => {
+                let message = format!("The WebSocket could not be opened: {reason}");
+                Err(self.refuse(StatusCode::BAD_GATEWAY, &message).into())
+            }
+            None => {
+                let message = "The server did not open the WebSocket in time";
+                Err(self.refuse(StatusCode::GATEWAY_TIMEOUT, message).into())
             }
         }
-        request.body(()).map_err(|error| error.to_string())
-    }
-}
-
-fn is_websocket_handshake_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "host"
-            | "upgrade"
-            | "connection"
-            | "sec-websocket-key"
-            | "sec-websocket-version"
-            | "sec-websocket-accept"
-            | "sec-websocket-extensions"
-    )
-}
-
-async fn connect_upstream(
-    request: tokio_tungstenite::tungstenite::http::Request<()>,
-    timeout: std::time::Duration,
-) -> Result<(UpstreamWebSocket, Option<String>), Box<Response<Body>>> {
-    match tokio::time::timeout(
-        timeout,
-        connect_async_tls_with_config(request, None, false, None),
-    )
-    .await
-    {
-        Ok(Ok((socket, response))) => {
-            let subprotocol = response
-                .headers()
-                .get("sec-websocket-protocol")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string);
-            Ok((socket, subprotocol))
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "WS upstream connect failed");
-            Err(Box::new(
-                Response::builder()
-                    .status(502)
-                    .body(Body::from("WebSocket upstream connect failed"))
-                    .expect("static 502 response is always valid"),
-            ))
-        }
-        Err(_) => Err(Box::new(
-            Response::builder()
-                .status(504)
-                .body(Body::from("WebSocket upstream connect timed out"))
-                .expect("static 504 response is always valid"),
-        )),
     }
 }
 
@@ -221,7 +196,9 @@ pub fn is_websocket_upgrade<B>(req: &Request<B>) -> bool {
         .unwrap_or(false)
 }
 
-fn map_tungstenite_message_to_record(
+/// What a session keeps of a message: opcode, length, and the start of its text or
+/// of its bytes in hex.
+pub fn map_tungstenite_message_to_record(
     msg: &Message,
 ) -> Option<(u8, usize, Option<String>, Option<String>)> {
     match msg {
@@ -249,328 +226,110 @@ fn map_tungstenite_message_to_record(
 pub async fn handle_websocket(
     req: Request<Incoming>,
     context: TransportContext,
-    session_id: String,
-    peer: Option<std::net::SocketAddr>,
-    mut shutdown: watch::Receiver<bool>,
-    mitm_destination: Option<String>,
+    peer: Option<SocketAddr>,
+    shutdown: watch::Receiver<bool>,
+    tunnel_origin: Option<String>,
 ) -> Response<Body> {
-    let sm = context.session_manager.clone();
-    let breakpoint_manager = context.breakpoint_manager.clone();
-    let mock_rules = context.mock_rules.clone();
-    let connections = context.connections.clone();
-    let inspect_frames = context.inspect_ws_frames;
-    let connect_timeout = context.connect_timeout;
-    let handshake_timeout = context.handshake_timeout;
-
-    let prepared = WebSocketRequest::prepare(&req, mitm_destination.as_deref());
-    let request_context = prepared.request_context();
-
-    if let Some(script) = select_ws_mock_script(&mock_rules, &request_context).await {
-        return handle_mock_websocket(
-            req,
-            prepared,
-            request_context,
-            script,
-            MockWebSocketContext {
-                session_manager: sm,
-                connections,
-                session_id,
-                peer,
-                shutdown,
-            },
-        )
-        .await;
+    let handshake = Handshake::begin(&req, context, peer, tunnel_origin.as_deref()).await;
+    if handshake.is_blocked().await {
+        let message = "Blocked by access control rule";
+        return handshake.refuse(StatusCode::FORBIDDEN, message);
     }
 
-    let ws_req = match prepared.upstream_request() {
-        Ok(request) => request,
-        Err(error) => {
-            tracing::warn!(%error, "WS request build failed");
-            return Response::builder()
-                .status(502)
-                .body(Body::from("WebSocket request build failed"))
-                .expect("static 502 response is always valid");
-        }
-    };
+    let context = handshake.context.clone();
+    let sessions = context.session_manager.clone();
+    let session_id = handshake.session_id.clone();
 
-    // Connect to the upstream WebSocket server (with TLS if required).
-    let (upstream_ws, negotiated_subprotocol) =
-        match connect_upstream(ws_req, connect_timeout + handshake_timeout).await {
-            Ok(connection) => connection,
-            Err(response) => return *response,
-        };
-
-    // Record the session request head.
-    sm.record_request(session_id.clone(), request_context);
-    sm.record_response_with_metrics(
-        session_id.clone(),
-        prepared.response_context(negotiated_subprotocol.as_deref()),
-        ws_upgrade_metrics(),
-    );
-
-    // Complete the h1 upgrade handshake with the downstream client.
-    let on_upgrade = hyper::upgrade::on(req);
-    connections.spawn_tracked("websocket-tunnel", peer, async move {
-        let upgraded = tokio::select! {
-            upgraded = on_upgrade => upgraded,
-            _ = wait_for_shutdown(&mut shutdown) => {
-                tracing::debug!("WS client upgrade stopped by shutdown");
-                return;
-            }
-        };
-        let upgraded = match upgraded {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::debug!(error=%e, "WS client upgrade failed");
-                return;
-            }
-        };
-
-        let client_io = hyper_util::rt::TokioIo::new(upgraded);
-        let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Server, None).await;
-
-        relay_ws(
-            client_ws,
-            upstream_ws,
-            WsRelayContext {
-                session_manager: sm,
-                breakpoint_manager,
-                session_id,
-                frame_uri: prepared.url,
-                frame_host: prepared.host,
-                inspect_frames,
-            },
-            &mut shutdown,
-        )
-        .await;
-    });
-
-    websocket_upgrade_response(&prepared.headers, negotiated_subprotocol.as_deref())
-}
-
-async fn handle_mock_websocket(
-    req: Request<Incoming>,
-    prepared: WebSocketRequest,
-    request_context: crate::middleware::RequestContext,
-    script: WsMockScript,
-    context: MockWebSocketContext,
-) -> Response<Body> {
-    let MockWebSocketContext {
-        session_manager,
-        connections,
-        session_id,
-        peer,
-        mut shutdown,
-    } = context;
-    let subprotocol = first_offered_subprotocol(&prepared.headers);
-    session_manager.record_request(session_id.clone(), request_context);
-    session_manager.record_response_with_metrics(
-        session_id.clone(),
-        prepared.response_context(subprotocol.as_deref()),
-        ws_upgrade_metrics(),
-    );
-    session_manager.append_event(
-        &session_id,
-        crate::session::SessionEvent::MockServed {
-            rule_id: script.rule_id,
-            behavior: "websocket_script".to_string(),
+    let script = serve_first(
+        &context.mock_rules,
+        &handshake.request,
+        |behavior| match behavior {
+            MockBehavior::WebSocketScript { frames } => Some(frames.clone()),
+            _ => None,
         },
     );
+    if let Some((rule_id, frames)) = script.await {
+        let response = handshake.accept(first_offered_subprotocol(&handshake.request.headers));
+        let behavior = "websocket_script".to_string();
+        let event = SessionEvent::MockServed { rule_id, behavior };
+        sessions.append_event(&session_id, event);
+        upgrade(
+            req,
+            &context,
+            peer,
+            shutdown,
+            move |client, mut shutdown| async move {
+                run_ws_mock_script(client, sessions, session_id, frames, &mut shutdown).await;
+            },
+        );
+        return response;
+    }
 
-    let response = websocket_upgrade_response(&prepared.headers, subprotocol.as_deref());
-    let on_upgrade = hyper::upgrade::on(req);
-    connections.spawn_tracked("websocket-mock", peer, async move {
-        let upgraded = tokio::select! {
-            upgraded = on_upgrade => upgraded,
-            _ = wait_for_shutdown(&mut shutdown) => {
-                tracing::debug!("WS mock stopped before client upgrade");
-                return;
-            }
-        };
-        let upgraded = match upgraded {
-            Ok(upgraded) => upgraded,
-            Err(error) => {
-                tracing::debug!(%error, "WS mock client upgrade failed");
-                return;
-            }
-        };
-        let client_io = hyper_util::rt::TokioIo::new(upgraded);
-        let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Server, None).await;
-        run_ws_mock_script(
-            client_ws,
-            session_manager,
-            session_id,
-            script.frames,
-            &mut shutdown,
-        )
-        .await;
-    });
+    let (upstream, reply_headers) = match handshake.connect().await {
+        Ok(opened) => opened,
+        Err(response) => return *response,
+    };
+    let response = handshake.accept(reply_headers);
+    let relay = WsRelayContext {
+        session_manager: sessions,
+        breakpoint_manager: context.breakpoint_manager.clone(),
+        session_id,
+        frame_uri: handshake.request.uri,
+        frame_host: handshake.request.host,
+        inspect_frames: context.inspect_ws_frames,
+    };
+    upgrade(
+        req,
+        &context,
+        peer,
+        shutdown,
+        move |client, mut shutdown| async move {
+            relay_ws(client, upstream, relay, &mut shutdown).await;
+        },
+    );
     response
 }
 
-#[derive(Debug, Clone)]
-struct WsMockScript {
-    rule_id: String,
-    frames: Vec<WsFrameAction>,
-}
-
-fn ws_request_context(
-    record_uri: &str,
-    headers: &hyper::HeaderMap,
-    target_host: &str,
-    ws_connection_id: Option<String>,
-    ws_stream_id: Option<u64>,
-    ws_downstream_protocol: Option<String>,
-    upstream_scheme: &str,
-) -> crate::middleware::RequestContext {
-    let mut req_headers_map = crate::middleware::HeaderMap::new();
-    for (k, v) in headers {
-        if let Ok(v) = v.to_str() {
-            req_headers_map.append(k.to_string(), v.to_string());
-        }
-    }
-    crate::middleware::RequestContext {
-        method: "WS".to_string(),
-        uri: record_uri.to_string(),
-        headers: req_headers_map,
-        body: bytes::Bytes::new(),
-        host: target_host.to_string(),
-        connection_id: ws_connection_id.clone(),
-        stream_id: ws_stream_id,
-        downstream_protocol: ws_downstream_protocol,
-        protocol_context: Some(
-            crate::core::forward::ProtocolContext::websocket(upstream_scheme)
-                .with_identity(ws_connection_id, ws_stream_id),
-        ),
-        ..Default::default()
-    }
-}
-
-async fn select_ws_mock_script(
-    rules: &SharedMockRules,
-    ctx: &crate::middleware::RequestContext,
-) -> Option<WsMockScript> {
-    let snapshots = {
-        let rules = rules.read().await;
-        rules
-            .iter()
-            .filter(|rule| rule.enabled)
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-
-    for rule in snapshots {
-        let Some(MockBehavior::WebSocketScript { frames }) = rule.behavior.clone() else {
-            continue;
+/// Hands the client's connection to `serve` once the client has the reply.
+fn upgrade<S: Future<Output = ()> + Send>(
+    req: Request<Incoming>,
+    context: &TransportContext,
+    peer: Option<SocketAddr>,
+    mut shutdown: watch::Receiver<bool>,
+    serve: impl FnOnce(ClientWebSocket, watch::Receiver<bool>) -> S + Send + 'static,
+) {
+    let on_upgrade = hyper::upgrade::on(req);
+    let connections = context.connections.clone();
+    connections.spawn_tracked("websocket", peer, async move {
+        let upgraded = tokio::select! {
+            upgraded = on_upgrade => upgraded,
+            _ = wait_for_shutdown(&mut shutdown) => return,
         };
-        if !rule.matches(ctx) {
-            continue;
+        match upgraded {
+            Ok(upgraded) => {
+                let io = hyper_util::rt::TokioIo::new(upgraded);
+                let client = new_websocket(io, Role::Server).await;
+                serve(client, shutdown).await;
+            }
+            Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
         }
-        // Look the live rule up by id, not snapshot index (rules may have been
-        // edited/reordered concurrently).
-        let mut rules = rules.write().await;
-        if let Some(live) = rules.iter_mut().find(|r| r.id == rule.id) {
-            live.call_count += 1;
-        }
-        return Some(WsMockScript {
-            rule_id: rule.id,
-            frames,
-        });
-    }
-    None
+    });
 }
 
-fn websocket_upgrade_response(
-    headers: &hyper::HeaderMap,
-    subprotocol: Option<&str>,
-) -> Response<Body> {
-    let mut builder = Response::builder().status(101);
-    builder = builder.header("upgrade", "websocket");
-    builder = builder.header("connection", "Upgrade");
-    if let Some(key) = headers
-        .get("sec-websocket-key")
-        .and_then(|v| v.to_str().ok())
-    {
-        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
-        builder = builder.header("sec-websocket-accept", accept);
-    }
-    if let Some(proto) = subprotocol.filter(|p| !p.is_empty()) {
-        builder = builder.header("sec-websocket-protocol", proto);
-    }
-    builder.body(Body::empty()).unwrap_or_else(|_| {
-        Response::builder()
-            .status(500)
-            .body(Body::empty())
-            .expect("static 500 response is always valid")
-    })
-}
-
-/// First subprotocol the client offered, used when oproxy itself terminates the
-/// handshake (mock scripts) and must accept one to stay RFC 6455-conformant.
-fn first_offered_subprotocol(headers: &hyper::HeaderMap) -> Option<String> {
-    headers
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-}
-
-fn ws_response_context(
-    record_uri: &str,
-    request_headers: &hyper::HeaderMap,
-    target_host: &str,
-    ws_connection_id: Option<String>,
-    ws_stream_id: Option<u64>,
-    upstream_scheme: &str,
-    subprotocol: Option<&str>,
-) -> crate::middleware::ResponseContext {
-    let mut headers = crate::middleware::HeaderMap::new();
-    headers.append("upgrade".to_string(), "websocket".to_string());
-    headers.append("connection".to_string(), "Upgrade".to_string());
-    if let Some(key) = request_headers
-        .get("sec-websocket-key")
-        .and_then(|v| v.to_str().ok())
-    {
-        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
-        headers.append("sec-websocket-accept".to_string(), accept);
-    }
-    if let Some(proto) = subprotocol.filter(|p| !p.is_empty()) {
-        headers.append("sec-websocket-protocol".to_string(), proto.to_string());
-    }
-
-    crate::middleware::ResponseContext {
-        status: 101,
-        headers,
-        body: bytes::Bytes::new(),
-        request_uri: record_uri.to_string(),
-        session_id: None,
-        ttfb_ms: 0,
-        body_ms: 0,
-        tags: vec!["ws".to_string()],
-        request_host: target_host.to_string(),
-        request_method: "WS".to_string(),
-        protocol: Some("WebSocket".to_string()),
-        response_body_observer_pending: false,
-        terminal_recording_pending: false,
-        protocol_context: Some(
-            crate::core::forward::ProtocolContext::websocket(upstream_scheme)
-                .with_identity(ws_connection_id, ws_stream_id),
-        ),
-        flow: Vec::new(),
-    }
-}
-
-fn ws_upgrade_metrics() -> crate::session::InspectionMetrics {
-    crate::session::InspectionMetrics {
-        status_code: 101,
-        protocol: Some("WebSocket".to_string()),
-        ..Default::default()
-    }
+/// The first subprotocol that the client offers. A mock must accept one of them.
+fn first_offered_subprotocol(headers: &HeaderMap) -> HeaderMap {
+    let offered = headers.get("sec-websocket-protocol");
+    let first = offered.and_then(|offered| offered.split(',').next());
+    first
+        .map(str::trim)
+        .filter(|protocol| !protocol.is_empty())
+        .map(|protocol| ("sec-websocket-protocol".to_string(), protocol.to_string()))
+        .into_iter()
+        .collect()
 }
 
 async fn run_ws_mock_script(
-    mut client: WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>,
+    mut client: ClientWebSocket,
     sm: crate::session::SharedSessionManager,
     session_id: String,
     frames: Vec<WsFrameAction>,
@@ -622,8 +381,8 @@ struct WsRelayContext {
 }
 
 async fn relay_ws(
-    mut client: WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>,
-    mut upstream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    mut client: ClientWebSocket,
+    mut upstream: UpstreamWebSocket,
     relay: WsRelayContext,
     shutdown: &mut watch::Receiver<bool>,
 ) {
@@ -685,8 +444,15 @@ async fn relay_ws(
             }
         }
     }
-    let _ = client.close(None).await;
-    let _ = upstream.close(None).await;
+    end(client).await;
+    end(upstream).await;
+}
+
+/// Closes a WebSocket, or answers its peer, which may have closed it first.
+async fn end<S: AsyncRead + AsyncWrite + Unpin>(mut socket: WebSocketStream<S>) {
+    if socket.close(None).await.is_err() {
+        let _ = socket.flush().await;
+    }
 }
 
 async fn maybe_pause_frame(
@@ -716,7 +482,7 @@ async fn maybe_pause_frame(
         }
     };
     match breakpoint_manager
-        .pause_frame(sm, session_id, context)
+        .pause(sm, session_id, BreakpointTier::Frame, context)
         .await
     {
         crate::middleware::plugins::breakpoints::BreakpointResolution::Continue => Some(msg),
@@ -847,10 +613,6 @@ fn record_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::middleware::matcher::{Location, MatchMode};
-    use crate::middleware::plugins::mock::MockRule;
-    use std::sync::Arc;
-    use tokio::sync::RwLock;
 
     #[test]
     fn websocket_upgrade_header_is_case_insensitive() {
@@ -871,45 +633,24 @@ mod tests {
         assert!(!is_websocket_upgrade(&req));
     }
 
-    /// Origin-form WebSocket upgrades require the MITM destination to supply
-    /// the `wss` scheme and CONNECT port.
     #[test]
-    fn resolve_ws_target_uses_mitm_destination_to_force_wss_and_real_port() {
-        let uri: hyper::Uri = "/socket".parse().unwrap();
-
-        let (host, port, scheme) =
-            resolve_ws_target(&uri, "echo.test", Some("https://echo.test:8443"));
-
-        assert_eq!(host, "echo.test");
-        assert_eq!(port, 8443);
-        assert_eq!(
-            scheme, "wss",
-            "a MITM'd upgrade must dial the real upstream over TLS, not plaintext ws://"
-        );
-    }
-
-    #[test]
-    fn resolve_ws_target_mitm_destination_defaults_to_443_without_explicit_port() {
-        let uri: hyper::Uri = "/socket".parse().unwrap();
-
-        let (host, port, scheme) = resolve_ws_target(&uri, "echo.test", Some("https://echo.test"));
-
-        assert_eq!(host, "echo.test");
-        assert_eq!(port, 443);
-        assert_eq!(scheme, "wss");
-    }
-
-    #[test]
-    fn resolve_ws_target_without_mitm_destination_falls_back_to_uri_and_host_header() {
-        // Plain (non-MITM) ws:// upgrade: no destination override, so the
-        // request's own URI/Host must still be used exactly as before.
-        let uri: hyper::Uri = "ws://echo.test:9000/socket".parse().unwrap();
-
-        let (host, port, scheme) = resolve_ws_target(&uri, "echo.test:9000", None);
-
-        assert_eq!(host, "echo.test");
-        assert_eq!(port, 9000);
-        assert_eq!(scheme, "ws");
+    fn origins_come_from_the_tunnel_or_the_request() {
+        for (uri, host, tunnel, origin) in [
+            (
+                "/s",
+                "a.test",
+                Some("https://a.test:8443"),
+                "wss://a.test:8443",
+            ),
+            ("/s", "a.test", Some("http://a.test:80"), "ws://a.test:80"),
+            ("ws://a.test:9000/s", "b.test", None, "ws://a.test:9000"),
+            ("/s", "a.test:9000", None, "ws://a.test:9000"),
+            ("http://[::1]:9/s", "", None, "ws://[::1]:9"),
+            ("/s", "a.test:443", None, "wss://a.test:443"),
+        ] {
+            let uri = uri.parse().unwrap();
+            assert_eq!(websocket_origin(&uri, host, tunnel), origin);
+        }
     }
 
     #[test]
@@ -949,160 +690,15 @@ mod tests {
     }
 
     #[test]
-    fn websocket_response_context_records_completed_upgrade() {
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert(
-            "sec-websocket-key",
-            hyper::header::HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
-        );
-
-        let response = ws_response_context(
-            "ws://echo.test/socket",
-            &headers,
-            "echo.test",
-            Some("conn-1".to_string()),
-            Some(7),
-            "ws",
-            Some("graphql-ws"),
-        );
-        let metrics = ws_upgrade_metrics();
-
-        assert_eq!(response.status, 101);
-        assert_eq!(response.request_uri, "ws://echo.test/socket");
-        assert_eq!(response.request_method, "WS");
-        assert_eq!(response.protocol.as_deref(), Some("WebSocket"));
-        assert_eq!(
-            response.headers.get("upgrade"),
-            Some(&"websocket".to_string())
-        );
-        assert!(response.headers.contains_key("sec-websocket-accept"));
-        assert_eq!(
-            response.headers.get("sec-websocket-protocol"),
-            Some(&"graphql-ws".to_string()),
-            "negotiated subprotocol must be recorded on the upgrade response"
-        );
-        assert_eq!(metrics.status_code, 101);
-        assert_eq!(metrics.protocol.as_deref(), Some("WebSocket"));
-
-        let protocol = response.protocol_context.expect("protocol context");
-        assert!(matches!(
-            protocol.downstream,
-            crate::core::forward::WireProtocol::WebSocket
-        ));
-        assert!(matches!(
-            protocol.body_mode,
-            crate::core::forward::BodyMode::Frames
-        ));
-        assert_eq!(protocol.connection_id.as_deref(), Some("conn-1"));
-        assert_eq!(protocol.stream_id, Some(7));
-    }
-
-    fn ws_rule(id: &str, host: &str, frames: Vec<WsFrameAction>) -> MockRule {
-        MockRule {
-            id: id.to_string(),
-            name: id.to_string(),
-            enabled: true,
-            location: Location {
-                host: Some(host.to_string()),
-                mode: MatchMode::Glob,
-                wire_protocol: Some("websocket".to_string()),
-                body_mode: Some("frames".to_string()),
-                ..Default::default()
-            },
-            behavior: Some(MockBehavior::WebSocketScript { frames }),
-            responses: Vec::new(),
-            call_count: 0,
-        }
-    }
-
-    #[tokio::test]
-    async fn websocket_script_selector_matches_typed_ws_rule_and_increments_count() {
-        let rules = Arc::new(RwLock::new(vec![ws_rule(
-            "ws-script",
-            "echo.test",
-            vec![WsFrameAction {
-                opcode: 0x1,
-                payload: "hello".to_string(),
-                delay_ms: 0,
-            }],
-        )]));
-        let headers = hyper::HeaderMap::new();
-        let ctx = ws_request_context(
-            "ws://echo.test:80/socket",
-            &headers,
-            "echo.test",
-            None,
-            None,
-            Some("HTTP/1.1".to_string()),
-            "ws",
-        );
-
-        let script = select_ws_mock_script(&rules, &ctx)
-            .await
-            .expect("matching ws script");
-
-        assert_eq!(script.rule_id, "ws-script");
-        assert_eq!(script.frames.len(), 1);
-        assert_eq!(rules.read().await[0].call_count, 1);
-    }
-
-    #[tokio::test]
-    async fn websocket_script_selector_ignores_legacy_http_mock() {
-        let mut rule = ws_rule("legacy", "echo.test", Vec::new());
-        rule.behavior = None;
-        rule.responses = vec![crate::middleware::plugins::mock::MockResponse {
-            status: 200,
-            headers: std::collections::HashMap::new(),
-            body: "not ws".to_string(),
-            delay_ms: 0,
-        }];
-        let rules = Arc::new(RwLock::new(vec![rule]));
-        let ctx = ws_request_context(
-            "ws://echo.test:80/socket",
-            &hyper::HeaderMap::new(),
-            "echo.test",
-            None,
-            None,
-            Some("HTTP/1.1".to_string()),
-            "ws",
-        );
-
-        assert!(select_ws_mock_script(&rules, &ctx).await.is_none());
-    }
-
-    #[test]
-    fn upgrade_response_relays_negotiated_subprotocol() {
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert(
-            "sec-websocket-key",
-            hyper::header::HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
-        );
-        let response = websocket_upgrade_response(&headers, Some("graphql-ws"));
-        assert_eq!(response.status(), 101);
-        assert_eq!(
-            response
-                .headers()
-                .get("sec-websocket-protocol")
-                .and_then(|v| v.to_str().ok()),
-            Some("graphql-ws")
-        );
-
-        let without = websocket_upgrade_response(&headers, None);
-        assert!(!without.headers().contains_key("sec-websocket-protocol"));
-    }
-
-    #[test]
     fn first_offered_subprotocol_picks_first_token() {
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert(
-            "sec-websocket-protocol",
-            hyper::header::HeaderValue::from_static("graphql-ws, mqtt"),
-        );
+        let mut headers = HeaderMap::new();
+        assert!(first_offered_subprotocol(&headers).is_empty());
+        headers.insert("sec-websocket-protocol", "graphql-ws, mqtt");
+        let accepted = first_offered_subprotocol(&headers);
         assert_eq!(
-            first_offered_subprotocol(&headers).as_deref(),
-            Some("graphql-ws")
+            accepted.get("sec-websocket-protocol").unwrap(),
+            "graphql-ws"
         );
-        assert_eq!(first_offered_subprotocol(&hyper::HeaderMap::new()), None);
     }
 
     #[test]

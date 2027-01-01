@@ -21,7 +21,6 @@ use std::path::Path;
 use crate::middleware::matcher::Location;
 use crate::middleware::plugins::access_control::{AccessAction, AccessRule};
 use crate::middleware::plugins::breakpoints::{BreakpointRule, BreakpointTier, BreakpointType};
-use crate::middleware::plugins::capture_filter::{CaptureFilterConfig, FilterMode};
 use crate::middleware::plugins::dns_override::{DnsEntry, DnsOverrides};
 use crate::middleware::plugins::lua_engine::LuaScript;
 use crate::middleware::plugins::map_local::MapLocalRule;
@@ -92,10 +91,6 @@ pub async fn seed_first_run_examples(storage_path: &Path) {
         storage::save_throttle(storage_path, &example_throttle()).await
     })
     .await;
-    seed(storage_path, "capture_filter.json", || async move {
-        storage::save_capture_filter(storage_path, &example_capture_filter()).await
-    })
-    .await;
     seed(storage_path, "lua_scripts.json", || async move {
         storage::save_lua_scripts(storage_path, &example_lua_scripts()).await
     })
@@ -126,7 +121,7 @@ async fn seed_map_local(storage_path: &Path) {
          \"{EXAMPLE_HEADER}\",\n  \"value\": \"{EXAMPLE_VALUE}\"\n}}\n",
     );
     if !fixture.exists()
-        && let Err(e) = tokio::fs::write(&fixture, body).await
+        && let Err(e) = storage::write_atomic(&fixture, body).await
     {
         tracing::warn!(error = %e, "Could not write Map Local example fixture");
     }
@@ -319,15 +314,6 @@ fn example_throttle() -> ThrottlingConfig {
     }
 }
 
-/// Pre-filled host list showing how a denylist would look; mode stays
-/// `Disabled` so all traffic is still recorded.
-fn example_capture_filter() -> CaptureFilterConfig {
-    CaptureFilterConfig {
-        mode: FilterMode::Disabled,
-        hosts: vec![BLOCKED_HOST.to_string()],
-    }
-}
-
 fn example_lua_scripts() -> Vec<LuaScript> {
     vec![LuaScript {
         id: "example-lua-tag-requests".into(),
@@ -392,9 +378,6 @@ mod tests {
         let throttle = storage::load_throttle(&dir);
         assert!(!throttle.enabled);
         assert_eq!(throttle.latency_ms, 2000);
-
-        let cf = storage::load_capture_filter(&dir);
-        assert_eq!(cf.mode, FilterMode::Disabled);
 
         let lua = storage::load_lua_scripts(&dir);
         assert_eq!(lua.len(), 1);

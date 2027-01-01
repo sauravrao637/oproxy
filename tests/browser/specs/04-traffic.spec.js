@@ -40,7 +40,7 @@ test.describe('Traffic view', () => {
     // search state both reach the app at the same time. The server genuinely returns
     // nothing for a term that matches no stored session.
     await search.fill('does-not-match');
-    await expect(page.getByText('No sessions match the current filters.')).toBeVisible({ timeout: 8000 });
+    await expect(page.getByText('No sessions match the search and filters.')).toBeVisible({ timeout: 8000 });
 
     await search.fill('traffic-search.example.com');
     await expect(page.locator('tbody tr')).toHaveCount(1, { timeout: 8000 });
@@ -65,8 +65,8 @@ test.describe('Traffic view', () => {
     await page.goto('/');
     await expect(page.locator('tbody tr')).toHaveCount(2, { timeout: 10000 });
 
-    await page.getByTitle(/METHOD.*click to sort/).click();
-    await expect(page.getByTitle('Reset sort to chronological')).toBeVisible();
+    await page.locator('thead th', { hasText: 'METHOD' }).click();
+    await expect(page.getByTitle('Show the newest first again')).toBeVisible();
     await page.getByRole('button', { name: 'Structure' }).click();
     await expect(page.getByRole('button', { name: 'Structure' })).toHaveClass(/on/);
     await page.getByRole('button', { name: 'Sequence' }).click();
@@ -92,6 +92,6 @@ test.describe('Traffic view', () => {
 
     await page.getByTitle('Clear all sessions').click();
     await page.getByRole('button', { name: 'Clear', exact: true }).click();
-    expect(called).toBe(true);
+    await expect.poll(() => called).toBe(true);
   });
 });

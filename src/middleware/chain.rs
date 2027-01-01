@@ -37,10 +37,16 @@ impl MiddlewareChain {
         head: &RequestContext,
         protocol: &crate::core::forward::ProtocolContext,
     ) -> crate::core::forward::CapabilityPlan {
-        crate::core::forward::plan_execution(
-            protocol,
-            self.middlewares.iter().map(|m| m.body_hint(head)),
-        )
+        let received = head;
+        let mut head = received.clone();
+        let hints = self.middlewares.iter().map(|middleware| {
+            let hint = middleware.body_hint(&head);
+            middleware.preview(&mut head);
+            // The body stays what the client called it.
+            head.headers.clone_from(&received.headers);
+            hint
+        });
+        crate::core::forward::plan_execution(protocol, hints)
     }
 
     #[instrument(skip(self, ctx))]
@@ -70,17 +76,27 @@ impl MiddlewareChain {
         MiddlewareAction::Continue
     }
 
-    /// Collect per-stream observers from all plugins for the streaming forward
-    /// path. Called after the request middleware chain has run so `req` has the
-    /// final session ID and side-channel state. The response head is delivered
-    /// to each observer separately via [`BodyObserver::on_response_head`].
+    /// Whether a rule needs the body of the reply with this head.
+    pub async fn wants_response_body(&self, head: &ResponseContext) -> bool {
+        for middleware in self.middlewares.iter() {
+            if middleware.wants_response_body(head).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The observers of one exchange. Called after the request rules have run, so
+    /// `req` has its final session ID. `body_limit` is how many bytes of a body
+    /// an observer may keep.
     pub fn stream_observers(
         &self,
         req: &crate::middleware::RequestContext,
+        body_limit: usize,
     ) -> Vec<Box<dyn crate::middleware::BodyObserver>> {
         self.middlewares
             .iter()
-            .filter_map(|m| m.stream_observer(req))
+            .filter_map(|m| m.stream_observer(req, body_limit))
             .collect()
     }
 }

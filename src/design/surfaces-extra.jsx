@@ -1,248 +1,30 @@
 import React from 'react';
-const { Icon, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, LocationEditor, applyTrafficKind } = window;
+const { Icon, inOrder, onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64, plural, protoShort } = window;
 /* Additional surfaces: Mock / Lua / Webhooks / Settings / DNS / Capture / Shortcuts modal */
-
-// ─── Mock modal ────────────────────────────────────────────────────────
-
-const EMPTY_MOCK_LOC = {
-  host: null,
-  path: null,
-  port: null,
-  protocol: null,
-  query: null,
-  methods: [],
-  wire_protocol: null,
-  application_protocol: null,
-  body_mode: null,
-  mode: 'glob',
-};
-
-const MOCK_TYPES = [
-  ['http_response', 'HTTP'],
-  ['web_socket_script', 'WebSocket'],
-  ['grpc_script', 'gRPC'],
-  ['tunnel_decision', 'Tunnel'],
-];
-
-function mockType(rule) {
-  return rule?.behavior?.type || 'http_response';
-}
 
 function mockSummary(rule) {
   const type = mockType(rule);
-  if (type === 'web_socket_script') return `${rule.behavior?.frames?.length || 0} frame${(rule.behavior?.frames?.length || 0) === 1 ? '' : 's'}`;
-  if (type === 'grpc_script') return `${rule.behavior?.messages?.length || 0} message${(rule.behavior?.messages?.length || 0) === 1 ? '' : 's'}`;
-  if (type === 'tunnel_decision') return rule.behavior?.decision?.allow ? 'allow tunnel' : 'deny tunnel';
-  const n = rule.responses?.length || rule.behavior?.responses?.length || 0;
-  return `${n} response${n === 1 ? '' : 's'}`;
-}
-
-function safeJsonParse(value, fallback) {
-  try { return JSON.parse(value); } catch { return fallback; }
-}
-
-function toBase64(value) {
-  return btoa(unescape(encodeURIComponent(value || '')));
-}
-
-function fromBase64(value) {
-  try { return decodeURIComponent(escape(atob(value || ''))); } catch { return ''; }
-}
-
-
-// Prettify a JSON string or return it unchanged
-function prettifyJson(str) {
-  try { return JSON.stringify(JSON.parse(str), null, 2); } catch { return str; }
-}
-function isJsonContentType(ct) {
-  return (ct || '').toLowerCase().includes('json');
-}
-
-// Single HTTP response variant editor
-function HttpVariantEditor({ variant, onChange, index, onRemove, isOnly, lbl }) {
-  const jsonError = isJsonContentType(variant.ct) && variant.body && (() => {
-    try { JSON.parse(variant.body); return null; } catch (e) { return e.message; }
-  })();
-  return (
-    <div style={{ background: 'rgba(0,0,0,0.04)', borderRadius: 6, padding: '10px 12px', marginBottom: 8 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-        <span style={{ ...lbl, fontWeight: 600 }}>Variant {index + 1}</span>
-        <span style={{ ...lbl, fontSize: 11, color: 'var(--text-faint)' }}>Status</span>
-        <input className="cmp-input" type="number" min="100" max="599" style={{ width: 70 }} value={variant.status} onChange={e => onChange({ ...variant, status: e.target.value })} aria-label="Status code" />
-        <input className="cmp-input" style={{ flex: 1 }} value={variant.ct} onChange={e => onChange({ ...variant, ct: e.target.value })} placeholder="application/json" aria-label="Content-Type" />
-        <input className="cmp-input" type="number" min="0" style={{ width: 80 }} value={variant.delay} onChange={e => onChange({ ...variant, delay: e.target.value })} aria-label="Delay ms" />
-        <span style={{ ...lbl, fontSize: 11 }}>ms</span>
-        {!isOnly && <button className="copy-btn" onClick={onRemove} title="Remove variant" style={{ flexShrink: 0 }}>&times;</button>}
-      </div>
-      <div>
-        <span style={{ fontSize: 11, color: 'var(--text-faint)', display: 'block', marginBottom: 4 }}>Body</span>
-        <textarea className="cmp-input" rows={5} value={variant.body} onChange={e => onChange({ ...variant, body: e.target.value })}
-          placeholder='{"ok": true}'
-          style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, width: '100%', boxSizing: 'border-box', borderColor: jsonError ? 'var(--c-5xx)' : undefined }} />
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
-          <button type="button" className="copy-btn" onClick={() => onChange({ ...variant, body: prettifyJson(variant.body) })}>Prettify</button>
-          {jsonError && <span style={{ fontSize: 11, color: 'var(--c-5xx)' }}>{jsonError}</span>}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// Quick-add preset templates
-const MOCK_PRESETS = [
-  { label: 'Empty 200', status: '200', ct: 'application/json', body: '{}' },
-  { label: '404 Not Found', status: '404', ct: 'application/json', body: '{"error":"not found"}' },
-  { label: '500 Error', status: '500', ct: 'application/json', body: '{"error":"internal server error"}' },
-  { label: '401 Unauth', status: '401', ct: 'application/json', body: '{"error":"unauthorized"}' },
-  { label: '429 Rate limit', status: '429', ct: 'application/json', body: '{"error":"rate limit exceeded"}', delay: '500' },
-];
-
-function MockModal({ rule, onClose, onSave }) {
-  const isNew = !rule;
-  const type0 = mockType(rule);
-
-  const initVariants = () => {
-    const existing = rule?.behavior?.responses || rule?.responses || [];
-    if (existing.length > 0) {
-      return existing.map(r => ({
-        status: String(r.status || 200),
-        ct: r.headers?.['content-type'] || r.headers?.['Content-Type'] || 'application/json',
-        body: r.body || '',
-        delay: String(r.delay_ms || 0),
-      }));
-    }
-    return [{ status: '200', ct: 'application/json', body: '{"ok":true}', delay: '0' }];
-  };
-
-  const firstWs = rule?.behavior?.frames?.[0] || { opcode: 1, payload: 'hello', delay_ms: 0 };
-  const firstGrpc = rule?.behavior?.messages?.[0] || { compressed: false, payload_base64: '', delay_ms: 0 };
-  const tunnelDecision = rule?.behavior?.decision || { allow: false, delay_ms: 0 };
-  const [name, setName] = React.useState(rule?.name || '');
-  const [loc, setLoc] = React.useState(rule?.location || EMPTY_MOCK_LOC);
-  const [type, setType] = React.useState(type0);
-  const [variants, setVariants] = React.useState(initVariants);
-  const [delay, setDelay] = React.useState(String(firstWs.delay_ms || firstGrpc.delay_ms || tunnelDecision.delay_ms || 0));
-  const [wsOpcode, setWsOpcode] = React.useState(String(firstWs.opcode || 1));
-  const [wsPayload, setWsPayload] = React.useState(firstWs.payload || '');
-  const [grpcPayload, setGrpcPayload] = React.useState(fromBase64(firstGrpc.payload_base64) || '');
-  const [grpcCompressed, setGrpcCompressed] = React.useState(!!firstGrpc.compressed);
-  const [trailers, setTrailers] = React.useState(JSON.stringify(rule?.behavior?.trailers || {}, null, 2));
-  const [tunnelAllow, setTunnelAllow] = React.useState(!!tunnelDecision.allow);
-  const lbl = { fontSize: 12, color: 'var(--text-faint)', whiteSpace: 'nowrap' };
-
-  const updateVariant = (i, v) => setVariants(vs => vs.map((x, j) => j === i ? v : x));
-  const addVariant = () => setVariants(vs => [...vs, { status: '200', ct: 'application/json', body: '{"ok":true}', delay: '0' }]);
-  const removeVariant = (i) => setVariants(vs => vs.filter((_, j) => j !== i));
-  const applyPreset = (p) => setVariants([{ status: p.status, ct: p.ct, body: p.body, delay: p.delay || '0' }]);
-
-  const selectType = (nextType) => {
-    setType(nextType);
-    const kind = nextType === 'web_socket_script' ? 'websocket' : nextType === 'grpc_script' ? 'grpc' : nextType === 'tunnel_decision' ? 'tunnel' : 'http';
-    if (applyTrafficKind) setLoc(prev => applyTrafficKind(prev || EMPTY_MOCK_LOC, kind));
-  };
-
-  const save = async () => {
-    const nextLoc = { ...(loc || EMPTY_MOCK_LOC) };
-    let responses = [];
-    let behavior = null;
-    if (type === 'http_response') {
-      responses = variants.map(v => ({
-        status: Number(v.status || 200),
-        headers: { 'content-type': v.ct },
-        body: v.body,
-        delay_ms: Math.max(0, Number(v.delay || 0)),
-      }));
-    } else if (type === 'web_socket_script') {
-      behavior = { type, frames: [{ opcode: Number(wsOpcode || 1), payload: wsPayload, delay_ms: Math.max(0, Number(delay || 0)) }] };
-      nextLoc.wire_protocol = nextLoc.wire_protocol || 'websocket';
-      nextLoc.body_mode = nextLoc.body_mode || 'frames';
-    } else if (type === 'grpc_script') {
-      behavior = { type, messages: [{ compressed: grpcCompressed, payload_base64: toBase64(grpcPayload), delay_ms: Math.max(0, Number(delay || 0)) }], trailers: safeJsonParse(trailers, {}) };
-      nextLoc.application_protocol = nextLoc.application_protocol || 'grpc';
-      nextLoc.body_mode = nextLoc.body_mode || 'stream_messages';
-    } else if (type === 'tunnel_decision') {
-      behavior = { type, decision: { allow: tunnelAllow, delay_ms: Math.max(0, Number(delay || 0)) } };
-      nextLoc.wire_protocol = nextLoc.wire_protocol || 'socks5';
-      nextLoc.body_mode = nextLoc.body_mode || 'tunnel';
-    }
-    try { await onSave({ name, loc: nextLoc, responses, behavior }); }
-    catch (e) { notifyError(e.message || e); }
-  };
-
-  return (
-    <Modal title={isNew ? 'Add mock' : `Edit — ${rule.name}`} onClose={onClose} onSave={save}>
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
-        <input className="cmp-input" style={{ flex: 1 }} value={name} onChange={e => setName(e.target.value)}
-               placeholder={isNew ? 'Name (optional)' : 'Name'} autoFocus />
-        <select className="cmp-input" style={{ width: 132 }} value={type} onChange={e => selectType(e.target.value)}>
-          {MOCK_TYPES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
-      </div>
-      <LocationEditor loc={loc} onChange={setLoc} />
-      {type === 'http_response' && <>
-        {isNew && (
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10, alignItems: 'center' }}>
-            <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>Quick add:</span>
-            {MOCK_PRESETS.map(p => (
-              <button key={p.label} type="button" className="copy-btn" onClick={() => applyPreset(p)}>{p.label}</button>
-            ))}
-          </div>
-        )}
-        <div style={{ fontSize: 10.5, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.07em', color: 'var(--text-faint)', marginBottom: 8 }}>
-          Responses{variants.length > 1 ? <span style={{ fontWeight: 400, textTransform: 'none', fontSize: 11, letterSpacing: 0 }}> — served in sequence, cycling on each call</span> : null}
-        </div>
-        {variants.map((v, i) => (
-          <HttpVariantEditor key={i} variant={v} index={i} onChange={nv => updateVariant(i, nv)} onRemove={() => removeVariant(i)} isOnly={variants.length === 1} lbl={lbl} />
-        ))}
-        <button className="btn ghost" style={{ fontSize: 12, marginBottom: 8 }} onClick={addVariant}>+ Add variant</button>
-      </>}
-      {type === 'web_socket_script' && <>
-        <div style={{ display: 'grid', gridTemplateColumns: 'max-content 90px max-content 90px', gap: '6px 8px', alignItems: 'center', marginBottom: 8 }}>
-          <span style={lbl}>Opcode</span>
-          <select className="cmp-input" value={wsOpcode} onChange={e => setWsOpcode(e.target.value)}>
-            <option value="1">Text</option><option value="2">Binary</option><option value="8">Close</option><option value="9">Ping</option><option value="10">Pong</option>
-          </select>
-          <span style={lbl}>Delay</span>
-          <input className="cmp-input" type="number" min="0" value={delay} onChange={e => setDelay(e.target.value)} />
-        </div>
-        <textarea className="cmp-input" rows={5} value={wsPayload} onChange={e => setWsPayload(e.target.value)}
-                  placeholder="payload" style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12 }} />
-      </>}
-      {type === 'grpc_script' && <>
-        <div style={{ display: 'grid', gridTemplateColumns: 'max-content 80px max-content 90px', gap: '6px 8px', alignItems: 'center', marginBottom: 8 }}>
-          <span style={lbl}>Compressed</span>
-          <Toggle on={grpcCompressed} onChange={setGrpcCompressed} label="Toggle gRPC compression flag" />
-          <span style={lbl}>Delay</span>
-          <input className="cmp-input" type="number" min="0" value={delay} onChange={e => setDelay(e.target.value)} />
-        </div>
-        <textarea className="cmp-input" rows={5} value={grpcPayload} onChange={e => setGrpcPayload(e.target.value)}
-                  placeholder="protobuf payload bytes as text" style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, marginBottom: 8 }} />
-        <textarea className="cmp-input" rows={3} value={trailers} onChange={e => setTrailers(e.target.value)}
-                  placeholder='{"grpc-status":"0"}' style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12 }} />
-      </>}
-      {type === 'tunnel_decision' && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'max-content 120px max-content 90px', gap: '6px 8px', alignItems: 'center' }}>
-          <span style={lbl}>Decision</span>
-          <select className="cmp-input" value={tunnelAllow ? 'allow' : 'deny'} onChange={e => setTunnelAllow(e.target.value === 'allow')}>
-            <option value="deny">Deny</option><option value="allow">Allow</option>
-          </select>
-          <span style={lbl}>Delay</span>
-          <input className="cmp-input" type="number" min="0" value={delay} onChange={e => setDelay(e.target.value)} />
-        </div>
-      )}
-    </Modal>
-  );
+  const count = (list, noun) => `${list?.length || 0} ${noun}${list?.length === 1 ? '' : 's'}`;
+  if (type === 'web_socket_script') return count(rule.behavior.frames, 'frame');
+  if (type === 'grpc_script') return count(rule.behavior.messages, 'message');
+  if (type === 'tunnel_decision') return rule.behavior.decision?.allow ? 'allow tunnel' : 'deny tunnel';
+  return count(rule.behavior?.responses || rule.responses, 'response');
 }
 
 // ─── Mock Server ───────────────────────────────────────────────────────
 const INITIAL_MOCK_RULES = [];
+const MOCK_COLUMNS = { gridTemplateColumns: '36px minmax(120px, 2fr) 80px minmax(70px, 2fr) minmax(90px, 1fr) 70px 120px' };
 
 function MockSurface({ createFrom }) {
   const [rules, setRules] = React.useState(INITIAL_MOCK_RULES);
   const [expanded, setExpanded] = React.useState(null);
   const [mockEdit, setMockEdit] = React.useState(undefined); // undefined=closed, null=new, obj=editing
-  const load = React.useCallback(() => fetchJson('/admin/mock/rules', []).then(setRules), []);
-  React.useEffect(() => { load(); }, [load]);
+  const load = React.useMemo(() => inOrder(() => fetchJson('/admin/mock/rules', []), setRules), []);
+  React.useEffect(() => {
+    load();
+    // Requests count as calls.
+    return onSessionChanges(load);
+  }, [load]);
   // Pre-fill from create-from-session action
   React.useEffect(() => { if (createFrom) setMockEdit(createFrom); }, [createFrom]);
   const toggle = async (id) => {
@@ -251,38 +33,25 @@ function MockSurface({ createFrom }) {
     await sendJson(`/admin/mock/rules/${encodeURIComponent(id)}`, 'PUT', { ...rule, enabled: !rule.enabled }).catch(e => notifyError(e.message || e));
     await load();
   };
-  const saveMock = async ({ name, loc, responses, behavior }) => {
-    if (mockEdit) {
-      await sendJson(`/admin/mock/rules/${encodeURIComponent(mockEdit.id)}`, 'PUT', {
-        ...mockEdit,
-        name: name || mockEdit.name,
-        location: loc || mockEdit.location || EMPTY_MOCK_LOC,
-        behavior,
-        responses,
-      }).catch(e => notifyError(e.message || e));
-    } else {
-      // New — send full Location struct
-      const location = loc || EMPTY_MOCK_LOC;
-      await sendJson('/admin/mock/rules', 'POST', {
-        id: '',
-        name: name || `Mock ${location.path || '*'}`,
-        enabled: true,
-        location,
-        behavior,
-        responses,
-        call_count: 0,
-      }).catch(e => notifyError(e.message || e));
-    }
+  const saveMock = async (changes) => {
+    const id = mockEdit?.id;
+    const name = changes.name || mockEdit?.name || `Mock ${changes.location.path || '*'}`;
+    await sendJson(id ? `/admin/mock/rules/${encodeURIComponent(id)}` : '/admin/mock/rules', id ? 'PUT' : 'POST', {
+      enabled: mockEdit?.enabled ?? true,
+      ...changes,
+      id: id || '',
+      name,
+    });
     setMockEdit(undefined);
     await load();
   };
   const deleteMock = async (rule) => {
     if (!await confirmAction('Delete this mock rule?', 'Delete', 'danger')) return;
-    await fetch(`/admin/mock/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
+    await sendJson(`/admin/mock/rules/${encodeURIComponent(rule.id)}`, 'DELETE').catch(e => notifyError(e.message || e));
     await load();
   };
   const resetMock = async (rule) => {
-    await fetch(`/admin/mock/rules/${encodeURIComponent(rule.id)}/reset`, { method: 'POST' }).catch(e => notifyError(e.message || e));
+    await sendJson(`/admin/mock/rules/${encodeURIComponent(rule.id)}/reset`, 'POST').catch(e => notifyError(e.message || e));
     await load();
   };
   const totalCalls = rules.reduce((a, r) => a + (r.call_count || 0), 0);
@@ -293,7 +62,7 @@ function MockSurface({ createFrom }) {
                   actions={<>
                     <button className="btn primary" onClick={() => setMockEdit(null)}>＋ Add mock</button>
                   </>}>
-      <div className="rule-head" style={{ gridTemplateColumns: '36px 1fr 80px 220px 150px 80px 100px' }}>
+      <div className="rule-head" style={MOCK_COLUMNS}>
         <div></div><div>Name / scope</div><div>Methods</div><div>Path</div><div>Behavior</div><div style={{ textAlign: 'right' }}>Calls</div><div></div>
       </div>
       {rules.length === 0 && <div className="empty">No mock rules are configured.</div>}
@@ -303,7 +72,7 @@ function MockSurface({ createFrom }) {
         const firstMethod = loc.methods?.[0] || 'GET';
         return (
         <React.Fragment key={r.id}>
-          <div className={'rule-row' + (r.enabled ? '' : ' off')} style={{ gridTemplateColumns: '36px 1fr 80px 220px 150px 80px 100px' }}>
+          <div className={'rule-row' + (r.enabled ? '' : ' off')} style={MOCK_COLUMNS}>
             <div className="col-toggle"><Toggle label={`Toggle mock rule ${r.name}`} on={r.enabled} onChange={() => toggle(r.id)} /></div>
             <div className="col-match">
               <div style={{ color: 'var(--text-hi)', fontFamily: 'var(--font-sans)', fontSize: 12, fontWeight: 500 }}>{r.name}</div>
@@ -348,7 +117,7 @@ function MockSurface({ createFrom }) {
               ))}
               {mockType(r) === 'grpc_script' && (r.behavior?.messages || []).map((msg, i) => (
                 <div key={i} style={{ display: 'grid', gridTemplateColumns: '80px 100px 1fr', alignItems: 'center', gap: 12, fontFamily: 'var(--font-mono)', fontSize: 11.5, padding: '6px 0' }}>
-                  <span className="dim">message {i + 1}</span><span className="dim">+{msg.delay_ms || 0} ms</span><code style={{ background: 'var(--bg-deep)', padding: '4px 8px', borderRadius: 4 }}>{fromBase64(msg.payload_base64)}</code>
+                  <span className="dim">message {i + 1}</span><span className="dim">+{msg.delay_ms || 0} ms</span><code style={{ background: 'var(--bg-deep)', padding: '4px 8px', borderRadius: 4 }}>{textFromBase64(msg.payload_base64) ?? msg.payload_base64}</code>
                 </div>
               ))}
               {mockType(r) === 'tunnel_decision' && (
@@ -368,61 +137,94 @@ function MockSurface({ createFrom }) {
 }
 
 // ─── Lua scripts ───────────────────────────────────────────────────────
-const LUA_SAMPLE = '';
+
+const NEW_SCRIPT = `-- Runs for every request, and again for its reply.
+if request then
+  -- request.headers["x-debug"] = "1"
+  -- abort(403, "blocked")
+end
+if response then
+  -- log(response.status)
+end
+`;
+
+/** What the script printed and why it failed, newest last. */
+function ScriptOutput({ id }) {
+  const [lines, setLines] = React.useState([]);
+  const end = React.useRef(null);
+  React.useEffect(() => {
+    let current = true;
+    const load = () => fetchJson(`/admin/scripts/${encodeURIComponent(id)}/output`, null)
+      .then(next => { if (current && next) setLines(next); });
+    setLines([]);
+    load();
+    const timer = setInterval(load, 2000);
+    return () => { current = false; clearInterval(timer); };
+  }, [id]);
+  const newest = lines.at(-1)?.at;
+  React.useEffect(() => { end.current?.scrollIntoView({ block: 'nearest' }); }, [newest]);
+  return (
+    <div className="script-output" role="log" aria-label="Script output">
+      {lines.length === 0 && <span className="mute">What the script prints with log() and its errors appear here.</span>}
+      {lines.map((line, index) => (
+        <div key={index} className={line.is_error ? 'error' : ''}>
+          <time>{new Date(line.at).toLocaleTimeString()}</time>{line.text}
+        </div>
+      ))}
+      <div ref={end} />
+    </div>
+  );
+}
+
+// Code that is not saved yet, by script. It outlives a visit to another page.
+let scriptDrafts = {};
 
 function LuaSurface() {
   const [scripts, setScripts] = React.useState([]);
   const [activeId, setActiveId] = React.useState(null);
-  const [code, setCode] = React.useState('');
-  const active = scripts.find(s => s.id === activeId);
+  const [drafts, setDrafts] = React.useState(scriptDrafts);
+  React.useEffect(() => { scriptDrafts = drafts; }, [drafts]);
+  const active = scripts.find(s => s.id === activeId) || scripts[0];
+  const isChanged = script => script.id in drafts && drafts[script.id] !== script.code;
+  const newestLoad = React.useRef(0);
   const load = React.useCallback(async () => {
-    const data = await fetchJson('/admin/scripts', []);
-    setScripts(data || []);
-    if (data?.length && (!activeId || !data.some(s => s.id === activeId))) {
-      const next = data[0];
-      setActiveId(next.id);
-      setCode(next.code || '');
-    }
-  }, [activeId]);
+    const turn = ++newestLoad.current;
+    const next = await fetchJson('/admin/scripts', []);
+    // A slow answer may be older than what is shown.
+    if (turn === newestLoad.current) setScripts(next);
+    return next;
+  }, []);
+  const send = async (path, method, body) => {
+    try { await sendJson(`/admin/scripts${path}`, method, body); return true; }
+    catch (e) { notifyError(e.message || e); return false; }
+  };
 
   React.useEffect(() => { load(); }, [load]);
-  React.useEffect(() => { setCode(active?.code || ''); }, [activeId]);
 
+  const change = async (script, part) => {
+    const saved = await send(`/${encodeURIComponent(script.id)}`, 'PUT', { ...script, ...part });
+    if (saved) await load();
+    return saved;
+  };
+  const saveCode = async () => {
+    const { id } = active;
+    const code = drafts[id];
+    if (!await change(active, { code })) return;
+    setDrafts(({ [id]: draft, ...others }) => (draft === undefined || draft === code ? others : { ...others, [id]: draft }));
+  };
   const newScript = async () => {
     const name = await ask('Script name', `Script ${scripts.length + 1}`);
     if (!nonEmpty(name)) return;
-    const script = { id: '', name, enabled: true, code: '-- Lua 5.4\n-- abort(403, "blocked")\n' };
-    await sendJson('/admin/scripts', 'POST', script).catch(e => notifyError(e.message || e));
-    const data = await fetchJson('/admin/scripts', []);
-    setScripts(data || []);
-    const created = [...(data || [])].reverse().find(s => s.name === name) || data?.[0];
-    if (created) {
-      setActiveId(created.id);
-      setCode(created.code || '');
-    }
-  };
-  const toggleScript = async (script) => {
-    await sendJson(`/admin/scripts/${encodeURIComponent(script.id)}`, 'PUT', { ...script, enabled: !script.enabled }).catch(e => notifyError(e.message || e));
-    await load();
-  };
-  const saveScript = async () => {
-    if (!active) return;
-    await sendJson(`/admin/scripts/${encodeURIComponent(active.id)}`, 'PUT', { ...active, code }).catch(e => notifyError(e.message || e));
-    await load();
+    if (!await send('', 'POST', { id: '', name, enabled: false, code: NEW_SCRIPT })) return;
+    setActiveId((await load()).at(-1)?.id);
   };
   const renameScript = async () => {
-    if (!active) return;
     const name = await ask('Rename script', active.name);
-    if (!nonEmpty(name) || name === active.name) return;
-    await sendJson(`/admin/scripts/${encodeURIComponent(active.id)}`, 'PUT', { ...active, name, code }).catch(e => notifyError(e.message || e));
-    await load();
+    if (nonEmpty(name) && name !== active.name) await change(active, { name });
   };
   const deleteScript = async () => {
-    if (!active || !await confirmAction('Delete this Lua script?', 'Delete', 'danger')) return;
-    await fetch(`/admin/scripts/${encodeURIComponent(active.id)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
-    setActiveId(null);
-    setCode('');
-    await load();
+    if (!await confirmAction('Delete this Lua script?', 'Delete', 'danger')) return;
+    if (await send(`/${encodeURIComponent(active.id)}`, 'DELETE')) await load();
   };
 
   return (
@@ -432,21 +234,18 @@ function LuaSurface() {
       <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', height: '100%' }}>
         <div style={{ borderRight: '1px solid var(--border)', overflow: 'auto' }}>
           {scripts.length === 0 && <div className="empty" style={{ minHeight: 160 }}>No Lua scripts are configured.</div>}
-          {scripts.map(s => (
-            <div key={s.id}
-                 onClick={() => setActiveId(s.id)}
-                 style={{ padding: '10px 14px', borderBottom: '1px solid var(--border-soft)', cursor: 'pointer',
-                          background: activeId === s.id ? 'var(--row-selected)' : 'transparent',
-                          boxShadow: activeId === s.id ? 'inset 2px 0 0 var(--row-selected-border)' : 'none' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Toggle on={s.enabled} onChange={() => toggleScript(s)} />
-                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: s.enabled ? 'var(--text-hi)' : 'var(--text-low)', flex: 1 }}>{s.name}</span>
+          {scripts.map(s => {
+            const lines = s.code.split('\n').length;
+            return (
+              <div key={s.id} className={'script-item' + (active?.id === s.id ? ' on' : '')}>
+                <Toggle on={s.enabled} onChange={enabled => change(s, { enabled })} label={`Toggle Lua script ${s.name}`} />
+                <button onClick={() => setActiveId(s.id)} aria-current={active?.id === s.id}>
+                  <span style={{ color: s.enabled ? 'var(--text-hi)' : 'var(--text-low)' }}>{s.name}{isChanged(s) && ' •'}</span>
+                  <small>{lines} {lines === 1 ? 'line' : 'lines'}{isChanged(s) && ' · not saved'}</small>
+                </button>
               </div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 4, fontSize: 10.5, color: 'var(--text-faint)', fontFamily: 'var(--font-mono)' }}>
-                <span>{(s.code || '').split('\n').length} lines</span>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {!active ? (
@@ -462,22 +261,19 @@ function LuaSurface() {
               <div className="spacer" />
               <button className="btn sm ghost" onClick={renameScript} aria-label={`Rename Lua script ${active.name}`}>Rename</button>
               <button className="btn sm ghost" onClick={deleteScript} aria-label={`Delete Lua script ${active.name}`}>Delete</button>
-              <button className="btn sm" onClick={saveScript} aria-label={`Save Lua script ${active.name}`}>Save</button>
+              <button className="btn sm" disabled={!isChanged(active)} onClick={saveCode} aria-label={`Save Lua script ${active.name}`}>Save</button>
             </div>
             <div style={{ flex: 1, overflow: 'auto', background: 'var(--bg-deep)', padding: '12px 4px 12px 0' }}>
               <textarea
                 className="cmp-textarea"
                 aria-label="Lua script code"
-                value={code}
-                onChange={e => setCode(e.target.value)}
+                value={drafts[active.id] ?? active.code}
+                onChange={e => setDrafts(all => ({ ...all, [active.id]: e.target.value }))}
                 spellCheck="false"
                 style={{ width: '100%', minHeight: '100%', border: 0, background: 'transparent', color: 'var(--text)', fontFamily: 'var(--font-mono)', fontSize: 12, lineHeight: 1.55, resize: 'none', outline: 'none', padding: '0 12px' }}
               />
             </div>
-            <div style={{ borderTop: '1px solid var(--border)', padding: '8px 14px', background: 'var(--surface)', fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-mid)' }}>
-              <span className="mute">stdout</span>
-              <div style={{ marginTop: 4, color: 'var(--text)' }}>No script output.</div>
-            </div>
+            <ScriptOutput id={active.id} />
           </div>
         )}
       </div>
@@ -486,66 +282,64 @@ function LuaSurface() {
 }
 
 // ─── Webhooks ──────────────────────────────────────────────────────────
-const INITIAL_WEBHOOKS = [];
-const WEBHOOK_EVENTS = new Set(['request_captured', 'response_captured']);
-function parseWebhookEvents(value) {
-  return String(value || '')
-    .split(',')
-    .map(e => e.trim())
-    .filter(e => WEBHOOK_EVENTS.has(e));
+const WEBHOOK_EVENTS = [
+  { value: 'request_captured', label: 'Request captured' },
+  { value: 'response_captured', label: 'Response captured' },
+];
+
+function DeliveryResult({ delivery }) {
+  if (!delivery) return <span className="mute">Never</span>;
+  const ok = delivery.status >= 200 && delivery.status < 300;
+  return (
+    <span title={delivery.error ? undefined : `The receiver answered ${delivery.status}`}>
+      {new Date(delivery.at).toLocaleTimeString()}
+      {' · '}<span style={{ color: ok ? 'var(--c-2xx)' : 'var(--c-5xx)' }}>{delivery.status || 'failed'}</span>
+      {delivery.error && <div className="mute" style={{ fontSize: 11 }}>{delivery.error}</div>}
+    </span>
+  );
 }
 
 function WebhooksSurface() {
-  const [hooks, setHooks] = React.useState(INITIAL_WEBHOOKS);
+  const [hooks, setHooks] = React.useState([]);
   const load = React.useCallback(() => fetchJson('/admin/webhooks', []).then(setHooks), []);
-  React.useEffect(() => { load(); }, [load]);
-  const addWebhook = async () => {
-    const form = await formDialog('Add webhook', [
-      { name: 'name', label: 'Name', value: '' },
-      { name: 'url', label: 'Webhook URL', value: 'http://127.0.0.1:19191/hook' },
-      { name: 'events', label: 'Events', type: 'checkboxGroup', value: ['request_captured', 'response_captured'], options: [
-        { value: 'request_captured', label: 'Request captured' },
-        { value: 'response_captured', label: 'Response captured' },
-      ]},
-      { name: 'secret', label: 'Secret', placeholder: 'optional' },
-    ]);
-    if (!form || !nonEmpty(form.url)) return;
-    const events = Array.isArray(form.events) ? form.events : parseWebhookEvents(form.events);
-    if (!events.length) return notifyError('Select at least one event');
-    await sendJson('/admin/webhooks', 'POST', { id: '', name: form.name || null, url: form.url, events, enabled: true, secret: form.secret || null }).catch(e => notifyError(e.message || e));
-    await load();
+  React.useEffect(() => {
+    load();
+    const timer = setInterval(load, 3000);
+    return () => clearInterval(timer);
+  }, [load]);
+  const hookDialog = async (title, hook, save) => {
+    const saved = await formDialog(title, [
+      { name: 'name', label: 'Name', value: hook.name, placeholder: 'optional' },
+      { name: 'url', label: 'Webhook URL', value: hook.url, placeholder: 'https://example.com/hook' },
+      { name: 'events', label: 'Events', type: 'checkboxGroup', value: hook.events, options: WEBHOOK_EVENTS },
+      { name: 'secret', label: 'Secret', type: 'password', value: hook.secret, placeholder: 'optional' },
+    ], ({ name, url, events, secret }) => {
+      if (!url) throw new Error('Enter the address to call');
+      if (!events.length) throw new Error('Select at least one event');
+      return save({ ...hook, name: name || null, url, events, secret: secret || null });
+    });
+    if (saved) await load();
   };
+  const addWebhook = () => hookDialog('Add webhook',
+    { id: '', enabled: true, events: WEBHOOK_EVENTS.map(event => event.value) },
+    hook => sendJson('/admin/webhooks', 'POST', hook));
+  const editHook = (h) => hookDialog('Edit webhook', h,
+    hook => sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'PUT', hook));
   const toggleHook = async (h) => {
     await sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'PUT', { ...h, enabled: !h.enabled }).catch(e => notifyError(e.message || e));
     await load();
   };
-  const editHook = async (h) => {
-    const form = await formDialog('Edit webhook', [
-      { name: 'name', label: 'Name', value: h.name || '' },
-      { name: 'url', label: 'Webhook URL', value: h.url },
-      { name: 'events', label: 'Events', type: 'checkboxGroup', value: h.events || [], options: [
-        { value: 'request_captured', label: 'Request captured' },
-        { value: 'response_captured', label: 'Response captured' },
-      ]},
-      { name: 'secret', label: 'Secret', value: h.secret || '', placeholder: 'optional' },
-    ]);
-    if (!form || !nonEmpty(form.url)) return;
-    const events = Array.isArray(form.events) ? form.events : parseWebhookEvents(form.events);
-    if (!events.length) return notifyError('Select at least one event');
-    await sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'PUT', { ...h, name: form.name || null, url: form.url, events, secret: form.secret || null }).catch(e => notifyError(e.message || e));
-    await load();
-  };
   const deleteHook = async (h) => {
     if (!await confirmAction('Delete this webhook?', 'Delete', 'danger')) return;
-    await fetch(`/admin/webhooks/${encodeURIComponent(h.id)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
+    await sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'DELETE').catch(e => notifyError(e.message || e));
     await load();
   };
   return (
     <SurfaceShell title="Webhooks"
-                  sub="fire HTTP POSTs when matching sessions complete"
+                  sub="send an HTTP POST when a request or its reply is recorded"
                   actions={<button className="btn primary" onClick={addWebhook}>＋ Add webhook</button>}>
       <div className="rule-head" style={{ gridTemplateColumns: '36px 1.2fr 2fr 1fr 0.8fr 100px' }}>
-        <div></div><div>Name</div><div>URL</div><div>Events</div><div>Last fired</div><div></div>
+        <div></div><div>Name</div><div>URL</div><div>Events</div><div>Last delivery</div><div></div>
       </div>
       {hooks.length === 0 && <div className="empty">No webhooks are configured.</div>}
       {hooks.map(h => (
@@ -557,7 +351,7 @@ function WebhooksSurface() {
             {h.events.map(e => <span key={e} className="tag-badge" style={{ marginLeft: 0, marginRight: 4 }}>{e}</span>)}
           </div>
           <div className="col-meta">
-            <div className="mute">{h.last_fired ? new Date(h.last_fired).toLocaleString() : 'Never'}</div>
+            <DeliveryResult delivery={h.last_delivery} />
           </div>
           <div className="col-act">
             <button className="copy-btn" onClick={() => editHook(h)} aria-label={`Edit webhook ${h.url}`}>edit</button>
@@ -582,49 +376,40 @@ function DnsSurface() {
     }));
   }, []);
   React.useEffect(() => { load(); }, [load]);
-  const currentMap = async () => {
-    const data = await fetchJson('/admin/dns', {});
-    // GET returns strings for enabled entries, objects for disabled entries — use as-is.
-    return data || {};
-  };
-  const saveDns = async (host, ip, enabled = true) => {
-    const current = await currentMap();
-    // Send plain string for enabled entries (API contract); object for disabled.
-    const val = enabled ? ip : { ip, enabled: false };
-    await sendJson('/admin/dns', 'POST', { ...current, [host]: val });
-    await load();
-  };
+  const put = (host, ip, enabled) => sendJson(`/admin/dns/${encodeURIComponent(host)}`, 'PUT', { ip, enabled });
+  const remove = (host) => sendJson(`/admin/dns/${encodeURIComponent(host)}`, 'DELETE');
   const toggleDns = async (d) => {
-    const current = await currentMap();
-    const val = !d.on ? d.ip : { ip: d.ip, enabled: false };
-    await sendJson('/admin/dns', 'POST', { ...current, [d.host]: val });
+    await put(d.host, d.ip, !d.on).catch(e => notifyError(e.message || e));
     await load();
   };
-  const addDns = async () => {
-    const form = await formDialog('Add DNS override', [
-      { name: 'host', label: 'Hostname', value: 'example.test' },
-      { name: 'ip', label: 'Override IP', value: '127.0.0.1' },
-    ]);
-    if (!form || !nonEmpty(form.host) || !nonEmpty(form.ip)) return;
-    await saveDns(form.host, form.ip, true).catch(e => notifyError(e.message || e));
-  };
-  const editDns = async (d) => {
-    const form = await formDialog('Edit DNS override', [
-      { name: 'ip', label: 'Override IP', value: d.ip },
-    ]);
-    if (!form || !nonEmpty(form.ip)) return;
-    await saveDns(d.host, form.ip, d.on).catch(e => notifyError(e.message || e));
+  const dnsDialog = async (title, old) => {
+    let added = null;
+    await formDialog(title, [
+      { name: 'host', label: 'Hostname', value: old?.host, placeholder: 'api.example.com' },
+      { name: 'ip', label: 'Address to use', value: old?.ip, placeholder: '127.0.0.1' },
+    ], async ({ host, ip }) => {
+      if (!host || !ip) throw new Error('Enter a hostname and the address to use for it');
+      const name = host.toLowerCase();
+      const known = await (await fetch('/admin/dns')).json();
+      if (name !== old?.host && name !== added && Object.hasOwn(known, name)) throw new Error(`${name} already has an override`);
+      await put(name, ip, old?.on ?? true);
+      // An earlier attempt may have added a name and then failed to remove the old one.
+      const replaced = [old?.host, added].filter(host => host && host !== name && Object.hasOwn(known, host));
+      added = name;
+      for (const host of replaced) await remove(host);
+    });
+    await load();
   };
   const deleteDns = async (d) => {
-    await fetch(`/admin/dns/${encodeURIComponent(d.host)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
+    await remove(d.host).catch(e => notifyError(e.message || e));
     await load();
   };
   return (
     <SurfaceShell title="DNS Override"
-                  sub="resolve hostnames to fixed IPs before forwarding · CONNECT tunnels included"
-                  actions={<button className="btn primary" onClick={addDns}>＋ Add override</button>}>
+                  sub="connect to fixed addresses instead of asking DNS · CONNECT tunnels included"
+                  actions={<button className="btn primary" onClick={() => dnsDialog('Add DNS override')}>＋ Add override</button>}>
       <div className="rule-head" style={{ gridTemplateColumns: '36px 1fr 160px 100px' }}>
-        <div></div><div>Hostname</div><div>Override IP</div><div></div>
+        <div></div><div>Hostname</div><div>Address</div><div></div>
       </div>
       {entries.length === 0 && <div className="empty">No DNS overrides are configured.</div>}
       {entries.map(d => (
@@ -633,7 +418,7 @@ function DnsSurface() {
           <div className="col-match">{d.host}</div>
           <div className="col-match" style={{ color: 'var(--c-3xx)' }}>{d.ip}</div>
           <div className="col-act">
-            <button className="copy-btn" onClick={() => editDns(d)} aria-label={`Edit DNS override ${d.host}`}>edit</button>
+            <button className="copy-btn" onClick={() => dnsDialog('Edit DNS override', d)} aria-label={`Edit DNS override ${d.host}`}>edit</button>
             <button className="copy-btn" onClick={() => deleteDns(d)} aria-label={`Delete DNS override ${d.host}`}>×</button>
           </div>
         </div>
@@ -644,11 +429,13 @@ function DnsSurface() {
 
 // ─── Capture Filter ────────────────────────────────────────────────────
 function CaptureFilterSurface() {
-  const [mode, setMode] = React.useState('disabled');
+  // Saving sends the whole filter, so it has to be known first.
+  const [mode, setMode] = React.useState(null);
   const [hosts, setHosts] = React.useState([]);
   const [input, setInput] = React.useState('');
   const load = React.useCallback(async () => {
-    const cfg = await fetchJson('/admin/capture-filter', { mode: 'disabled', hosts: [] });
+    const cfg = await fetchJson('/admin/capture-filter', null);
+    if (!cfg) return;
     setMode(cfg.mode || 'disabled');
     setHosts(cfg.hosts || []);
   }, []);
@@ -662,6 +449,7 @@ function CaptureFilterSurface() {
   const addHost = () => {
     const value = input.trim();
     if (!value) return;
+    if (hosts.some(host => host.toLowerCase() === value.toLowerCase())) return notifyError(`${value} is in the list already`);
     save(mode, [...hosts, value]).then(() => setInput('')).catch(e => notifyError(e.message || e));
   };
   const removeHost = (i) => save(mode, hosts.filter((_, idx) => idx !== i)).catch(e => notifyError(e.message || e));
@@ -675,11 +463,11 @@ function CaptureFilterSurface() {
             <Icon name="filter" size={14} stroke={1.6} />
             <h3>Recording mode</h3>
             <div className="right">
-              <div className="segctl">
+              <fieldset className="segctl" disabled={mode === null}>
                 <button className={mode === 'disabled' ? 'on' : ''} onClick={() => setRemoteMode('disabled')}>Record all</button>
                 <button className={mode === 'allowlist' ? 'on' : ''} onClick={() => setRemoteMode('allowlist')}>Allowlist</button>
                 <button className={mode === 'denylist' ? 'on' : ''} onClick={() => setRemoteMode('denylist')}>Denylist</button>
-              </div>
+              </fieldset>
             </div>
           </div>
           <div className="body">
@@ -691,11 +479,19 @@ function CaptureFilterSurface() {
           </div>
         </div>
 
-        {mode !== 'disabled' && (
+        {mode === 'allowlist' && (
+          <div className="warn-strip" style={{ marginBottom: 16 }}>
+            {hosts.length === 0
+              ? 'Nothing is recorded, because the list is empty.'
+              : <>Only traffic to {hosts.map((host, i) => <React.Fragment key={host}>{i > 0 && ', '}<code>{host}</code></React.Fragment>)} is recorded.</>}
+          </div>
+        )}
+
+        {mode !== null && mode !== 'disabled' && (
           <div className="insp-card" style={{ margin: 0 }}>
             <div className="head">
               <h3>Host patterns</h3>
-              <span className="meta">{hosts.length} entries · case-insensitive substring or glob</span>
+              <span className="meta">{plural(hosts.length, 'pattern')} · part of a host name, or a glob for all of it</span>
               <div className="right">
                 <input className="cmp-input" aria-label="Capture filter host pattern" value={input} onChange={e => setInput(e.target.value)}
                        onKeyDown={e => { if (e.key === 'Enter') addHost(); }}
@@ -723,6 +519,13 @@ function CaptureFilterSurface() {
 }
 
 // ─── Settings ──────────────────────────────────────────────────────────
+const PROXY_PASSWORD = /^([^/]*\/\/[^:/]*:)([^/]*)(?=@)/;
+const HIDDEN_PASSWORD = '•••';
+const hidePassword = (url) => url?.replace(PROXY_PASSWORD, `$1${HIDDEN_PASSWORD}`);
+/** The URL as edited, with the password that was hidden while editing. */
+const keepPassword = (url, before) => url.replace(PROXY_PASSWORD, (all, start, password) =>
+  password === HIDDEN_PASSWORD ? start + (PROXY_PASSWORD.exec(before)?.[2] ?? '') : all);
+
 function SettingsSurface() {
   const [cfg, setCfg] = React.useState(null);
   const [upstream, setUpstream] = React.useState(null);
@@ -764,10 +567,19 @@ function SettingsSurface() {
 
   const editUpstream = async () => {
     const current = upstream?.upstream_proxy || '';
-    const next = await ask('Upstream proxy URL, empty to disable', current);
+    const next = await ask('Upstream proxy URL, empty to disable', hidePassword(current), url =>
+      sendJson('/admin/upstream-proxy', 'POST', { upstream_proxy: keepPassword(url, current) || null }));
     if (next == null) return;
-    await sendJson('/admin/upstream-proxy', 'POST', { upstream_proxy: next || null }).catch(e => notifyError(e.message || e));
     fetch('/admin/upstream-proxy').then(r => r.ok ? r.json() : null).then(setUpstream).catch(() => setUpstream(null));
+  };
+
+  const allowPrivateTargets = async (allow) => {
+    try {
+      await sendJson('/admin/config/reload', 'POST', { allow_private_admin_egress: allow });
+      setCfg(prev => ({ ...prev, allow_private_admin_egress: allow }));
+    } catch (error) {
+      notifyError(error.message || error);
+    }
   };
 
   const value = (v) => v === undefined || v === null || v === '' ? '—' : String(v);
@@ -777,8 +589,8 @@ function SettingsSurface() {
     : (cfg ? `127.0.0.1:${cfg.port || 8080}` : '—');
 
   return (
-    <SurfaceShell title="Settings" sub="proxy runtime configuration · env vars override these">
-      <div style={{ padding: 16, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+    <SurfaceShell title="Settings" sub="proxy runtime configuration">
+      <div className="settings-grid">
         {Object.keys(errors).length > 0 && (
           <div className="warn-strip" style={{ gridColumn: '1 / -1' }}>
             Settings API degraded. {Object.entries(errors).map(([name, err]) => `${name}: ${err}`).join('; ')}
@@ -869,8 +681,21 @@ function SettingsSurface() {
           <div className="body">
             <div className="kv" style={{ gridTemplateColumns: '140px 1fr' }}>
               <div className="k">Use upstream</div><div className="v">{upstream?.upstream_proxy ? 'Enabled' : 'Disabled'}</div>
-              <div className="k">URL</div><div className="v">{value(upstream?.upstream_proxy)}</div>
+              <div className="k">URL</div><div className="v">{value(hidePassword(upstream?.upstream_proxy))}</div>
             </div>
+          </div>
+        </div>
+
+        <div className="insp-card" style={{ margin: 0 }}>
+          <div className="head"><h3>Private addresses</h3>
+            {cfg?.allow_remote_admin && (
+              <div className="right"><Toggle label="Allow private addresses" on={cfg.allow_private_admin_egress} onChange={allowPrivateTargets} /></div>
+            )}
+          </div>
+          <div className="body">
+            {!cfg ? '—' : cfg.allow_remote_admin
+              ? 'Lets Compose, replays and webhooks reach localhost and your private network. Everyone who can sign in here can then reach those addresses through oproxy.'
+              : 'Compose, replays and webhooks may reach localhost and your private network, because only this machine can open this page.'}
           </div>
         </div>
 
@@ -900,19 +725,18 @@ function ShortcutsModal({ onClose }) {
     { title: 'Search & filter', items: [
       ['⌘ / Ctrl + F',  'Focus search'],
       ['⌘ / Ctrl + K',  'Focus search'],
-      ['/ + .*',        'Toggle regex search (type .* in search box)'],
+      ['⌘ / Ctrl + /',  'Toggle regex search'],
     ]},
     { title: 'Actions', items: [
       ['Space',         'Pause / resume live refresh'],
     ]},
     { title: 'Compose', items: [
-      ['⌘ / Ctrl + T',  'New request tab'],
       ['⌘ / Ctrl + Enter', 'Send request'],
-      ['⌘ / Ctrl + W',  'Close tab'],
     ]},
     { title: 'View', items: [
       ['⌘ / Ctrl + D',  'Toggle theme'],
-      ['⌘ / Ctrl + B',  'Download Root CA certificate'],
+      ['⌘ / Ctrl + B',  'Open the Root CA page'],
+      ['⌘ / Ctrl + J',  'Open or close the assistant'],
       ['?',             'Open this dialog'],
     ]},
   ];
@@ -950,7 +774,6 @@ function ShortcutsModal({ onClose }) {
 
 // ─── Connections (HTTP/2·3 multiplexing view) ──────────────────────────
 const protoBucketC = (p) => p === 'HTTP/2' ? 'h2' : p === 'HTTP/3' ? 'h3' : (p === 'HTTP/1.1' || p === 'HTTP/1.0') ? 'h1' : 'other';
-const protoShortC = (p) => !p ? '—' : p === 'HTTP/2' ? 'H2' : p === 'HTTP/3' ? 'H3' : (p === 'HTTP/1.1' || p === 'HTTP/1.0') ? '1.1' : p.replace(/^HTTP\//, '');
 const fmtClock = (iso) => { try { return new Date(iso).toTimeString().slice(0, 8); } catch { return '—'; } };
 
 function ConnectionsSurface() {
@@ -985,7 +808,7 @@ function ConnectionsSurface() {
               <div className="conn-head" onClick={() => toggle(c.connection_id)}>
                 <span className="conn-twig">{isOpen ? '▾' : '▸'}</span>
                 <span className="proto-badge" data-proto={protoBucketC(c.downstream_protocol)} title={c.downstream_protocol || 'unknown'}>
-                  {protoShortC(c.downstream_protocol)}
+                  {protoShort(c.downstream_protocol)}
                 </span>
                 <span className="conn-host" title={c.hosts.join(', ')}>{c.hosts[0] || '(unknown host)'}{c.hosts.length > 1 && <span className="dim"> +{c.hosts.length - 1}</span>}</span>
                 {multiplexed && <span className="conn-mux" title="Multiplexed streams">⇄ {c.stream_count} streams</span>}
@@ -1004,7 +827,7 @@ function ConnectionsSurface() {
                       <div key={s.id} className="conn-stream">
                         <span className="conn-stream-id">#{s.stream_id ?? '–'}</span>
                         <span className="cell-method" data-m={s.method}>{s.method}</span>
-                        <span className="conn-stream-path" title={s.host + s.path}>{s.path}</span>
+                        <span className="conn-stream-path" title={s.host + window.redactText(s.path)}>{window.redactText(s.path)}</span>
                         <span className="conn-track" title={`+${s.start_offset_ms} ms · ${s.duration_ms} ms`}>
                           <span className={'conn-bar' + (s.status >= 400 ? ' err' : '')} style={{ left: left + '%', width: width + '%' }} />
                         </span>
@@ -1065,7 +888,7 @@ function ProtocolDashboard() {
     const t = setInterval(load, 3000);
     return () => clearInterval(t);
   }, [load]);
-  const statusTone = (k) => k === '2xx' ? 'ok' : k === '3xx' ? 'redir' : (k === '4xx' || k === '5xx') ? 'err' : '';
+  const statusTone = (k) => k === '2xx' ? 'ok' : k === '3xx' ? 'redir' : k === '4xx' ? 'err' : k === '5xx' ? 'bad' : '';
   const protoTone = (k) => k === 'HTTP/2' ? 'h2' : k === 'HTTP/3' ? 'h3' : k === 'SOCKS5' ? 'socks' : 'h1';
   const appTone = (k) => k === 'WebSocket' ? 'ws' : k === 'gRPC' ? 'grpc' : k === 'Tunnel' ? 'socks' : 'h1';
   return (

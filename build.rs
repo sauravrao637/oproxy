@@ -1,47 +1,82 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, exit};
+use std::time::SystemTime;
 
+const UI: &str = "src/design";
+const OUTPUTS: [&str; 3] = ["index.html", "assets/app.js", "assets/app.css"];
+
+/// Embeds the built UI. A fresh clone has no `src/design/dist`, so it is built
+/// here; after that the UI is only rebuilt on request (`cargo xtask build-ui`),
+/// which keeps Rust-only work free of Node.
 fn main() {
-    // Only the dist outputs are direct inputs to this script: when they change
-    // (i.e. after a `yarn build`), Cargo re-runs build.rs to re-copy them into
-    // OUT_DIR. Source files (jsx, css) are not listed here — they are not direct
-    // inputs to build.rs; they affect the dist only after an explicit yarn build,
-    // at which point the dist timestamps change and trigger the rerun correctly.
-    println!("cargo:rerun-if-changed=src/design/dist/index.html");
-    println!("cargo:rerun-if-changed=src/design/dist/assets/app.js");
-    println!("cargo:rerun-if-changed=src/design/dist/assets/app.css");
-
-    let index = Path::new("src/design/dist/index.html");
-    let app_js = Path::new("src/design/dist/assets/app.js");
-    let app_css = Path::new("src/design/dist/assets/app.css");
-    let outputs = [index, app_js, app_css];
-
-    let dist_missing = outputs.iter().any(|p| !p.exists());
-
-    if dist_missing {
-        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
-        if !Path::new("src/design/node_modules").exists() {
-            let status = Command::new(npm)
-                .args(["ci", "--prefix", "src/design"])
-                .status()
-                .expect("failed to run npm ci — install Node.js/npm or run `yarn --cwd src/design install` manually");
-            assert!(status.success(), "npm ci failed");
-        }
-        let status = Command::new(npm)
-            .args(["run", "build", "--prefix", "src/design"])
-            .status()
-            .expect("failed to run npm run build — install Node.js/npm or run `yarn --cwd src/design build` manually");
-        assert!(status.success(), "npm run build failed");
+    let dist = Path::new(UI).join("dist");
+    let sources = ui_sources();
+    for path in OUTPUTS
+        .iter()
+        .map(|file| dist.join(file))
+        .chain(sources.clone())
+    {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 
+    if OUTPUTS.iter().any(|file| !dist.join(file).exists()) {
+        npm(&["ci", "--no-audit", "--no-fund"]);
+        npm(&["run", "build"]);
+    } else if newest(&sources) > modified(&dist.join("index.html")) {
+        println!(
+            "cargo:warning=the UI sources are newer than the built UI; run `cargo xtask build-ui` to update it"
+        );
+    }
+
+    embed(&dist);
+}
+
+/// Everything in the UI folder that affects the bundle. The sources are flat,
+/// so this skips `node_modules` and `dist` without walking them.
+fn ui_sources() -> Vec<PathBuf> {
+    fs::read_dir(UI)
+        .expect("src/design is missing")
+        .map(|entry| entry.expect("failed to read src/design").path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| {
+                ["css", "html", "json", "jsx", "mjs"]
+                    .iter()
+                    .any(|known| ext == *known)
+            })
+        })
+        .collect()
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.modified()).ok()
+}
+
+fn newest(paths: &[PathBuf]) -> Option<SystemTime> {
+    paths.iter().filter_map(|path| modified(path)).max()
+}
+
+fn npm(args: &[&str]) {
+    // npm is a `.cmd` shim on Windows, which `Command` does not resolve itself.
+    let program = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let problem = match Command::new(program).args(args).current_dir(UI).status() {
+        Ok(status) if status.success() => return,
+        Ok(status) => format!("`npm {}` failed ({status})", args.join(" ")),
+        Err(error) => format!("could not run npm: {error}"),
+    };
+    eprintln!("error: {problem}\nBuilding the UI needs Node.js 22.12 or newer: https://nodejs.org");
+    exit(1);
+}
+
+/// Copies the UI into `OUT_DIR` and generates the module that includes it.
+fn embed(dist: &Path) {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
     let design_out = out_dir.join("design-dist");
-    let assets_out = design_out.join("assets");
-    fs::create_dir_all(&assets_out).expect("failed to create generated design asset directory");
-    fs::copy(index, design_out.join("index.html")).expect("failed to copy generated index.html");
-    fs::copy(app_js, assets_out.join("app.js")).expect("failed to copy generated app.js");
-    fs::copy(app_css, assets_out.join("app.css")).expect("failed to copy generated app.css");
+    fs::create_dir_all(design_out.join("assets")).expect("failed to create UI asset directory");
+    for file in OUTPUTS {
+        fs::copy(dist.join(file), design_out.join(file))
+            .unwrap_or_else(|error| panic!("failed to copy {file}: {error}"));
+    }
 
     fs::write(
         out_dir.join("design_assets.rs"),

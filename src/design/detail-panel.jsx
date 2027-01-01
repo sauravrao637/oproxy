@@ -1,9 +1,8 @@
 import React from 'react';
-const { Icon, fmtBytes, fmtMs, statusBucket } = window;
+const { Icon, plural, statusTone, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues, copyText, highlightJson } = window;
 /* Detail panel — tabs: Overview, Headers, Request, Response, Timing, Inspector, Cookies */
 
 const STATUS_TEXT = {
-  0: 'Pending',
   101: 'Switching Protocols',
   200: 'OK',
   201: 'Created',
@@ -17,6 +16,7 @@ const STATUS_TEXT = {
   403: 'Forbidden',
   404: 'Not Found',
   408: 'Timeout',
+  405: 'Method Not Allowed',
   409: 'Conflict',
   410: 'Gone',
   413: 'Payload Too Large',
@@ -27,55 +27,15 @@ const STATUS_TEXT = {
   503: 'Service Unavailable',
   504: 'Gateway Timeout',
 };
+const statusText = s => (s.pending ? 'Pending' : STATUS_TEXT[s.status]);
 
-function syntaxJson(value, indent = 0) {
-  // Recursive JSON tokenizer rendering colored spans.
-  if (value === null) return <span className="null">null</span>;
-  if (typeof value === 'boolean') return <span className="bool">{String(value)}</span>;
-  if (typeof value === 'number') return <span className="num">{value}</span>;
-  if (typeof value === 'string') return <span className="str">"{value}"</span>;
-  if (Array.isArray(value)) {
-    if (value.length === 0) return <span className="punct">[]</span>;
-    return (
-      <>
-        <span className="punct">[</span>
-        {value.map((v, i) => (
-          <span key={i}>
-            {'\n' + '  '.repeat(indent + 1)}
-            {syntaxJson(v, indent + 1)}
-            {i < value.length - 1 ? <span className="punct">,</span> : null}
-          </span>
-        ))}
-        {'\n' + '  '.repeat(indent)}<span className="punct">]</span>
-      </>
-    );
-  }
-  if (typeof value === 'object') {
-    const keys = Object.keys(value);
-    if (keys.length === 0) return <span className="punct">{'{}'}</span>;
-    return (
-      <>
-        <span className="punct">{'{'}</span>
-        {keys.map((k, i) => (
-          <span key={k}>
-            {'\n' + '  '.repeat(indent + 1)}
-            <span className="key">"{k}"</span>
-            <span className="punct">: </span>
-            {syntaxJson(value[k], indent + 1)}
-            {i < keys.length - 1 ? <span className="punct">,</span> : null}
-          </span>
-        ))}
-        {'\n' + '  '.repeat(indent)}<span className="punct">{'}'}</span>
-      </>
-    );
-  }
-  return <span>{String(value)}</span>;
-}
+// Browsers paint nothing of a line that is a few million characters long.
+const LONGEST_LINE = 1_000_000;
 
 function CodeBlock({ title, lang, content }) {
-  const isObj = content && typeof content === 'object';
-  const text = isObj ? JSON.stringify(content, null, 2) : (content || '');
+  const text = content || '';
   const lines = text.split('\n');
+  const wraps = lines.some(line => line.length > LONGEST_LINE);
   const copy = () => copyText(text);
   const download = () => downloadText(text, `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'body'}.txt`, lang || 'text/plain');
   return (
@@ -84,43 +44,38 @@ function CodeBlock({ title, lang, content }) {
         <div className="crumbs">
           <span className="hi">{title}</span>
           <span className="mute">{lang}</span>
-          <span className="mute">{lines.length} lines · {text.length} chars</span>
+          <span className="mute">{plural(lines.length, 'line')} · {plural(text.length, 'char')}</span>
         </div>
         <div className="actions">
           <button className="copy-btn" onClick={copy} aria-label={`Copy ${title}`}><Icon name="copy" size={11} stroke={1.8} /> Copy</button>
           <button className="copy-btn" onClick={download} aria-label={`Download ${title}`}><Icon name="download" size={11} stroke={1.8} /></button>
         </div>
       </div>
-      <div className="code-body">
-        <div className="ln">
-          {lines.map((_, i) => <div key={i}>{i + 1}</div>)}
-        </div>
+      <div className={wraps ? 'code-body wraps' : 'code-body'}>
+        {!wraps && (
+          <div className="ln">
+            {lines.map((_, i) => <div key={i}>{i + 1}</div>)}
+          </div>
+        )}
         <div className="src">
-          {isObj ? syntaxJson(content) : text}
+          {lang === 'json' ? highlightJson(text) : text}
         </div>
       </div>
     </div>
   );
 }
 
-function copyText(text) {
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
-  } else {
-    fallbackCopy(text);
-  }
+/** Saves base64 content as the bytes it stands for. */
+function downloadBytes(base64, filename) {
+  const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
-
-function fallbackCopy(text) {
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand('copy');
-  ta.remove();
-}
+window.downloadBytes = downloadBytes;
 
 function downloadText(text, filename, type = 'text/plain') {
   const blob = new Blob([text], { type });
@@ -133,14 +88,14 @@ function downloadText(text, filename, type = 'text/plain') {
 }
 
 function HeaderList({ obj }) {
-  const entries = Object.entries(obj || {});
+  const entries = headerEntries(obj);
   if (entries.length === 0) return <div className="mute" style={{ fontSize: 11.5, padding: '6px 0' }}>(no headers)</div>;
   return (
     <div className="kv">
-      {entries.map(([k, v]) => (
-        <React.Fragment key={k}>
+      {entries.map(([k, v], i) => (
+        <React.Fragment key={i}>
           <div className="k">{k}</div>
-          <div className="v">{String(v)}</div>
+          <div className="v">{v}</div>
         </React.Fragment>
       ))}
     </div>
@@ -214,7 +169,7 @@ function formatFlowEvent(event) {
       return {
         icon: 'inbox',
         text: `Received ${event.method || 'request'}`,
-        meta: [event.host, event.path].filter(Boolean).join(' '),
+        meta: event.path?.includes('://') ? event.path : [event.host, event.path].filter(Boolean).join(''),
       };
     case 'rule_matched':
       return {
@@ -275,7 +230,7 @@ function formatFlowEvent(event) {
   }
 }
 
-function RequestFlow({ flow }) {
+function RequestFlow({ flow, raw }) {
   const events = Array.isArray(flow) ? flow : [];
   return (
     <div className="section">
@@ -291,7 +246,7 @@ function RequestFlow({ flow }) {
                 <div className={'flow-row ' + (item.tone || '')} key={`${event.type || 'event'}_${i}`}>
                   <span className="flow-icon"><Icon name={item.icon} size={12} stroke={1.9} /></span>
                   <span className="flow-main">{item.text}</span>
-                  {item.meta && <span className="flow-meta">{item.meta}</span>}
+                  {item.meta && <span className="flow-meta">{raw ? item.meta : redactText(String(item.meta))}</span>}
                 </div>
               );
             })}
@@ -302,21 +257,22 @@ function RequestFlow({ flow }) {
   );
 }
 
-function OverviewTab({ s }) {
+const shownGrpcFailure = (s, raw) => (raw ? s.grpcFailure : redactText(s.grpcFailure));
+
+function OverviewTab({ s, raw }) {
   const m = (label, value, tone, unit) => (
     <div className={'metric' + (tone ? ' ' + tone : '')}>
       <div className="label">{label}</div>
       <div className="value">{value}{unit && <span className="unit">{unit}</span>}</div>
     </div>
   );
-  const tone = s.status >= 500 ? 'bad' : s.status >= 400 ? 'warn' : s.status >= 200 ? 'ok' : '';
-  const incomplete = s.paused || s.pending;
+  const tone = s.status >= 500 || s.grpcFailure ? 'bad' : s.status >= 400 ? 'warn' : s.status >= 200 ? 'ok' : '';
   return (
     <>
       <div className="overview-grid">
-        {m('Status', s.paused ? 'PAUSED' : s.pending ? '···' : s.status, tone)}
-        {m('Latency', incomplete ? '—' : (s.total < 1000 ? s.total : (s.total / 1000).toFixed(2)), '', s.total < 1000 ? ' ms' : ' s')}
-        {m('TTFB', incomplete ? '—' : s.ttfb, '', ' ms')}
+        {m('Status', s.paused ? 'PAUSED' : s.pending ? '···' : s.status || '—', tone)}
+        {m('Latency', s.unfinished ? '—' : (s.total < 1000 ? s.total : (s.total / 1000).toFixed(2)), '', s.total < 1000 ? ' ms' : ' s')}
+        {m('TTFB', s.unfinished ? '—' : s.ttfb, '', ' ms')}
         {m('Request',  fmtBytes(s.reqSize), '')}
         {m('Response', fmtBytes(s.resSize), '')}
         {m('App', s.appProtocol || s.proto, '')}
@@ -327,15 +283,15 @@ function OverviewTab({ s }) {
         <h4>General</h4>
         <div className="sec-body">
           <div className="kv" style={{ gridTemplateColumns: '140px 1fr' }}>
-            <div className="k">Request URL</div><div className="v">{s.url}</div>
+            <div className="k">Request URL</div><div className="v">{raw ? s.url : s.shownUrl}</div>
             <div className="k">Request Method</div><div className="v"><span className="cell-method" data-m={s.displayMethod || s.method}>{s.displayMethod || s.method}</span></div>
             <div className="k">Application</div><div className="v">{s.appProtocol || s.proto}</div>
             <div className="k">Wire Protocol</div><div className="v">{s.wireProtocol || '—'}</div>
             <div className="k">Capture Source</div><div className="v">{s.sourceLabel || 'Proxy'}</div>
-            <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusBucket(s.status)}>{s.status || '—'}</span> {STATUS_TEXT[s.status]}</div>
-            <div className="k">Remote Address</div><div className="v">{s.remote}</div>
-            <div className="k">Referrer Policy</div><div className="v">strict-origin-when-cross-origin</div>
-            <div className="k">TLS</div><div className="v">{s.cipher || '—'}</div>
+            <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusTone(s)}>{s.status || '—'}</span> {statusText(s)}</div>
+            {s.grpcFailure && <><div className="k">gRPC Result</div><div className="v grpc-failed">{shownGrpcFailure(s, raw)}</div></>}
+            {s.encoding && <><div className="k">Compression</div><div className="v">{s.encoding}, {fmtBytes(s.encodedSize)} for {fmtBytes(s.resSize)}</div></>}
+            {s.remote && <><div className="k">Client Address</div><div className="v">{s.remote}</div></>}
             <div className="k">Started</div><div className="v">{new Date(s.ts).toISOString()}</div>
             {s.note && <><div className="k">Note</div><div className="v" style={{ color: 'var(--c-paused)' }}>{s.note}</div></>}
             {s.rewriteApplied && <><div className="k">Rewrite</div><div className="v" style={{ color: 'var(--c-4xx)' }}>{s.rewriteApplied}</div></>}
@@ -343,7 +299,7 @@ function OverviewTab({ s }) {
         </div>
       </div>
 
-      <RequestFlow flow={s.flow} />
+      <RequestFlow flow={s.flow} raw={raw} />
 
       <div className="section">
         <h4>Tags</h4>
@@ -356,97 +312,143 @@ function OverviewTab({ s }) {
   );
 }
 
-function HeadersTab({ s, raw }) {
+function HeadersTab({ s, raw, view }) {
   const reqHeaders = raw ? (s.reqHeadersRaw || s.reqHeaders) : s.reqHeaders;
   const resHeaders = raw ? (s.resHeadersRaw || s.resHeaders) : s.resHeaders;
+  const resTrailers = raw ? s.resTrailersRaw : s.resTrailers;
   return (
     <>
       <div className="section">
-        <h4>Request Headers <span className="meta">{Object.keys(reqHeaders || {}).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
+        <h4>Request Headers <span className="meta">{plural(headerEntries(reqHeaders).length, 'entry', 'entries')}{view && ` · ${view}`}</span></h4>
         <div className="sec-body"><HeaderList obj={reqHeaders} /></div>
       </div>
       <div className="section">
-        <h4>Response Headers <span className="meta">{Object.keys(resHeaders || {}).length} entries · {raw ? 'raw' : 'redacted'}</span></h4>
+        <h4>Response Headers <span className="meta">{plural(headerEntries(resHeaders).length, 'entry', 'entries')}{view && ` · ${view}`}</span></h4>
         <div className="sec-body"><HeaderList obj={resHeaders} /></div>
       </div>
+      {headerEntries(resTrailers).length > 0 && (
+        <div className="section">
+          <h4>Response Trailers <span className="meta">{plural(headerEntries(resTrailers).length, 'entry', 'entries')}{view && ` · ${view}`}</span></h4>
+          <div className="sec-body"><HeaderList obj={resTrailers} /></div>
+        </div>
+      )}
     </>
   );
 }
 
-// Streamed exchanges may contain only a capped body copy. Use the `streamed`
-// tag to distinguish incomplete capture from a genuinely empty body.
-function NotCapturedNotice({ sizeBytes }) {
+// `side` is "request" or "response".
+function BodyNotice({ s, side }) {
+  const cut = s.tags.includes(`${side}-cut`);
+  const skipped = s.tags.includes(side === 'request' ? 'request-rules-skipped' : 'body-rules-skipped');
+  const size = side === 'request' ? s.reqSize : s.resSize;
+  if (!cut && !skipped) return null;
   return (
-    <span className="mute">
-      body not captured (streamed past the proxy{sizeBytes ? ` — ${fmtBytes(sizeBytes)} transferred` : ''})
-    </span>
+    <div className="mute" style={{ padding: '6px 14px 0' }}>
+      {cut && <div>only the beginning is shown: all {fmtBytes(size)} were passed on, but max_body_bytes limits what is kept</div>}
+      {skipped && (
+        <div style={{ color: 'var(--c-4xx)' }}>
+          rules, scripts and breakpoints could not change this body: it is a live stream, larger than max_body_bytes, or broke off
+        </div>
+      )}
+    </div>
   );
 }
 
-function RequestTab({ s, raw }) {
-  const body = raw ? (s.reqBodyRaw || s.reqBody) : s.reqBody;
-  if (!body) {
-    if (s.tags.includes('streamed')) {
-      return <div style={{ padding: 14 }}><NotCapturedNotice sizeBytes={s.reqSize} /></div>;
-    }
-    return <div className="mute" style={{ padding: 14 }}>(no request body)</div>;
-  }
-  const lang = typeof body === 'object' ? 'application/json' : 'text/plain';
-  return <CodeBlock title={`Request Body (${raw ? 'raw' : 'redacted'})`} lang={lang} content={body} />;
+function NoBody({ s, size, children }) {
+  const missing = s.tags.includes('bodies-dropped')
+    ? `This body (${fmtBytes(size)}) made room for newer ones, because max_retained_body_bytes limits what all sessions keep.`
+    : `body not saved with this session (${fmtBytes(size)} reported)`;
+  return <span className="mute">{size ? missing : children}</span>;
 }
 
-function ResponseTab({ s, raw }) {
+function DownloadBody({ capture }) {
+  return (
+    <button className="copy-btn" onClick={() => downloadBytes(capture.body, 'body.bin')} title="Save the exact bytes as body.bin">
+      <Icon name="download" size={11} stroke={1.8} /> Download body
+    </button>
+  );
+}
+
+function BinaryBody({ s, side, raw }) {
+  const isRequest = side === 'request';
+  const label = isRequest ? 'Request Body' : 'Response Body';
+  const size = isRequest ? s.reqSize : s.resSize;
+  const capture = isRequest ? s.reqCapture : s.resCapture;
+  return (
+    <div className="section">
+      <h4>{label} <span className="meta">{fmtBytes(size)} &middot; binary/base64</span></h4>
+      <div className="sec-body">
+        <BodyNotice s={s} side={side} />
+        {raw ? (
+          <>
+            <p><DownloadBody capture={capture} /></p>
+            <CodeBlock title={`${label} (raw)`} lang="base64" content={capture.body} />
+          </>
+        ) : (
+          <span className="mute">Encoded capture withheld in redacted view, because it cannot be checked for secrets. Use the raw view to inspect or download it.</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function bodyMime(headers) {
+  return (headerValues(headers, 'content-type')[0] || 'text/plain').split(';')[0].trim();
+}
+
+function RequestTab({ s, raw, view }) {
+  if (s.reqBodyEncoding) {
+    return <BinaryBody s={s} side="request" raw={raw} />;
+  }
+  const body = raw ? (s.reqBodyRaw || s.reqBody) : s.reqBody;
+  if (!body) {
+    return <div style={{ padding: 14 }}><NoBody s={s} size={s.reqSize}>(no request body)</NoBody></div>;
+  }
+  const lang = bodyMime(s.reqHeadersRaw);
+  return (
+    <>
+      <BodyNotice s={s} side="request" />
+      {view !== 'redacted' && s.reqCapture?.body_encoding && <p style={{ padding: '0 14px' }}><DownloadBody capture={s.reqCapture} /></p>}
+      <CodeBlock title={view ? `Request Body (${view})` : 'Request Body'} lang={lang} content={body} />
+    </>
+  );
+}
+
+function ResponseTab({ s, raw, view }) {
   const body = raw ? (s.resBodyRaw || s.resBody) : s.resBody;
+  if (s.resBodyEncoding) {
+    return <BinaryBody s={s} side="response" raw={raw} />;
+  }
   if (s.resSize === 0 || !body) {
-    const streamed = s.tags.includes('streamed');
     return (
       <div className="section">
         <h4>Response Body <span className="meta">{fmtBytes(s.resSize)}</span></h4>
         <div className="sec-body">
-          {streamed ? <NotCapturedNotice sizeBytes={s.resSize} /> : <span className="mute">(empty body)</span>}
+          <NoBody s={s} size={s.resSize}>(empty body)</NoBody>
         </div>
       </div>
     );
   }
-  const lang = typeof body === 'object' ? 'application/json' : (s.type === 'sse' ? 'text/event-stream' : 'text/plain');
-  const streamedNotice = s.tags.includes('streamed') && (
-    <div className="mute" style={{ padding: '6px 14px 0' }}>
-      streamed past the proxy — body shown may be truncated at the configured capture limit, not the full transfer
-    </div>
-  );
-  if (['image'].includes(s.type)) {
-    return (
-      <div className="section">
-        <h4>Response Body <span className="meta">{fmtBytes(s.resSize)} · binary/base64</span></h4>
-        <div className="sec-body">
-          <span className="mute">Binary response body is stored as base64 for export and replay-safe inspection.</span>
-          {streamedNotice}
-          <div style={{ marginTop: 10 }}>
-            <CodeBlock title={`Response Body (${raw ? 'raw' : 'redacted'})`} lang="base64" content={body} />
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const lang = bodyMime(s.resHeadersRaw);
   return (
     <>
-      {streamedNotice}
-      <CodeBlock title={`Response Body (${raw ? 'raw' : 'redacted'})`} lang={lang} content={body} />
+      <BodyNotice s={s} side="response" />
+      <CodeBlock title={view ? `Response Body (${view})` : 'Response Body'} lang={lang} content={body} />
     </>
   );
 }
 
 function TimingTab({ s }) {
   const t = s.timing;
-  const total = t.dns + t.tcp + t.tls + t.ttfb + t.body || 1;
-  const max = total;
+  const max = Object.values(t).reduce((sum, ms) => sum + (ms || 0), 0) || 1;
   const rows = [
+    ['Rules and waiting in oproxy', t.held, 'held', 'var(--text-faint)'],
     ['DNS lookup',       t.dns, 'dns',  'oklch(0.7 0.12 270)'],
     ['TCP handshake',    t.tcp, 'tcp',  'oklch(0.74 0.12 250)'],
     ['TLS negotiation',  t.tls, 'tls',  'oklch(0.74 0.12 220)'],
-    ['Waiting (TTFB)',   t.ttfb,'ttfb', 'oklch(0.82 0.14 78)'],
+    [t.tcp == null ? 'Connecting and first byte' : 'Waiting for first byte', t.wait, 'wait', 'oklch(0.82 0.14 78)'],
     ['Content download', t.body,'body', 'oklch(0.78 0.15 148)'],
-  ];
+  ].filter(([, ms]) => ms != null);
   let offset = 0;
   return (
     <>
@@ -456,15 +458,15 @@ function TimingTab({ s }) {
           <div className="timing">
             {rows.map(([label, ms, _, color]) => {
               const left = offset / max * 100;
-              const w = Math.max(1, ms / max * 100);
-              offset += ms;
+              const w = ms ? Math.max(1, ms / max * 100) : 0;
+              offset += ms || 0;
               return (
                 <div className="timing-row" key={label}>
                   <div className="label">{label}</div>
                   <div className="bar">
                     <span className="fill" style={{ left: left + '%', width: w + '%', background: color }} />
                   </div>
-                  <div className="val">{ms ? ms + ' ms' : '—'}</div>
+                  <div className="val">{ms} ms</div>
                 </div>
               );
             })}
@@ -478,13 +480,11 @@ function TimingTab({ s }) {
       </div>
 
       <div className="section">
-        <h4>Connection Reuse</h4>
+        <h4>Connection</h4>
         <div className="sec-body">
           <div className="kv">
-            <div className="k">Connection</div><div className="v">{(t.dns + t.tcp + t.tls) === 0 ? 'reused (keep-alive)' : 'new'}</div>
-            <div className="k">Protocol</div><div className="v">{s.wireProtocol || '—'}</div>
-            <div className="k">Cipher</div><div className="v">{s.cipher}</div>
-            <div className="k">ALPN</div><div className="v">{s.wireBucket === 'h3' ? 'h3' : s.wireBucket === 'h2' ? 'h2' : s.wireBucket === 'socks' ? 'socks5' : 'http/1.1'}</div>
+            <div className="k">Client to oproxy</div><div className="v">{s.wireProtocol || '—'}</div>
+            <div className="k">oproxy to server</div><div className="v">{s.upstreamProtocol || 'not known'}</div>
           </div>
         </div>
       </div>
@@ -516,7 +516,7 @@ function JwtInspectorPanel({ i }) {
   return (
     <>
       <div className="section">
-        <h4>Decoded JWT <span className="meta">{i.valid ? 'signature ok' : 'signature mismatch'} · expires in {liveCountdown}</span></h4>
+        <h4>Decoded JWT <span className="meta">{i.unsigned ? 'not signed' : 'signature not checked'} · {/^(expired|no expiry)$/.test(liveCountdown) ? liveCountdown : `expires in ${liveCountdown}`}</span></h4>
         <div className="sec-body">
           <div className="jwt-segments">
             <div className="jwt-seg" data-part="h">
@@ -529,7 +529,11 @@ function JwtInspectorPanel({ i }) {
             </div>
             <div className="jwt-seg" data-part="s">
               <h5>Signature</h5>
-              <pre>{i.valid ? 'verified against JWKS\n076f3fb11' : 'invalid signature'}</pre>
+              <p className="jwt-note">
+                {i.unsigned
+                  ? 'This token has no signature (alg “none”), so anyone could have made it.'
+                  : 'Not checked: oproxy does not have the key. Do not take these claims as proven.'}
+              </p>
             </div>
           </div>
         </div>
@@ -551,8 +555,37 @@ function JwtInspectorPanel({ i }) {
   );
 }
 
-function InspectorTab({ s }) {
-  const i = s.inspector;
+const GRPC_STATUS = [
+  'OK', 'CANCELLED', 'UNKNOWN', 'INVALID_ARGUMENT', 'DEADLINE_EXCEEDED', 'NOT_FOUND', 'ALREADY_EXISTS',
+  'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'FAILED_PRECONDITION', 'ABORTED', 'OUT_OF_RANGE',
+  'UNIMPLEMENTED', 'INTERNAL', 'UNAVAILABLE', 'DATA_LOSS', 'UNAUTHENTICATED',
+];
+
+/** A call can fail with HTTP 200, so its own status is what counts. */
+function grpcResult({ status, statusMessage }) {
+  if (status == null) return 'not reported';
+  let message = statusMessage || '';
+  try { message = decodeURIComponent(message); } catch { /* not percent-encoded */ }
+  return `${GRPC_STATUS[status] || 'unknown code'} (${status})${message && `: ${message}`}`;
+}
+
+window.grpcResult = grpcResult;
+
+/** Keeps numbers as they are written, in browsers that can. */
+const exactNumber = (_, value, context) =>
+  (typeof value === 'number' && JSON.rawJSON ? JSON.rawJSON(context.source) : value);
+
+/** One request may carry several operations. */
+function graphqlOperations(body) {
+  try {
+    return [].concat(JSON.parse(body, exactNumber)).filter(operation => typeof operation?.query === 'string');
+  } catch {
+    return [];
+  }
+}
+
+function InspectorTab({ s, raw }) {
+  const i = raw ? s.inspector : redactJsonValue(s.inspector);
   if (!i) {
     return (
       <div className="empty" style={{ flexDirection: 'column', gap: 6, padding: 32 }}>
@@ -566,18 +599,25 @@ function InspectorTab({ s }) {
     return <JwtInspectorPanel i={i} />;
   }
   if (i.kind === 'graphql') {
+    const operations = graphqlOperations(raw ? s.reqBodyRaw : s.reqBody);
     return (
-      <div className="section">
-        <h4>GraphQL Operation <span className="meta">{i.type} · {i.fields} fields</span></h4>
-        <div className="sec-body">
-          <div className="kv" style={{ gridTemplateColumns: '120px 1fr', marginBottom: 12 }}>
-            <div className="k">Operation</div><div className="v">{i.operation}</div>
-            <div className="k">Type</div><div className="v">{i.type}</div>
-            <div className="k">Variables</div><div className="v">{JSON.stringify(i.variables)}</div>
+      <>
+        <div className="section">
+          <h4>GraphQL Operation {operations.length > 1 && <span className="meta">batch of {operations.length}</span>}</h4>
+          <div className="sec-body">
+            <div className="kv" style={{ gridTemplateColumns: '120px 1fr' }}>
+              <div className="k">Operation</div><div className="v">{i.operation}</div>
+              <div className="k">Type</div><div className="v">{i.type}</div>
+            </div>
           </div>
-          <CodeBlock title="Query" lang="graphql" content={s.reqBody} />
         </div>
-      </div>
+        {operations.map(({ query, variables }, idx) => (
+          <React.Fragment key={idx}>
+            <CodeBlock title={operations.length > 1 ? `Query ${idx + 1}` : 'Query'} lang="graphql" content={query} />
+            {variables && Object.keys(variables).length > 0 && <CodeBlock title="Variables" lang="json" content={JSON.stringify(variables, null, 2)} />}
+          </React.Fragment>
+        ))}
+      </>
     );
   }
   if (i.kind === 'grpc') {
@@ -593,11 +633,13 @@ function InspectorTab({ s }) {
               <div className="k">Encoding</div><div className="v">application/grpc+proto</div>
               <div className="k">Messages</div>
               <div className="v">{i.reqCount} sent ↑ · {i.resCount} received ↓</div>
+              <div className="k">Result</div>
+              <div className={'v' + (i.status && i.status !== '0' ? ' grpc-failed' : '')}>{grpcResult(i)}</div>
             </div>
           </div>
         </div>
         <div className="section">
-          <h4>Message timeline <span className="meta">{messages.length} frame{messages.length === 1 ? '' : 's'}</span></h4>
+          <h4>Message timeline <span className="meta">{plural(messages.length, 'frame')}</span></h4>
           <div className="sec-body">
             {messages.length === 0 && <span className="mute">(no decoded messages)</span>}
             <GrpcMessageTimeline messages={messages} />
@@ -626,7 +668,7 @@ function GrpcMessageTimeline({ messages }) {
               <span className="grpc-idx">#{idx + 1}</span>
               <span className="grpc-label">{sent ? 'client' : 'server'}</span>
               {m.compressed && <span className="grpc-flag">gzip</span>}
-              <span className="grpc-len">{window.fmtBytes ? window.fmtBytes(m.length) : (m.length + ' B')}</span>
+              <span className="grpc-len">{fmtBytes(m.length)}</span>
               <span className="grpc-twig">{isOpen ? '▾' : '▸'}</span>
             </div>
             {isOpen && (
@@ -643,8 +685,33 @@ function GrpcMessageTimeline({ messages }) {
 
 const WS_OPCODES = { 0: 'cont', 1: 'text', 2: 'binary', 8: 'close', 9: 'ping', 10: 'pong' };
 
+/** Whether the redacted view leaves out anything of a session. */
+function hidesAnything(s) {
+  const frames = s.wsFrames || [];
+  if (s.reqBodyEncoding || s.resBodyEncoding || frames.some(f => f.payload_text == null)) return true;
+  const hides = (text) => (text || '').includes(REDACTED);
+  return [s.shownUrl, s.reqBody, s.resBody].some(hides)
+    || [s.reqHeaders, s.resHeaders, s.resTrailers, redactJsonValue(s.inspector), redactJsonValue(s.flow)]
+      .some(part => hides(JSON.stringify(part)))
+    || frames.some(f => hides(redactBodyText(f.payload_text)));
+}
+
+/** Whether a session holds less of a message than was sent. */
+function isFrameCut({ payload_text: text, payload_hex: hex, payload_len: size }) {
+  return (text == null ? (hex || '').length / 2 : new TextEncoder().encode(text).length) < size;
+}
+window.isFrameCut = isFrameCut;
+
+function framePayload(frame, raw) {
+  if (frame.payload_text == null && frame.payload_hex == null) return '';
+  if (frame.payload_text == null) {
+    return raw ? frame.payload_hex : 'Binary frame withheld in redacted view, because it cannot be checked for secrets.';
+  }
+  return raw ? frame.payload_text : redactBodyText(frame.payload_text);
+}
+
 /* WebSocket frame timeline — ordered, direction-aware, with opcode + payload. */
-function FramesTab({ s }) {
+function FramesTab({ s, raw }) {
   const frames = s.wsFrames || [];
   const [open, setOpen] = React.useState(() => new Set());
   const toggle = (idx) => setOpen(p => { const n = new Set(p); n.has(idx) ? n.delete(idx) : n.add(idx); return n; });
@@ -663,19 +730,21 @@ function FramesTab({ s }) {
             const op = WS_OPCODES[f.opcode] ?? ('0x' + Number(f.opcode).toString(16));
             const ctrl = f.opcode === 8 || f.opcode === 9 || f.opcode === 10;
             const isOpen = open.has(idx);
-            const hasPayload = f.payload_text != null || f.payload_hex != null;
+            const hasPayload = f.payload_len > 0 && f.opcode !== 8;
             return (
               <div key={idx} className={'grpc-msg ' + (out ? 'sent' : 'recv')}>
                 <div className="grpc-msg-head" onClick={() => hasPayload && toggle(idx)} style={{ cursor: hasPayload ? 'pointer' : 'default' }}>
                   <span className="grpc-dir">{out ? '↑' : '↓'}</span>
                   <span className="grpc-idx">#{idx + 1}</span>
                   <span className={'grpc-flag' + (ctrl ? ' ws-ctrl' : '')}>{op}</span>
-                  <span className="grpc-len">{window.fmtBytes ? window.fmtBytes(f.payload_len) : (f.payload_len + ' B')}</span>
+                  <span className="grpc-len">{fmtBytes(f.payload_len)}</span>
+                  <span className="grpc-len" title={f.timestamp}>+{fmtMs(Math.max(0, Date.parse(f.timestamp) - s.ts))}</span>
                   <span className="grpc-twig">{hasPayload ? (isOpen ? '▾' : '▸') : ''}</span>
                 </div>
                 {isOpen && hasPayload && (
                   <pre className="grpc-fields">
-                    {f.payload_text != null ? f.payload_text : f.payload_hex}
+                    {framePayload(f, raw)}
+                    {isFrameCut(f) && <span className="mute">{`\n… sessions keep only the beginning of a message, and this one has ${fmtBytes(f.payload_len)}`}</span>}
                   </pre>
                 )}
               </div>
@@ -688,10 +757,6 @@ function FramesTab({ s }) {
 }
 
 function CookiesTab({ s, raw }) {
-  const headerValue = (headers, name) => {
-    const entry = Object.entries(headers || {}).find(([k]) => k.toLowerCase() === name);
-    return entry ? String(entry[1]) : '';
-  };
   const splitCookiePair = (value) => {
     const text = String(value || '').trim();
     if (!text) return null;
@@ -705,13 +770,12 @@ function CookiesTab({ s, raw }) {
   };
   const headers = raw ? (s.reqHeadersRaw || s.reqHeaders) : s.reqHeaders;
   const resHeaders = raw ? (s.resHeadersRaw || s.resHeaders) : s.resHeaders;
-  const cookieHeader = headerValue(headers, 'cookie');
-  const rawSetCookie = headerValue(resHeaders, 'set-cookie');
-  const setCookies = rawSetCookie
-    ? (Array.isArray(rawSetCookie) ? rawSetCookie : String(rawSetCookie).split(/,(?=\s*[^;,]+=)/))
-    : [];
-  const redactedCookie = cookieHeader === '••••••';
-  const redactedSetCookie = rawSetCookie === '••••••';
+  // HTTP/2 clients may send one header per cookie.
+  const requestCookies = headerValues(headers, 'cookie');
+  const cookieHeader = requestCookies.join('; ');
+  const setCookies = headerValues(resHeaders, 'set-cookie');
+  const redactedCookie = requestCookies.includes(REDACTED);
+  const redactedSetCookie = setCookies.includes(REDACTED);
   return (
     <>
       <div className="section">
@@ -762,10 +826,51 @@ function CookiesTab({ s, raw }) {
   );
 }
 
-function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCopyRawCurl, onReplay, onOpenInCompose }) {
+/** The formats that do not get a button of their own. */
+function SnippetMenu({ secrets, onCopy }) {
+  const [menu, setMenu] = React.useState(null);
+  const toggle = (event) => {
+    const { left, bottom } = event.currentTarget.getBoundingClientRect();
+    setMenu(menu ? null : {
+      x: left,
+      y: bottom + 4,
+      title: 'Copy request as',
+      items: [
+        { id: 'fetch', icon: 'copy', label: 'Fetch', onSelect: () => onCopy('fetch') },
+        { id: 'python', icon: 'copy', label: 'Python', onSelect: () => onCopy('python') },
+        ...(secrets ? [
+          { id: 'raw-fetch', icon: 'copy', label: 'Raw Fetch, including secrets', separatorBefore: true, onSelect: () => onCopy('fetch', true) },
+          { id: 'raw-python', icon: 'copy', label: 'Raw Python, including secrets', onSelect: () => onCopy('python', true) },
+        ] : []),
+      ],
+    });
+  };
+  return (
+    <>
+      <button
+        className="copy-btn"
+        title="Copy as Fetch or Python"
+        aria-label="Copy as Fetch or Python"
+        aria-haspopup="menu"
+        aria-expanded={!!menu}
+        onMouseDown={event => menu && event.stopPropagation()}
+        onClick={toggle}
+      >
+        <Icon name="chevronDown" size={11} stroke={1.8} />
+      </button>
+      {menu && <window.ContextMenu menu={menu} onClose={() => setMenu(null)} />}
+    </>
+  );
+}
+
+function DetailPanel({ session: s, onClose, onCopyAs, onReplay, onOpenInCompose }) {
   const [tab, setTab] = React.useState('overview');
   const [rawView, setRawView] = React.useState(false);
-  React.useEffect(() => { setTab('overview'); }, [s?.id]);
+  const redactable = React.useMemo(() => !!s && hidesAnything(s), [s]);
+  // Names the view where there are two of them.
+  const view = redactable ? (rawView ? 'raw' : 'redacted') : '';
+  // Showing the secrets of one session is no permission to show those of the next.
+  React.useEffect(() => { setTab('overview'); setRawView(false); }, [s?.id]);
 
   if (!s) {
     return (
@@ -774,16 +879,16 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
           Select a session to inspect headers, body, timing, and decoded payloads.
           <br /><br />
           <span className="mute">
-            Keys: <span className="key">↑↓</span> navigate · <span className="key">⌘F</span> / <span className="key">⌘K</span> search
+            Keys: <span className="key">↑↓</span> navigate · <span className="key">{window.MOD}F</span> / <span className="key">{window.MOD}K</span> search
           </span>
         </div>
       </div>
     );
   }
 
-  // Parse URL for highlighted breakdown
-  let u;
-  try { u = new URL(s.url); } catch { u = new URL(`http://${s.host || 'unknown'}${s.path || '/'}`); }
+  const address = rawView
+    ? { url: s.url, path: s.path, query: s.query }
+    : { url: s.shownUrl, path: s.shownPath, query: s.shownQuery };
 
   const setBodyView = async (nextRaw) => {
     if (nextRaw && !rawView) {
@@ -796,9 +901,9 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
   const wsFrames = s.wsFrames || [];
   const tabs = [
     { key: 'overview',  label: 'Overview' },
-    { key: 'headers',   label: 'Headers',   count: Object.keys(s.reqHeaders || {}).length + Object.keys(s.resHeaders || {}).length },
-    { key: 'request',   label: 'Request',   count: s.reqBody ? 1 : null },
-    { key: 'response',  label: 'Response',  count: s.resBody ? 1 : null },
+    { key: 'headers',   label: 'Headers',   count: [s.reqHeaders, s.resHeaders, s.resTrailers].flatMap(h => headerEntries(h)).length },
+    { key: 'request',   label: 'Request',   count: s.reqBody || s.reqBodyEncoding ? 1 : null },
+    { key: 'response',  label: 'Response',  count: s.resBody || s.resBodyEncoding ? 1 : null },
     { key: 'timing',    label: 'Timing' },
     { key: 'inspector', label: 'Inspector', count: s.inspector ? 1 : null },
     { key: 'cookies',   label: 'Cookies' },
@@ -815,26 +920,27 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
           <span className="cell-method" data-m={s.method} style={{ fontSize: 12, padding: '3px 7px', border: '1px solid currentColor', borderRadius: 4 }}>
             {s.method}
           </span>
-          <span className="cell-status" data-c={statusBucket(s.status)} style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
-            {s.paused ? 'PAUSED' : s.pending ? '···' : (s.status || '—')} {STATUS_TEXT[s.status] && <span className="dim">{STATUS_TEXT[s.status]}</span>}
+          <span className="cell-status" data-c={statusTone(s)} title={s.grpcFailure && shownGrpcFailure(s, rawView)} style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
+            {s.paused ? 'PAUSED' : s.pending ? '···' : (s.status || '—')} {statusText(s) && <span className="dim">{statusText(s)}</span>}
           </span>
-          <span className="url" title={s.url}>
-            <span className="scheme">{u.protocol}//</span>
-            <span className="host">{u.host}</span>
-            <span className="path">{u.pathname}</span>
-            {u.search && <span className="query">{u.search}</span>}
+          <span className="url" title={address.url}>
+            <span className="scheme">{s.scheme}://</span>
+            <span className="host">{s.host}</span>
+            <span className="path">{address.path}</span>
+            {address.query && <span className="query">{address.query}</span>}
           </span>
           <div className="actions">
             {s.commandLabel && (
-              <button className="copy-btn" onClick={() => onCopyCurl?.(s)} title={`Copy as ${s.commandLabel}`}>
+              <button className="copy-btn" onClick={() => onCopyAs?.(s)} title={`Copy as ${s.commandLabel}`}>
                 <Icon name="copy" size={11} stroke={1.8} /> {s.commandLabel}
               </button>
             )}
-            {s.rawCommandLabel && (
-              <button className="copy-btn" onClick={() => onCopyRawCurl?.(s)} title={`Copy ${s.rawCommandLabel} with unredacted local data`}>
+            {redactable && s.rawCommandLabel && (
+              <button className="copy-btn" onClick={() => onCopyAs?.(s, 'command', true)} title={`Copy ${s.rawCommandLabel} with unredacted local data`}>
                 {s.rawCommandLabel}
               </button>
             )}
+            {s.commandLabel === 'cURL' && s.appBucket !== 'grpc' && <SnippetMenu secrets={redactable} onCopy={(format, raw) => onCopyAs?.(s, format, raw)} />}
             {s.canReplay !== false && (
               <button className="copy-btn" onClick={() => onReplay?.(s)} title="Replay this request">
                 <Icon name="replay" size={11} stroke={1.8} /> Replay
@@ -845,7 +951,7 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
                 <Icon name="open" size={11} stroke={1.8} />
               </button>
             )}
-            <button className="icon-btn" onClick={onClose} title="Close panel" aria-label="Close detail panel" style={{ marginLeft: 2 }}>
+            <button className="icon-btn" onClick={onClose} title="Close panel" aria-label="Close detail panel" style={{ marginLeft: 'auto' }}>
               <Icon name="x" size={14} stroke={1.6} />
             </button>
           </div>
@@ -855,9 +961,9 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
           <div className="item"><span className="k">APP</span><span className="v">{s.appProtocol || s.proto}</span></div>
           <div className="item"><span className="k">WIRE</span><span className="v">{s.wireProtocol || '—'}</span></div>
           <div className="item"><span className="k">SOURCE</span><span className="v">{s.sourceLabel || 'Proxy'}</span></div>
-          <div className="item"><span className="k">REMOTE</span><span className="v">{s.remote}</span></div>
+          {s.remote && <div className="item"><span className="k">CLIENT</span><span className="v">{s.remote}</span></div>}
           <div className="item"><span className="k">STARTED</span><span className="v">{fmtTime(s.ts)}</span></div>
-          <div className="item"><span className="k">TOTAL</span><span className="v">{(s.paused || s.pending) ? '—' : fmtMs(s.total)}</span></div>
+          <div className="item"><span className="k">TOTAL</span><span className="v">{s.unfinished ? '—' : fmtMs(s.total)}</span></div>
         </div>
         <div className="detail-tabs">
           {tabs.map(t => (
@@ -866,15 +972,16 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
               {t.count != null && t.count > 0 && <span className="count">{t.count}</span>}
             </button>
           ))}
-          <div className="spacer" />
-          <div className="segctl" style={{ marginLeft: 8 }}>
-            <button className={!rawView ? 'on' : ''} onClick={() => setBodyView(false)}>Redacted</button>
-            <button className={rawView ? 'on' : ''} onClick={() => setBodyView(true)}>Raw</button>
-          </div>
+          {redactable && (
+            <div className="segctl" style={{ marginLeft: 'auto' }}>
+              <button className={!rawView ? 'on' : ''} onClick={() => setBodyView(false)}>Redacted</button>
+              <button className={rawView ? 'on' : ''} onClick={() => setBodyView(true)}>Raw</button>
+            </div>
+          )}
         </div>
       </div>
 
-      {(s.paused || s.pending) && (
+      {s.unfinished && (
         <div className="paused-banner">
           <Icon name={s.paused ? 'pauseRail' : 'clock'} size={16} stroke={1.6} />
           <div>
@@ -882,20 +989,22 @@ function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyCurl, onCop
             <div className="mute" style={{ fontSize: 11 }}>
               {s.paused
                 ? (s.note || 'Use the Breakpoints panel to resume or abort this request.')
-                : 'Waiting for response — details will appear when the request completes.'}
+                : s.pending
+                  ? 'Waiting for response — details will appear when the request completes.'
+                  : 'The reply is still arriving. This is what oproxy has of it so far.'}
             </div>
           </div>
         </div>
       )}
 
       <div className="detail-body">
-        {tab === 'overview'  && <OverviewTab s={s} />}
-        {tab === 'headers'   && <HeadersTab s={s} raw={rawView} />}
-        {tab === 'request'   && <RequestTab s={s} raw={rawView} />}
-        {tab === 'response'  && <ResponseTab s={s} raw={rawView} />}
+        {tab === 'overview'  && <OverviewTab s={s} raw={rawView} />}
+        {tab === 'headers'   && <HeadersTab s={s} raw={rawView} view={view} />}
+        {tab === 'request'   && <RequestTab s={s} raw={rawView} view={view} />}
+        {tab === 'response'  && <ResponseTab s={s} raw={rawView} view={view} />}
         {tab === 'timing'    && <TimingTab s={s} />}
-        {tab === 'inspector' && <InspectorTab s={s} />}
-        {tab === 'frames'    && <FramesTab s={s} />}
+        {tab === 'inspector' && <InspectorTab s={s} raw={rawView} />}
+        {tab === 'frames'    && <FramesTab s={s} raw={rawView} />}
         {tab === 'cookies'   && <CookiesTab s={s} raw={rawView} />}
       </div>
     </div>

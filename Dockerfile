@@ -2,14 +2,14 @@
 FROM node:22-bookworm-slim AS ui-builder
 
 WORKDIR /ui
-COPY src/design/package.json src/design/yarn.lock src/design/.yarnrc.yml ./
-RUN corepack enable && yarn install --immutable
+COPY src/design/package.json src/design/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY src/design ./
-RUN yarn build
+RUN npm run build
 
 # ── Build stage ────────────────────────────────────────────────────────────────
-# edition 2024 requires Rust 1.85+
-FROM rust:1.95-slim AS builder
+# Keep in step with rust-toolchain.toml.
+FROM rust:1.98-slim AS builder
 
 WORKDIR /build
 
@@ -67,7 +67,7 @@ RUN groupadd --system oproxy && \
 VOLUME ["/app/certs", "/app/storage"]
 
 # Default ports - override with OPROXY_PORT / config if needed.
-EXPOSE 8080 1080
+EXPOSE 8080 1080 8443/udp
 
 # OPROXY_CONFIG   - path to the YAML config file
 # OPROXY_PORT     - port override (takes precedence over the config file)

@@ -1,0 +1,7 @@
+# `make mutants` breaks changed code in small ways, and lists what no test notices.
+
+additional_cargo_args = ["--all-features"]
+# The copy needs the built UI, which git ignores.
+gitignore = false
+# An alias with one parameter, which cargo-mutants takes for a collection.
+exclude_re = ["with CertResult::"]

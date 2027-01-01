@@ -8,26 +8,60 @@ use crate::middleware::plugins::rules::RewriteRuleSet;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::AsyncWriteExt;
+
+/// Every file oproxy keeps its own settings in, inside the storage directory.
+const SETTINGS_FILES: [&str; 13] = [
+    "access_rules.json",
+    "breakpoints.json",
+    "capture_filter.json",
+    "dns_overrides.json",
+    "hot_config.json",
+    "lua_scripts.json",
+    "map_local_rules.json",
+    "map_remote_rules.json",
+    "mock_rules.json",
+    "rule_sets.json",
+    "throttle.json",
+    "upstream_proxy.json",
+    "webhooks.json",
+];
+
+/// Whether a file name belongs to oproxy's settings, on any file system.
+pub(crate) fn is_settings_file(name: &str) -> bool {
+    SETTINGS_FILES
+        .iter()
+        .any(|settings| settings.eq_ignore_ascii_case(name))
+}
 
 fn to_io_error(error: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-/// Per-process monotonic counter used to generate unique tmp file names.
-/// Prevents concurrent saves to the same target file from racing on a shared
-/// `.tmp` suffix (which would let one write silently overwrite another in flight).
-static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// How the names of unfinished files start. A crash may leave one behind.
+pub(crate) const TEMPORARY: &str = ".oproxy-unfinished-";
 
-async fn write_atomic(path: &Path, contents: String) -> io::Result<()> {
-    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    // Use a sequence-stamped hidden tmp file in the same directory so the
-    // final rename is always on the same filesystem (no cross-device move).
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp_name = format!(".{file_name}.{seq}.tmp");
-    let tmp = path.with_file_name(tmp_name);
-    tokio::fs::write(&tmp, &contents).await?;
-    tokio::fs::rename(&tmp, path).await
+/// Writes a file that only the user of oproxy can read, as settings, sessions and
+/// fixtures may hold secrets.
+pub(crate) async fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    // In the same folder, as files cannot be renamed across file systems.
+    let temporary = path.with_file_name(format!("{TEMPORARY}{}", uuid::Uuid::new_v4()));
+    let written = async {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary).await?;
+        file.write_all(contents.as_ref()).await?;
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&temporary, path).await
+    }
+    .await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    written
 }
 
 async fn write_pretty<T: serde::Serialize>(path: &Path, value: &T) -> io::Result<()> {
@@ -43,6 +77,7 @@ fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path, file_name: &
 }
 
 async fn save_json<T: serde::Serialize>(path: &Path, file_name: &str, value: &T) -> io::Result<()> {
+    debug_assert!(is_settings_file(file_name), "add it to SETTINGS_FILES");
     write_pretty(&path.join(file_name), value).await
 }
 
@@ -66,9 +101,9 @@ pub fn load_dns_overrides(path: &Path) -> crate::middleware::plugins::dns_overri
     // Support backward-compat: old files stored plain strings, new files store DnsEntry objects.
     let raw: HashMap<String, crate::middleware::plugins::dns_override::DnsValue> =
         load_json(path, "dns_overrides.json");
-    raw.into_iter()
-        .map(|(host, v)| (host, v.into_entry()))
-        .collect()
+    crate::middleware::plugins::dns_override::by_host(
+        raw.into_iter().map(|(host, v)| (host, v.into_entry())),
+    )
 }
 
 pub async fn save_dns_overrides(
@@ -86,9 +121,12 @@ pub async fn save_breakpoints(path: &Path, rules: &[BreakpointRule]) -> io::Resu
     save_json(path, "breakpoints.json", &rules).await
 }
 
+/// Settings that were changed while oproxy ran. They win over the config file.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
 pub struct HotConfig {
     pub max_body_bytes: Option<usize>,
+    pub allow_private_admin_egress: Option<bool>,
 }
 
 pub fn load_hot_config(path: &Path) -> HotConfig {
@@ -239,6 +277,37 @@ mod tests {
         cleanup(&dir);
     }
 
+    #[tokio::test]
+    async fn saving_leaves_nothing_else_behind() {
+        let dir = tmp("unfinished");
+        // File systems take no more than 255 bytes, so nothing can be added to it.
+        let longest = "a".repeat(255);
+        write_atomic(&dir.join(&longest), "1").await.unwrap();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        write_atomic(&dir.join("folder"), "1").await.unwrap_err();
+        let files = std::fs::read_dir(&dir).unwrap();
+        let mut names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, [&*longest, "folder"]);
+        cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("private");
+        let path = dir.join("webhooks.json");
+        // As older versions wrote it.
+        std::fs::write(&path, "[]").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+        write_atomic(&path, "[1]").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1]");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        cleanup(&dir);
+    }
+
     #[test]
     fn rule_sets_missing_file_returns_empty() {
         let dir = tmp("rule_sets_missing");
@@ -374,6 +443,7 @@ mod tests {
             ],
             enabled: true,
             secret: None,
+            last_delivery: None,
         }];
         save_webhooks(&dir, &hooks).await.unwrap();
 
@@ -394,6 +464,7 @@ mod tests {
         let dir = tmp("hot_rt");
         let cfg = HotConfig {
             max_body_bytes: Some(4096),
+            ..Default::default()
         };
         save_hot_config(&dir, &cfg).await.unwrap();
         let loaded = load_hot_config(&dir);
@@ -404,9 +475,7 @@ mod tests {
     #[tokio::test]
     async fn hot_config_roundtrip_none_value() {
         let dir = tmp("hot_none");
-        let cfg = HotConfig {
-            max_body_bytes: None,
-        };
+        let cfg = HotConfig::default();
         save_hot_config(&dir, &cfg).await.unwrap();
         let loaded = load_hot_config(&dir);
         assert_eq!(loaded.max_body_bytes, None);

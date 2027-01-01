@@ -15,17 +15,14 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: '22'
-          cache: yarn
-          cache-dependency-path: |
-            src/design/yarn.lock
-            tests/browser/yarn.lock
+          cache: npm
+          cache-dependency-path: tests/browser/package-lock.json
 
       - name: Install browser test dependencies
         working-directory: tests/browser
         run: |
-          corepack enable
-          yarn install --frozen-lockfile
-          yarn playwright install --with-deps chromium
+          npm ci
+          npx playwright install --with-deps chromium
 
       - name: Build and smoke Docker image
         run: |
@@ -63,7 +60,7 @@ jobs:
           docker exec oproxy-release-smoke sh -lc 'du -sh /app/storage /app/certs'
           pushd tests/browser
           OPROXY_BASE_URL=http://127.0.0.1:18081 OPROXY_SKIP_GLOBAL_SETUP=1 \
-            yarn test \
+            npm test -- \
               specs/00-beta-smoke.spec.js \
               specs/10-ssl.spec.js
           popd

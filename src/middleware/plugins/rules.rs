@@ -8,15 +8,17 @@
 //! in Vec order. If a `Block` or `Redirect` action fires it short-circuits the
 //! rest of the chain for that request.
 
+use crate::core::forward::BodyHint;
 use crate::middleware::matcher::{Location, MatchTarget};
 use crate::middleware::{
-    InterceptedResponse, Middleware, MiddlewareAction, RequestContext, ResponseContext,
-    append_header, path_of, remove_header, remove_query_param, set_header, set_query_param,
-    split_path_query,
+    HeaderMap, InterceptedResponse, Middleware, MiddlewareAction, RequestContext, ResponseContext,
+    append_header, header_value, hint_for_rules, path_of, remove_header, remove_query_param,
+    set_header, set_query_param, split_origin,
 };
 use crate::session::{FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent};
 use async_trait::async_trait;
 use bytes::Bytes;
+use encoding_rs::{Encoding, UTF_8};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -29,6 +31,7 @@ use uuid::Uuid;
 pub struct CompiledPattern {
     pub pattern: String,
     regex: OnceLock<Option<Arc<Regex>>>,
+    bytes_regex: OnceLock<Option<Arc<regex::bytes::Regex>>>,
 }
 
 impl CompiledPattern {
@@ -36,7 +39,34 @@ impl CompiledPattern {
         Self {
             pattern: pattern.into(),
             regex: OnceLock::new(),
+            bytes_regex: OnceLock::new(),
         }
+    }
+
+    /// Replaces matches in a body and leaves every other byte alone, text or
+    /// not. Returns `None` when nothing changed.
+    fn replace_in_body(
+        &self,
+        body: &Bytes,
+        headers: &HeaderMap,
+        replacement: &str,
+    ) -> Option<Bytes> {
+        // Some bytes have no text that leads back to them, and some patterns are for
+        // bytes alone.
+        if let Some(charset) = legacy_charset(headers)
+            && let Some(regex) = self.regex()
+            && let Some(text) = charset.decode_without_bom_handling_and_without_replacement(body)
+            && charset.encode(&text).0 == body.as_ref()
+        {
+            let replaced = regex.replace_all(&text, replacement);
+            return (replaced != text).then(|| charset.encode(&replaced).0.into_owned().into());
+        }
+        let regex = self
+            .bytes_regex
+            .get_or_init(|| regex::bytes::Regex::new(&self.pattern).ok().map(Arc::new))
+            .as_deref()?;
+        let replaced = regex.replace_all(body, replacement.as_bytes());
+        (replaced != body.as_ref()).then(|| Bytes::from(replaced.into_owned()))
     }
 
     pub fn regex(&self) -> Option<&Regex> {
@@ -44,6 +74,18 @@ impl CompiledPattern {
             .get_or_init(|| Regex::new(&self.pattern).ok().map(Arc::new))
             .as_deref()
     }
+}
+
+/// The charset of a text, unless it is UTF-8 like patterns and replacements.
+fn legacy_charset(headers: &HeaderMap) -> Option<&'static Encoding> {
+    let content_type = header_value(headers, "content-type")?;
+    let mut parameters = content_type
+        .split(';')
+        .filter_map(|part| part.split_once('='));
+    let (_, label) = parameters.find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))?;
+    let charset = Encoding::for_label(label.trim().trim_matches('"').as_bytes())?;
+    // Text in UTF-16 cannot be encoded again, and is rare.
+    (charset != UTF_8 && charset.output_encoding() == charset).then_some(charset)
 }
 
 impl Clone for CompiledPattern {
@@ -174,6 +216,14 @@ pub type SharedRuleSets = Arc<RwLock<Vec<RewriteRuleSet>>>;
 
 // ── Middleware ────────────────────────────────────────────────────────────────
 
+impl RewriteRuleSet {
+    fn changes_body(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|action| matches!(action, RewriteAction::ReplaceBody { .. }))
+    }
+}
+
 pub struct UnifiedRewriteMiddleware {
     pub rules: SharedRuleSets,
 }
@@ -192,22 +242,39 @@ impl Middleware for UnifiedRewriteMiddleware {
         "UnifiedRewriteMiddleware"
     }
 
-    async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
-        let rules = self.rules.read().await;
-        let target = MatchTarget::from_request(ctx);
-        for rule in rules.iter().filter(|r| r.enabled) {
-            if !matches!(rule.applies_to, AppliesTo::Response) && rule.location.matches(&target) {
-                ctx.push_flow(RequestFlowEvent::RuleMatched {
-                    rule_kind: FlowRuleKind::Rewrite,
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                });
-                if let Some(action) = apply_request_actions(rule, ctx) {
-                    return action;
-                }
-            }
+    fn body_hint(&self, head: &RequestContext) -> BodyHint {
+        // They are being edited right now, so assume that one applies.
+        let Ok(rules) = self.rules.try_read() else {
+            return BodyHint::FullBody;
+        };
+        let enabled = rules.iter().filter(|rule| rule.enabled);
+        hint_for_rules(
+            head,
+            enabled.map(|rule| {
+                let changes_request = rule.applies_to != AppliesTo::Response;
+                (&rule.location, changes_request && rule.changes_body())
+            }),
+        )
+    }
+
+    fn preview(&self, head: &mut RequestContext) {
+        if let Ok(rules) = self.rules.try_read() {
+            apply_to_request(&rules, head);
         }
-        MiddlewareAction::Continue
+    }
+
+    async fn wants_response_body(&self, head: &ResponseContext) -> bool {
+        let target = MatchTarget::from_response(head);
+        self.rules.read().await.iter().any(|rule| {
+            rule.enabled
+                && rule.applies_to != AppliesTo::Request
+                && rule.changes_body()
+                && rule.location.matches(&target)
+        })
+    }
+
+    async fn on_request(&self, ctx: &mut RequestContext) -> MiddlewareAction {
+        apply_to_request(&self.rules.read().await, ctx)
     }
 
     async fn on_response(&self, ctx: &mut ResponseContext) -> MiddlewareAction {
@@ -228,6 +295,23 @@ impl Middleware for UnifiedRewriteMiddleware {
 }
 
 // ── Request action application ────────────────────────────────────────────────
+
+fn apply_to_request(rules: &[RewriteRuleSet], ctx: &mut RequestContext) -> MiddlewareAction {
+    let target = MatchTarget::from_request(ctx);
+    for rule in rules.iter().filter(|r| r.enabled) {
+        if !matches!(rule.applies_to, AppliesTo::Response) && rule.location.matches(&target) {
+            ctx.push_flow(RequestFlowEvent::RuleMatched {
+                rule_kind: FlowRuleKind::Rewrite,
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+            });
+            if let Some(action) = apply_request_actions(rule, ctx) {
+                return action;
+            }
+        }
+    }
+    MiddlewareAction::Continue
+}
 
 /// Apply all actions in a rule to the request context.
 /// Returns `Some(StopAndReturn)` if a short-circuit action fires; otherwise `None`.
@@ -264,10 +348,7 @@ fn apply_request_actions(
                 summaries.push(format!("query parameter '{name}' removed"));
             }
             RewriteAction::SetHost { value } => {
-                ctx.host = value.clone();
-                set_header(&mut ctx.headers, "host", value.clone());
-                // Clear any existing destination so the engine re-resolves from new host.
-                ctx.destination = None;
+                ctx.set_host(value);
                 ctx.rewritten = true;
                 summaries.push("host changed".to_string());
             }
@@ -276,15 +357,10 @@ fn apply_request_actions(
                 replacement,
             } => {
                 if let Some(re) = pattern.regex() {
-                    let (_, query) = split_path_query(&ctx.uri);
-                    let new_path = re
-                        .replace_all(path_of(&ctx.uri), replacement.as_str())
-                        .to_string();
-                    ctx.uri = if query.is_empty() {
-                        new_path
-                    } else {
-                        format!("{new_path}?{query}")
-                    };
+                    let (origin, target) = split_origin(&ctx.uri);
+                    let query = target.find('?').map_or("", |start| &target[start..]);
+                    let path = re.replace_all(path_of(&ctx.uri), replacement.as_str());
+                    ctx.uri = format!("{origin}{path}{query}");
                     ctx.rewritten = true;
                     summaries.push("path changed".to_string());
                 }
@@ -293,15 +369,14 @@ fn apply_request_actions(
                 pattern,
                 replacement,
             } => {
-                if let Some(re) = pattern.regex() {
-                    let text = ctx.body_text().into_owned();
-                    let new_body = re.replace_all(&text, replacement.as_str()).to_string();
-                    if new_body != text {
-                        ctx.set_body_text(new_body);
-                        remove_header(&mut ctx.headers, "content-length");
-                        ctx.rewritten = true;
-                        summaries.push("request body changed".to_string());
-                    }
+                if ctx.shows_body()
+                    && let Some(new_body) =
+                        pattern.replace_in_body(&ctx.body, &ctx.headers, replacement)
+                {
+                    ctx.body = new_body;
+                    remove_header(&mut ctx.headers, "content-length");
+                    ctx.rewritten = true;
+                    summaries.push("request body changed".to_string());
                 }
             }
             RewriteAction::Redirect { status, location } => {
@@ -312,7 +387,7 @@ fn apply_request_actions(
                     headers,
                     body: Bytes::new(),
                     tags: vec!["rewrite".to_string()],
-                    served_mock: None,
+                    ..Default::default()
                 });
                 ctx.push_flow(RequestFlowEvent::ShortCircuited {
                     reason: FlowShortCircuitReason::RewriteRedirect,
@@ -328,7 +403,7 @@ fn apply_request_actions(
                     headers: crate::middleware::HeaderMap::new(),
                     body: Bytes::new(),
                     tags: vec!["rewrite".to_string()],
-                    served_mock: None,
+                    ..Default::default()
                 });
                 ctx.push_flow(RequestFlowEvent::ShortCircuited {
                     reason: FlowShortCircuitReason::RewriteBlock,
@@ -392,15 +467,14 @@ fn apply_response_actions(rule: &RewriteRuleSet, ctx: &mut ResponseContext) {
                 pattern,
                 replacement,
             } => {
-                if let Some(re) = pattern.regex() {
-                    let text = ctx.body_text().into_owned();
-                    let new_body = re.replace_all(&text, replacement.as_str()).to_string();
-                    if new_body != text {
-                        ctx.set_body_text(new_body);
-                        remove_header(&mut ctx.headers, "content-length");
-                        push_tag_once(&mut ctx.tags, "rewrite");
-                        summaries.push("response body changed".to_string());
-                    }
+                if ctx.shows_body()
+                    && let Some(new_body) =
+                        pattern.replace_in_body(&ctx.body, &ctx.headers, replacement)
+                {
+                    ctx.body = new_body;
+                    remove_header(&mut ctx.headers, "content-length");
+                    push_tag_once(&mut ctx.tags, "rewrite");
+                    summaries.push("response body changed".to_string());
                 }
             }
             // Request-only actions are silently skipped on response.
@@ -661,6 +735,56 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn query_edits_leave_other_parameters_as_written() {
+        let uri = "http://h/x?empty=&flag&u=http://a/b&page=1";
+        assert_eq!(
+            set_query_param(uri, "page", "2"),
+            "http://h/x?empty=&flag&u=http://a/b&page=2"
+        );
+        assert_eq!(
+            remove_query_param(uri, "page"),
+            "http://h/x?empty=&flag&u=http://a/b"
+        );
+        assert_eq!(set_query_param("http://h", "a", "1"), "http://h?a=1");
+        assert_eq!(remove_query_param("/x?a=1", "a"), "/x");
+        assert_eq!(set_query_param("/x", "q", "a&b=c d"), "/x?q=a%26b%3Dc%20d");
+        assert_eq!(set_query_param("/x", "q", "a%26b"), "/x?q=a%26b");
+        assert_eq!(set_query_param("/x?a%5B%5D=1", "a[]", "2"), "/x?a[]=2");
+    }
+
+    #[test]
+    fn replacements_use_the_charset_of_the_text() {
+        let pattern = CompiledPattern::new("ü");
+        let replace = |mime: &str, body: &'static [u8]| {
+            let headers = [("content-type".to_string(), mime.to_string())];
+            pattern.replace_in_body(&body.into(), &headers.into_iter().collect(), "é")
+        };
+        let latin1 = replace("text/html; charset=ISO-8859-1", b"gr\xfcn").unwrap();
+        assert_eq!(latin1.as_ref(), b"gr\xe9n");
+        let utf8 = replace("text/html", "grün".as_bytes()).unwrap();
+        assert_eq!(utf8, "grén");
+        assert_eq!(replace("text/html; charset=latin1", b"green"), None);
+
+        // These bytes have no text that leads back to them, so they stay.
+        let shift_jis = [(
+            "content-type".to_string(),
+            "text/html; charset=shift_jis".to_string(),
+        )];
+        let body = Bytes::from_static(b"\xf0\x40 \x87\x90 cat");
+        let replaced = CompiledPattern::new("cat").replace_in_body(
+            &body,
+            &shift_jis.clone().into_iter().collect(),
+            "dog",
+        );
+        assert_eq!(replaced.unwrap().as_ref(), b"\xf0\x40 \x87\x90 dog");
+        let byte = CompiledPattern::new(r"(?-u:\x82)");
+        let body = Bytes::from_static(b"\x82\xa0");
+        let replaced = byte.replace_in_body(&body, &shift_jis.into_iter().collect(), "!");
+        assert_eq!(replaced.unwrap().as_ref(), b"!\xa0");
+        assert_eq!(replace("image/png", b"gr\xfcn"), None);
+    }
+
     // ── ReplaceBody ────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -678,6 +802,22 @@ mod tests {
         mw.on_request(&mut ctx).await;
         assert_eq!(ctx.body_text(), "my REDACTED data");
         assert!(!ctx.headers.contains_key("content-length"));
+    }
+
+    #[tokio::test]
+    async fn replace_body_leaves_the_other_bytes_alone() {
+        let mw = UnifiedRewriteMiddleware::new(vec![rule_set(
+            Location::default(),
+            AppliesTo::Request,
+            vec![RewriteAction::ReplaceBody {
+                pattern: "old".into(),
+                replacement: "new".into(),
+            }],
+        )]);
+        let mut ctx = req("POST", "h", "/", "");
+        ctx.body = Bytes::from_static(b"\x00\xff\xfeold\x80\r\n\x00");
+        mw.on_request(&mut ctx).await;
+        assert_eq!(&ctx.body[..], b"\x00\xff\xfenew\x80\r\n\x00");
     }
 
     // ── Request rewrite tagging ───────────────────────────────────────────
@@ -1001,5 +1141,58 @@ mod tests {
         assert_eq!(remove_query_param("/p?a=1&b=2&c=3", "b"), "/p?a=1&c=3");
         assert_eq!(remove_query_param("/p?only=1", "only"), "/p");
         assert_eq!(remove_query_param("/p", "x"), "/p");
+    }
+
+    #[test]
+    fn replacing_in_a_binary_body_changes_only_the_match() {
+        let body = Bytes::from_static(&[0x89, b'P', b'N', b'G', 0xff]);
+        let pattern = CompiledPattern::new("PNG");
+        let replaced = pattern
+            .replace_in_body(&body, &HeaderMap::new(), "GIF")
+            .unwrap();
+        assert_eq!(&replaced[..], &[0x89, b'G', b'I', b'F', 0xff]);
+        assert!(
+            pattern
+                .replace_in_body(&replaced, &HeaderMap::new(), "GIF")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn grpc_calls_wait_for_their_body_only_if_a_rule_changes_it() {
+        use crate::core::forward::BodyHint;
+        let mut call = RequestContext {
+            uri: "/echo.Echo/Chat".into(),
+            ..Default::default()
+        };
+        call.headers.insert("content-type", "application/grpc");
+        let hint = |action, path: &str, enabled| {
+            let rule = RewriteRuleSet {
+                id: "r".into(),
+                name: "r".into(),
+                enabled,
+                location: Location {
+                    path: Some(path.into()),
+                    ..Default::default()
+                },
+                applies_to: AppliesTo::Both,
+                actions: vec![action],
+            };
+            UnifiedRewriteMiddleware::new(vec![rule]).body_hint(&call)
+        };
+        let replace = || RewriteAction::ReplaceBody {
+            pattern: CompiledPattern::new("a"),
+            replacement: "b".into(),
+        };
+        let header = RewriteAction::RemoveHeader { name: "x".into() };
+
+        assert_eq!(hint(replace(), "/echo*", true), BodyHint::FullBody);
+        for streamed in [
+            hint(replace(), "/echo*", false),
+            hint(replace(), "/other", true),
+            hint(header, "/echo*", true),
+        ] {
+            assert!(matches!(streamed, BodyHint::StreamingInspect { .. }));
+        }
     }
 }

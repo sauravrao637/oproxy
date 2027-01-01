@@ -1,6 +1,6 @@
 # oproxy — Architecture
 
-_Reflects oproxy v0.1.10._
+_Reflects oproxy v0.1.12._
 
 ---
 
@@ -8,7 +8,7 @@ _Reflects oproxy v0.1.10._
 
 oproxy is a programmable HTTP/HTTPS proxy. Its design follows a strict separation between three concerns:
 
-1. **Runtime/transport** — assemble services, accept connections, handle CONNECT/SOCKS5/WebSocket tunnels, forward bytes (`runtime/`, `transport/`, `engine.rs`)
+1. **Runtime/transport** — assemble services, accept connections, handle CONNECT/SOCKS5/WebSocket tunnels, forward bytes (`runtime/`, `transport/`, `core/engine/`)
 2. **Traffic manipulation** — inspect, rewrite, throttle, pause (`middleware/`)
 3. **Control plane** — management UI, REST API, persistence (`control_plane.rs`, `control_plane/`, `api/`, `storage.rs`)
 
@@ -43,7 +43,20 @@ src/
 │   └── metrics.rs
 │
 ├── core/
-│   └── engine.rs     — ProxyEngine: HTTP request lifecycle and reqwest forwarding
+│   ├── decompression.rs — decoded bodies for rules and people, original ones for clients
+│   └── engine/       — ProxyEngine: the way of a request, one module per step
+│       ├── mod.rs        — the whole way at a glance
+│       ├── in_flight.rs  — InFlight, the exchange that moves through the steps
+│       ├── receive.rs    — reads a client's request
+│       ├── rules.rs      — runs the middleware chain, answers for rules
+│       ├── target.rs     — picks the server and how to reach it
+│       ├── send.rs       — sends the request, explains failures
+│       ├── reply.rs      — holds or relays the server's reply
+│       ├── recording.rs  — completes sessions, also when a client hangs up
+│       ├── socks5_sessions.rs — sessions of SOCKS5 tunnels
+│       ├── clients.rs    — reqwest clients, with and without DNS overrides
+│       ├── upstream_body.rs — reply bodies and trailers
+│       └── wire.rs       — header and URL rules of HTTP
 │
 ├── transport/
 │   ├── connect.rs    — HTTP CONNECT tunnel recording, DNS override, upstream dial
@@ -95,28 +108,26 @@ proxy_dispatch_layer (axum middleware)                               yes      no
   ▼
 ProxyEngine::handle_request()
   │
-  ├─ 1. Buffer request body (up to max_body_bytes)
-  ├─ 2. Build RequestContext {method, uri, headers, body, host}
-  ├─ 3. Run Request Middleware Chain ──────────────────────────────────────────┐
-  │       RoutingMiddleware        sets RequestContext.destination             │
-  │       ThrottlingMiddleware     injects artificial latency                  │
-  │       RewriteMiddleware        regex rewrite on headers/body               │
-  │       BreakpointMiddleware     may Pause (blocks until UI resolves)        │
-  │       InspectionMiddleware     opens session entry, sets session_id        │
-  │       ModificationMiddleware   static header mutations                     │
-  │                                                                            │
-  │  MiddlewareAction::StopAndReturn → 403                                     │
-  │  MiddlewareAction::Pause         → 202 (client waits)                      │
-  │  MiddlewareAction::Continue      → forward ──────────────────────────────┘ │
-  │                                                                            │
-  ├─ 4. Strip client-supplied internal headers and accept-encoding             │
-  ├─ 5. Resolve target URL (route table or Host header passthrough)            │
-  ├─ 6. Forward via reqwest (timeout from config, separate no-timeout client   │
-  │       for SSE/event-stream responses)                                      │
-  ├─ 7. Decompress gzip/deflate if upstream ignored stripped Accept-Encoding   │
-  ├─ 8. Run Response Middleware Chain (same plugins, reverse order)            │
-  └─ 9. Return response to client
+  ├─ 1. receive_request        read the head, and the body if a rule needs it
+  ├─ 2. apply_request_rules    request middleware in insertion order; may answer itself
+  ├─ 3. prepare_upstream       pick the server, apply DNS overrides, strip headers
+  ├─ 4. send                   forward with reqwest
+  ├─ 5. choose_delivery        hold the reply, or pass it on as it arrives
+  ├─ 6. receive_whole / relay  response middleware in reverse order
+  └─ 7. record_reply           complete the session
 ```
+
+A step that ends the exchange early returns `Ended`: a rule answered, or the server could not
+be reached. Compose and replay take the same steps, from `control_plane/forward.rs`.
+
+Bodies travel in one of two ways, the same in both directions (`passing_body.rs`):
+
+- **As they arrive**, while observers keep a copy of up to `max_body_bytes` for the session.
+- **Held** until complete, if a rule needs the body and it fits `max_body_bytes`.
+  `Middleware::body_hint` and `wants_response_body` ask for this.
+
+Compressed bodies are decoded for rules and for sessions. Unless something changed the reply,
+the client gets the bytes that the server sent.
 
 ---
 
@@ -226,8 +237,10 @@ CONNECT handling requires access to the raw TCP socket via `hyper::upgrade::on`.
 |---|---|
 | WebSocket proxying | **Implemented** — plain `ws://` proxied via TCP tunnel in `transport::websocket::handle_websocket()`; `wss://` works via CONNECT tunnel |
 | Brotli decompression | **Implemented** — `Content-Encoding: br` decoded using `brotli` crate alongside gzip/deflate |
-| Non-SSE response streaming | **Implemented** — responses with `Content-Length > 512 KB` use streaming path; smaller responses still buffered |
-| Binary body in middleware | Partial — original bytes forward intact when no middleware modifies the body; if a rewrite rule edits the body, it is lossy-decoded then re-encoded as UTF-8, corrupting non-text payloads. See "Binary body forwarding" above; no regression test covers the corrupting path yet |
+| Body streaming | **Implemented** — bodies pass as they arrive in both directions, unless a rule needs the whole body |
+| Exact pass-through | Partial — [docs/transparency.md](docs/transparency.md) lists what still differs. `tests/test_transparency.rs` holds everything else |
+| Plain HTTP inside CONNECT | **Implemented** — read like any other request while MITM is on, and passed on unread while it is off. Node.js `fetch` sends `http://` URLs this way when it uses a proxy |
+| Binary body in middleware | **Implemented** — rewrite rules and Lua scripts work on the bytes, so the rest of a binary body stays as it is |
 | Async file I/O | **Implemented** — `save_to_file` / `load_from_file` use `tokio::fs` |
 | Session pagination | **Implemented** — `GET /api/sessions?limit=N&offset=M&since=<timestamp>` |
 | HTTPS listener | **Implemented** — `https_port` config field (or `OPROXY_HTTPS_PORT` env var); when set, a second TLS listener accepts HTTPS proxy connections; client must trust the CA |
@@ -236,6 +249,6 @@ CONNECT handling requires access to the raw TCP socket via `hyper::upgrade::on`.
 | Metrics endpoint | **Implemented** — `GET /admin/metrics` returns aggregate latency/size stats |
 | SSE polling | **Implemented** — `GET /api/sessions/stream` (SSE); UI subscribes once and refreshes on each event |
 | Session save/load | **Implemented** — `POST /admin/sessions/save` and `POST /admin/sessions/load` |
-| Playback | **Implemented** — `POST /admin/playback` re-issues all recorded requests via HTTP; replays appear in UI as `[REPLAY]` entries |
+| Playback | **Implemented** — `POST /admin/playback` sends all recorded requests again, as they were sent; replays are tagged `replay` |
 | Map local | **Implemented** — set `map_local` table in `RoutingMiddleware`; serves files from disk instead of forwarding |
 | Bandwidth limiting | **Implemented** — `bandwidth_limit_kbps` in throttle config; simulates transfer time via proportional sleep on response body |

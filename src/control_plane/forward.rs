@@ -1,26 +1,26 @@
+use axum::http::{HeaderName, HeaderValue};
 use axum::{extract::State, response::IntoResponse};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{
-        client::IntoClientRequest,
-        protocol::{CloseFrame, Message},
-    },
-};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
 use crate::AppState;
-use crate::core::engine::is_binary_content_type;
+use crate::core::engine::{
+    Ended, InFlight, NotOpened, PreparedUpstream, RequestBody, UpstreamWebSocket,
+};
 use crate::core::forward::{
     ApplicationProtocol, BodyMode, ProtocolContext, WireProtocol, encode_grpc_frame,
 };
-use crate::middleware::{RequestContext, ResponseContext};
-use crate::security::{AdminEgressPolicy, enforce_admin_egress_policy};
-use crate::session::{
-    GrpcMessage, InspectionMetrics, SessionEvent, SessionSource, WsDirection, WsFrame,
+use crate::middleware::plugins::dns_override::overridden;
+use crate::middleware::plugins::grpc_inspector::{
+    GrpcFrameSplitter, GrpcInspectorMiddleware, grpc_result,
 };
+use crate::middleware::{HeaderMap, RequestContext, ResponseContext, body, is_grpc};
+use crate::redaction::loggable_url;
+use crate::security::enforce_admin_egress_policy;
+use crate::session::{InspectionMetrics, SessionSource, WsDirection, WsFrame};
 
 use super::admin_egress_policy_response;
 
@@ -38,9 +38,12 @@ pub(super) struct ForwardReq {
     pub(super) method: String,
     pub(super) url: String,
     #[serde(default)]
-    pub(super) headers: HashMap<String, String>,
+    pub(super) headers: HeaderMap,
     #[serde(default)]
     pub(super) body: Option<String>,
+    /// `base64` when `body` holds binary data, as in recorded sessions.
+    #[serde(default)]
+    pub(super) body_encoding: Option<String>,
     #[serde(default)]
     pub(super) note: Option<String>,
     #[serde(default)]
@@ -74,9 +77,13 @@ pub(super) enum ForwardKind {
 pub(super) struct ForwardResp {
     status: u16,
     status_text: String,
-    headers: HashMap<String, String>,
+    headers: HeaderMap,
     body: String,
-    is_binary: bool,
+    /// `base64` when text would not hold every byte of `body`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_encoding: Option<String>,
+    /// Bytes in the body.
+    size: usize,
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     protocol: Option<ForwardProtocolResp>,
@@ -101,7 +108,7 @@ struct ForwardProtocolResp {
 pub(super) struct ForwardWsReq {
     url: String,
     #[serde(default)]
-    headers: HashMap<String, String>,
+    headers: HeaderMap,
     #[serde(default)]
     frames: Vec<ForwardWsFrameReq>,
     #[serde(default)]
@@ -161,7 +168,7 @@ struct ForwardFrameCollector<'a> {
 }
 
 struct PreparedWebSocketForward {
-    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    headers: HeaderMap,
     session_id: String,
     url: String,
     frames: Vec<ForwardWsFrameReq>,
@@ -214,398 +221,253 @@ pub(super) async fn forward_request(
     }
 }
 
+/// Sends a request for the user and waits for the whole reply.
 pub(super) async fn forward_http_exchange(
     state: &Arc<AppState>,
     req: ForwardReq,
 ) -> Result<ForwardResp, ForwardFailure> {
-    let method = match reqwest::Method::from_bytes(req.method.as_bytes()) {
-        Ok(m) => m,
-        Err(_) => {
-            return Err(ForwardFailure::BadRequest(format!(
-                "Invalid HTTP method: {}",
-                req.method
-            )));
-        }
-    };
-    let url_parsed = match reqwest::Url::parse(&req.url) {
-        Ok(u) => u,
-        Err(e) => {
-            return Err(ForwardFailure::BadRequest(format!("Invalid URL: {e}")));
-        }
-    };
-    if !matches!(url_parsed.scheme(), "http" | "https") {
-        return Err(ForwardFailure::BadRequest(format!(
-            "Unsupported URL scheme: {}",
-            url_parsed.scheme()
-        )));
-    }
-    if let Err(e) =
-        enforce_admin_egress_policy(&url_parsed, AdminEgressPolicy::from_config(&state.config))
-            .await
-    {
-        return Err(ForwardFailure::EgressBlocked(e));
-    }
+    check_headers(&req.headers).map_err(ForwardFailure::BadRequest)?;
+    let body = body::decode(
+        req.body.clone().unwrap_or_default(),
+        req.body_encoding.as_deref(),
+    )
+    .map_err(ForwardFailure::BadRequest)?;
+    send_for_user(state, req, body, SessionSource::AdminForward).await
+}
 
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let is_grpc = req.kind == ForwardKind::Grpc;
-    let request_body = req.body.clone().unwrap_or_default();
-    let body_bytes = if is_grpc {
-        encode_grpc_frame(false, request_body.as_bytes())
-    } else {
-        request_body.into_bytes()
-    };
-    let host = match (url_parsed.host_str(), url_parsed.port()) {
-        (Some(host), Some(port)) => format!("{host}:{port}"),
-        (Some(host), None) => host.to_string(),
-        (None, _) => String::new(),
-    };
-    let display_uri = req.url.clone();
+/// Refuses headers that cannot be sent, rather than leaving them out.
+fn check_headers(headers: &HeaderMap) -> Result<(), String> {
+    for (name, value) in headers {
+        if HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(format!("“{name}” is not a valid header name"));
+        }
+        if HeaderValue::from_bytes(value.as_bytes()).is_err() {
+            return Err(format!("The value of the header {name} is not valid"));
+        }
+    }
+    Ok(())
+}
 
-    // Record request in session manager
-    let protocol_context = protocol_context_for_kind(req.kind, url_parsed.scheme(), None);
-    let mut req_ctx = RequestContext {
-        method: if is_grpc {
-            "POST".to_string()
+/// Sends every recorded request again, to where it went and as it was sent.
+pub(super) async fn replay_sessions(state: &Arc<AppState>) {
+    let sessions = state.api_handler.session_manager.get_all_sessions();
+    let recorded = sessions
+        .into_iter()
+        .filter(|session| session.source != SessionSource::Playback);
+    for session in recorded {
+        let request = session.request;
+        let url = request.uri.clone();
+        let kind = if is_grpc(&request.headers) {
+            ForwardKind::Grpc
         } else {
-            req.method.clone()
-        },
-        uri: display_uri.clone(),
-        host: host.clone(),
-        headers: req.headers.clone().into(),
-        body: bytes::Bytes::from(body_bytes.clone()),
-        downstream_protocol: Some(protocol_context.downstream.label().to_string()),
-        protocol_context: Some(protocol_context),
-        // Pre-set so InspectionMiddleware's chain step (see CLAUDE.md's
-        // middleware order) no-ops instead of creating a second, duplicate
-        // session when apply_proxy_rules routes this through
-        // execute_request_middleware below - Compose does its own recording
-        // via record_request_with_source, same as before.
-        session_id: Some(session_id.clone()),
-        // Seed the real scheme+host the same way MITM'd HTTPS traffic does
-        // for real proxy requests (destination: mitm_destination in
-        // handle_request_with_destination). prepare_upstream()'s target_url()
-        // falls back to a hardcoded `http://` when destination is None - correct
-        // for real proxy traffic (destination is always populated by the time
-        // it gets there), but would silently downgrade an `https://` Compose
-        // request to plain HTTP if left unset. DNS override/Map Remote
-        // middleware below still overrides this when a rule actually matches.
-        destination: if req.apply_proxy_rules {
-            Some(format!("{}://{host}", url_parsed.scheme()))
-        } else {
-            None
-        },
-        ..Default::default()
-    };
-    let request_size_bytes = req_ctx.body.len();
-    state
-        .api_handler
-        .session_manager
-        .record_request_with_source(
-            session_id.clone(),
-            req_ctx.clone(),
-            SessionSource::AdminForward,
-        );
-    if req.note.is_some() || req.tags.is_some() {
-        state
-            .api_handler
-            .session_manager
-            .annotate(&session_id, req.note.clone(), req.tags.clone())
-            .await;
-    }
-    if is_grpc {
-        state.api_handler.session_manager.append_event(
-            &session_id,
-            SessionEvent::GrpcMessage {
-                direction: "request".to_string(),
-                message: grpc_message("request", false, body_bytes.len().saturating_sub(5) as u32),
-            },
-        );
-    }
-
-    // Run request middleware before resolving the destination unless the caller
-    // opts out. A short circuit here (Access Control block,
-    // Map Local/Mock serving a canned response, Capture Filter, etc.) is
-    // converted into a Compose response instead of continuing to a real
-    // network call - scoped to request-side resolution only; Compose keeps
-    // its own response handling/timing/session-recording as before.
-    if req.apply_proxy_rules {
-        let method_str = req_ctx.method.clone();
-        if let crate::core::engine::MiddlewareOutcome::ShortCircuit(response) = state
-            .proxy_engine
-            .execute_request_middleware(
-                &mut req_ctx,
-                crate::core::engine::RequestMetadata {
-                    uri: &display_uri,
-                    host: &host,
-                    method: &method_str,
-                },
-            )
-            .await
-        {
-            return Ok(short_circuit_to_forward_resp(
-                state,
-                &session_id,
-                display_uri,
-                request_size_bytes,
-                *response,
-            )
-            .await);
-        }
-    }
-
-    // Resolve the actual upstream target. DNS override/Map Remote may have
-    // rewritten req_ctx.destination during the chain above; fall back to the
-    // literal request URL when apply_proxy_rules is off (or nothing matched).
-    let (send_url, send_headers) = if req.apply_proxy_rules {
-        let axum_uri: axum::http::Uri = req.url.parse().map_err(|e| {
-            ForwardFailure::BadRequest(format!("Invalid URL for routing resolution: {e}"))
-        })?;
-        match state
-            .proxy_engine
-            .prepare_upstream(&mut req_ctx, &axum_uri, &req.url)
-        {
-            Ok(upstream) => {
-                // Re-check the admin egress policy against the *resolved*
-                // destination, not just the original URL - otherwise a DNS
-                // override/Map Remote rule could redirect this
-                // admin-initiated request into a private network that the
-                // check above already decided to block for the literal URL.
-                // Only actually restrictive when allow_remote_admin is on
-                // without allow_private_admin_egress (AdminEgressPolicy::
-                // from_config) - a no-op otherwise, same as the check above.
-                if let Ok(resolved) = reqwest::Url::parse(&upstream.url)
-                    && let Err(e) = enforce_admin_egress_policy(
-                        &resolved,
-                        AdminEgressPolicy::from_config(&state.config),
-                    )
-                    .await
-                {
-                    return Err(ForwardFailure::EgressBlocked(e));
-                }
-                (upstream.url, Some(upstream.headers))
-            }
-            Err(resp) => {
-                return Ok(short_circuit_to_forward_resp(
-                    state,
-                    &session_id,
-                    display_uri,
-                    request_size_bytes,
-                    *resp,
-                )
-                .await);
-            }
-        }
-    } else {
-        (req.url.clone(), None)
-    };
-
-    // Build and send request using the proxy engine's http client
-    let method = if is_grpc {
-        reqwest::Method::POST
-    } else {
-        method
-    };
-    let mut builder = state
-        .proxy_engine
-        .http_client()
-        .await
-        .request(method, &send_url);
-    if let Some(headers) = send_headers {
-        builder = builder.headers(headers);
-    } else {
-        for (k, v) in &req.headers {
-            builder = builder.header(k, v);
-        }
-    }
-    if is_grpc
-        && !req
-            .headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("content-type"))
-    {
-        builder = builder.header("content-type", "application/grpc+proto");
-    }
-    if is_grpc || !body_bytes.is_empty() {
-        builder = builder.body(body_bytes.clone());
-    }
-
-    let t0 = std::time::Instant::now();
-    match builder.send().await {
-        Ok(res) => {
-            let ttfb_ms = t0.elapsed().as_millis() as u64;
-            let status = res.status().as_u16();
-            let upstream_protocol = crate::core::engine::protocol_label(res.version()).to_string();
-            let mut res_headers: HashMap<String, String> = HashMap::new();
-            for (k, v) in res.headers() {
-                res_headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
-            }
-            let content_type = res_headers.get("content-type").cloned().unwrap_or_default();
-            let bytes = res.bytes().await.unwrap_or_default();
-            if is_grpc {
-                for (compressed, payload_len) in decode_grpc_message_lengths(&bytes) {
-                    state.api_handler.session_manager.append_event(
-                        &session_id,
-                        SessionEvent::GrpcMessage {
-                            direction: "response".to_string(),
-                            message: grpc_message("response", compressed, payload_len),
-                        },
-                    );
-                }
-            }
-            let body_ms = t0.elapsed().as_millis() as u64 - ttfb_ms;
-            let (body, is_binary) = if is_binary_content_type(&content_type) {
-                (
-                    base64::engine::general_purpose::STANDARD.encode(&bytes),
-                    true,
-                )
-            } else {
-                (String::from_utf8_lossy(&bytes).to_string(), false)
-            };
-
-            // Record response (one protocol context, shared by the recording and
-            // the API response below).
-            let final_protocol = protocol_context_for_kind(
-                req.kind,
-                url_parsed.scheme(),
-                Some(protocol_from_label(&upstream_protocol)),
-            );
-            let res_ctx = ResponseContext {
-                status,
-                headers: res_headers.clone().into(),
-                body: bytes.clone(),
-                request_uri: display_uri,
-                session_id: Some(session_id.clone()),
-                ttfb_ms,
-                body_ms,
-                protocol: Some(upstream_protocol.clone()),
-                protocol_context: Some(final_protocol.clone()),
-                ..Default::default()
-            };
-            let metrics = crate::session::InspectionMetrics {
-                latency_ms: t0.elapsed().as_millis() as u64,
-                request_size_bytes,
-                response_size_bytes: bytes.len(),
-                status_code: status,
-                ttfb_ms,
-                body_ms,
-                protocol: Some(upstream_protocol.clone()),
-                ..Default::default()
-            };
-            state
-                .api_handler
-                .session_manager
-                .record_response_with_metrics(session_id.clone(), res_ctx, metrics);
-
-            let status_text = reqwest::StatusCode::from_u16(status)
-                .ok()
-                .and_then(|s| s.canonical_reason())
-                .unwrap_or("")
-                .to_string();
-            Ok(ForwardResp {
-                status,
-                status_text,
-                headers: res_headers,
-                body,
-                is_binary,
-                session_id,
-                protocol: Some(protocol_response(final_protocol)),
-            })
-        }
-        Err(e) => {
-            let res_ctx = ResponseContext {
-                status: 502,
-                body: bytes::Bytes::from(e.to_string()),
-                request_uri: display_uri,
-                session_id: Some(session_id.clone()),
-                protocol_context: Some(protocol_context_for_kind(
-                    req.kind,
-                    url_parsed.scheme(),
-                    None,
-                )),
-                ..Default::default()
-            };
-            let metrics = crate::session::InspectionMetrics {
-                latency_ms: t0.elapsed().as_millis() as u64,
-                request_size_bytes,
-                response_size_bytes: e.to_string().len(),
-                status_code: 502,
-                ttfb_ms: t0.elapsed().as_millis() as u64,
-                body_ms: 0,
-                ..Default::default()
-            };
-            state
-                .api_handler
-                .session_manager
-                .record_response_with_metrics(session_id.clone(), res_ctx, metrics);
-            Err(ForwardFailure::Upstream(e.to_string()))
+            ForwardKind::Http
+        };
+        let again = ForwardReq {
+            kind,
+            method: request.method,
+            url: request.uri,
+            headers: request.headers,
+            body: None,
+            body_encoding: None,
+            note: None,
+            tags: Some(vec!["replay".to_string()]),
+            // They have changed this request already.
+            apply_proxy_rules: false,
+        };
+        let sent = send_for_user(state, again, request.body, SessionSource::Playback).await;
+        if let Err(error) = sent {
+            tracing::warn!(url = %loggable_url(&url), ?error, "Replay failed");
         }
     }
 }
 
-/// Convert a request-middleware short-circuit `Response` from
-/// `execute_request_middleware`/`prepare_upstream` (Access Control block,
-/// Map Local/Mock serving a canned response, "proxy loop detected", etc.)
-/// into a `ForwardResp`, recording it as the response side of the Compose
-/// session exactly like a real network response would be - so a rule that
-/// would block/mock real proxy traffic is visibly reflected in Compose too,
-/// not silently skipped.
-async fn short_circuit_to_forward_resp(
+async fn send_for_user(
     state: &Arc<AppState>,
-    session_id: &str,
-    display_uri: String,
-    request_size_bytes: usize,
-    response: axum::response::Response,
-) -> ForwardResp {
-    let status = response.status().as_u16();
-    let mut res_headers: HashMap<String, String> = HashMap::new();
-    for (k, v) in response.headers() {
-        res_headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
+    req: ForwardReq,
+    body: bytes::Bytes,
+    source: SessionSource,
+) -> Result<ForwardResp, ForwardFailure> {
+    if let Err(error) = reqwest::Method::from_bytes(req.method.as_bytes()) {
+        let message = format!("Invalid HTTP method: {} ({error})", req.method);
+        return Err(ForwardFailure::BadRequest(message));
     }
-    let content_type = res_headers.get("content-type").cloned().unwrap_or_default();
-    let bytes = axum::body::to_bytes(response.into_body(), state.proxy_engine.max_body_bytes())
+    let url = reqwest::Url::parse(&req.url)
+        .map_err(|error| ForwardFailure::BadRequest(format!("Invalid URL: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        let message = format!("Unsupported URL scheme: {}", url.scheme());
+        return Err(ForwardFailure::BadRequest(message));
+    }
+    enforce_admin_egress_policy(&url, &state.egress_policy)
         .await
-        .unwrap_or_default();
-    let (body, is_binary) = if is_binary_content_type(&content_type) {
-        (
-            base64::engine::general_purpose::STANDARD.encode(&bytes),
-            true,
-        )
-    } else {
-        (String::from_utf8_lossy(&bytes).to_string(), false)
+        .map_err(ForwardFailure::EgressBlocked)?;
+
+    let applies_rules = req.apply_proxy_rules;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut request = request_to_send(&req, &url, body);
+    let protocol = protocol_of(req.kind, url.scheme(), &request);
+    request.session_id = Some(session_id.clone());
+    request.downstream_protocol = Some(protocol.downstream.label().to_string());
+    request.protocol_context = Some(protocol.clone());
+
+    let sessions = &state.api_handler.session_manager;
+    sessions.record_request_with_source(session_id.clone(), request.clone(), source);
+    if req.note.is_some() || req.tags.is_some() {
+        sessions.annotate(&session_id, req.note, req.tags).await;
+    }
+    let shows_call = req.kind == ForwardKind::Grpc && !applies_rules;
+    if shows_call {
+        // Otherwise the inspector among the rules does this.
+        let call = GrpcInspectorMiddleware::describe_call(&request.uri, &request.body);
+        sessions.update_inspector_data(&session_id, call.into());
+    }
+
+    let mut exchange = InFlight::new(request, std::time::Instant::now());
+    if !applies_rules {
+        exchange = exchange.without_rules();
+    }
+    let mut response = match whole_reply(state, &mut exchange).await {
+        Ok(response) => response,
+        Err(NoReply::Blocked(reason)) => return Err(ForwardFailure::EgressBlocked(reason)),
+        Err(NoReply::Ended(Ended::Failed(error))) => return Err(ForwardFailure::Upstream(error)),
+        Err(NoReply::Ended(Ended::Answered(response))) => {
+            let (head, body) = response.into_parts();
+            let limit = state.proxy_engine.max_body_bytes();
+            let body = axum::body::to_bytes(body, limit).await.unwrap_or_default();
+            let headers = HeaderMap::from(&head.headers);
+            let status = head.status.as_u16();
+            return Ok(ForwardResp::new(session_id, status, headers, body, None));
+        }
     };
 
-    let res_ctx = ResponseContext {
-        status,
-        headers: res_headers.clone().into(),
-        body: bytes.clone(),
-        request_uri: display_uri,
-        session_id: Some(session_id.to_string()),
-        ..Default::default()
+    if shows_call {
+        for message in GrpcInspectorMiddleware::messages_in("response", &response.body) {
+            sessions.append_grpc_message(&session_id, message);
+        }
+        let result = grpc_result(&response.headers, &response.trailers);
+        sessions.record_grpc_status(&session_id, result);
+    }
+    // Compose has no separate place for trailers.
+    for (name, value) in std::mem::take(&mut response.trailers) {
+        response.headers.insert(name, value);
+    }
+    let protocol = ProtocolContext {
+        upstream: response.protocol.as_deref().map(protocol_from_label),
+        ..protocol
     };
-    let metrics = crate::session::InspectionMetrics {
-        request_size_bytes,
-        response_size_bytes: bytes.len(),
-        status_code: status,
-        ..Default::default()
-    };
-    state
-        .api_handler
-        .session_manager
-        .record_response_with_metrics(session_id.to_string(), res_ctx, metrics);
+    response.protocol_context = Some(protocol.clone());
+    let engine = &state.proxy_engine;
+    engine.record_reply(&mut exchange, &mut response).await;
+    Ok(ForwardResp::new(
+        session_id,
+        response.status,
+        response.headers,
+        response.body,
+        Some(protocol_response(protocol)),
+    ))
+}
 
-    let status_text = reqwest::StatusCode::from_u16(status)
-        .ok()
-        .and_then(|s| s.canonical_reason())
-        .unwrap_or("")
-        .to_string();
-    ForwardResp {
-        status,
-        status_text,
-        headers: res_headers,
+fn request_to_send(req: &ForwardReq, url: &reqwest::Url, body: bytes::Bytes) -> RequestContext {
+    let host = match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        (None, _) => String::new(),
+    };
+    let mut request = RequestContext {
+        method: req.method.clone(),
+        uri: req.url.clone(),
+        headers: req.headers.clone(),
+        // Keeps the scheme, which the host alone does not tell.
+        destination: Some(format!("{}://{host}", url.scheme())),
+        host,
         body,
-        is_binary,
-        session_id: session_id.to_string(),
-        protocol: None,
+        ..Default::default()
+    };
+    if req.kind == ForwardKind::Grpc {
+        request.method = "POST".to_string();
+        if !is_grpc_framed(&request.body) {
+            request.body = encode_grpc_frame(false, &request.body).into();
+        }
+        // Servers reject calls from clients that do not announce these.
+        for (name, value) in [
+            ("content-type", "application/grpc+proto"),
+            ("te", "trailers"),
+        ] {
+            if !request.headers.contains_key(name) {
+                request.headers.insert(name, value);
+            }
+        }
+    }
+    request
+}
+
+/// Why a request for the user got no reply from its server.
+enum NoReply {
+    /// The egress policy does not allow the server.
+    Blocked(String),
+    Ended(Ended),
+}
+
+impl From<Ended> for NoReply {
+    fn from(ended: Ended) -> Self {
+        Self::Ended(ended)
+    }
+}
+
+/// Takes the request through the same steps as proxied traffic.
+async fn whole_reply(
+    state: &Arc<AppState>,
+    exchange: &mut InFlight,
+) -> Result<ResponseContext, NoReply> {
+    let engine = &state.proxy_engine;
+    engine.apply_request_rules(exchange).await?;
+    let patience = engine.limited_patience().await;
+    let upstream = if exchange.applies_rules {
+        let upstream = engine.prepare_upstream(exchange, patience).await?;
+        // Rules and DNS overrides may have led somewhere that is not allowed.
+        if let Ok(mut url) = reqwest::Url::parse(&upstream.url)
+            && upstream
+                .instead
+                .as_ref()
+                .is_none_or(|instead| url.set_ip_host(instead.address).is_ok())
+            && let Err(reason) = enforce_admin_egress_policy(&url, &state.egress_policy).await
+        {
+            exchange.refuse(&reason);
+            return Err(NoReply::Blocked(reason));
+        }
+        upstream
+    } else {
+        PreparedUpstream::as_given(&exchange.request)?
+    };
+    let nobody = Default::default();
+    let reply = engine
+        .send(exchange, upstream, RequestBody::Held, &nobody, patience)
+        .await?;
+    let (response, _) = engine.receive_whole(exchange, reply).await?;
+    Ok(response)
+}
+
+impl ForwardResp {
+    fn new(
+        session_id: String,
+        status: u16,
+        headers: HeaderMap,
+        body: bytes::Bytes,
+        protocol: Option<ForwardProtocolResp>,
+    ) -> Self {
+        let size = body.len();
+        let (body, body_encoding) = body::encode(&body, &headers);
+        let known = axum::http::StatusCode::from_u16(status).ok();
+        let status_text = known.and_then(|status| status.canonical_reason());
+        Self {
+            status,
+            status_text: status_text.unwrap_or_default().to_string(),
+            headers,
+            body,
+            body_encoding,
+            size,
+            session_id,
+            protocol,
+        }
     }
 }
 
@@ -639,19 +501,26 @@ pub(super) async fn forward_websocket_exchange(
 ) -> Result<ForwardWsResp, ForwardWsFailure> {
     let prepared = prepare_websocket_forward(state, req).await?;
     let PreparedWebSocketForward {
-        request,
+        headers,
         session_id,
         url,
         frames,
         protocol,
     } = prepared;
     let started = std::time::Instant::now();
-    let mut ws = connect_async(request)
-        .await
-        .map_err(|error| {
-            record_ws_failure(state, session_id.clone(), &url, started, error.to_string())
-        })?
-        .0;
+    let opened = state
+        .proxy_engine
+        .open_websocket(&url, &headers, false)
+        .await;
+    let (mut ws, _) = opened.map_err(|error| {
+        let error = match error {
+            NotOpened::Declined(status, ..) => {
+                format!("The server answered {status} and did not open a WebSocket")
+            }
+            NotOpened::Failed(error) => error,
+        };
+        record_ws_failure(state, session_id.clone(), &url, started, error)
+    })?;
 
     let mut collector = ForwardFrameCollector::new(state, &session_id);
     for frame in frames {
@@ -695,8 +564,14 @@ async fn prepare_websocket_forward(
             url.scheme()
         )));
     }
-    let policy_url = ws_url_to_http(&url).map_err(ForwardWsFailure::BadRequest)?;
-    enforce_admin_egress_policy(&policy_url, AdminEgressPolicy::from_config(&state.config))
+    check_headers(&req.headers).map_err(ForwardWsFailure::BadRequest)?;
+    let mut policy_url = ws_url_to_http(&url).map_err(ForwardWsFailure::BadRequest)?;
+    let host = url.host_str().unwrap_or_default();
+    if let Some(address) = overridden(&state.dns_overrides, host).await {
+        // Check where the connection really goes.
+        let _ = policy_url.set_host(Some(&address));
+    }
+    enforce_admin_egress_policy(&policy_url, &state.egress_policy)
         .await
         .map_err(ForwardWsFailure::EgressBlocked)?;
 
@@ -716,7 +591,7 @@ async fn prepare_websocket_forward(
         method: "WS".to_string(),
         uri: req.url.clone(),
         host,
-        headers: headers.clone().into(),
+        headers: headers.clone(),
         body: bytes::Bytes::new(),
         connection_id: Some(session_id.clone()),
         stream_id: Some(1),
@@ -736,25 +611,8 @@ async fn prepare_websocket_forward(
             .await;
     }
 
-    let mut request = match req.url.as_str().into_client_request() {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(ForwardWsFailure::BadRequest(e.to_string()));
-        }
-    };
-    for (name, value) in req.headers {
-        if is_ws_forward_header(&name)
-            && let (Ok(name), Ok(value)) = (
-                axum::http::HeaderName::from_bytes(name.as_bytes()),
-                axum::http::HeaderValue::from_str(&value),
-            )
-        {
-            request.headers_mut().insert(name, value);
-        }
-    }
-
     Ok(PreparedWebSocketForward {
-        request,
+        headers: req.headers,
         session_id,
         url: req.url,
         frames: req.frames,
@@ -785,9 +643,7 @@ async fn collect_websocket_replies(
     session_id: &str,
     url: &str,
     started: std::time::Instant,
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    ws: &mut UpstreamWebSocket,
     collector: &mut ForwardFrameCollector<'_>,
 ) -> Result<(), ForwardWsFailure> {
     while let Ok(Some(next)) = tokio::time::timeout(WS_FORWARD_REPLY_TIMEOUT, ws.next()).await {
@@ -831,19 +687,16 @@ fn record_websocket_success(
         protocol_context: Some(protocol.clone()),
         ..Default::default()
     };
-    state
-        .api_handler
-        .session_manager
-        .record_response_with_metrics(
-            session_id.to_string(),
-            response,
-            InspectionMetrics {
-                latency_ms: started.elapsed().as_millis() as u64,
-                status_code: 101,
-                protocol: Some("WebSocket".to_string()),
-                ..Default::default()
-            },
-        );
+    state.api_handler.session_manager.record_response(
+        session_id.to_string(),
+        response,
+        InspectionMetrics {
+            latency_ms: started.elapsed().as_millis() as u64,
+            status_code: 101,
+            protocol: Some("WebSocket".to_string()),
+            ..Default::default()
+        },
+    );
 }
 
 fn record_ws_failure(
@@ -860,64 +713,41 @@ fn record_ws_failure(
         session_id: Some(session_id.clone()),
         ..Default::default()
     };
-    state
-        .api_handler
-        .session_manager
-        .record_response_with_metrics(
-            session_id.clone(),
-            response,
-            InspectionMetrics {
-                latency_ms: started.elapsed().as_millis() as u64,
-                status_code: 502,
-                response_size_bytes: error.len(),
-                ..Default::default()
-            },
-        );
+    state.api_handler.session_manager.record_response(
+        session_id.clone(),
+        response,
+        InspectionMetrics {
+            latency_ms: started.elapsed().as_millis() as u64,
+            status_code: 502,
+            response_size_bytes: error.len(),
+            ..Default::default()
+        },
+    );
     ForwardWsFailure::Upstream { session_id, error }
 }
 
-fn protocol_context_for_kind(
-    kind: ForwardKind,
-    scheme: &str,
-    upstream: Option<WireProtocol>,
-) -> ProtocolContext {
-    match kind {
-        ForwardKind::Http => ProtocolContext {
-            downstream: WireProtocol::Http1,
-            upstream,
-            application: ApplicationProtocol::Http,
-            body_mode: BodyMode::Full,
-            scheme: scheme.to_string(),
-            connection_id: None,
-            stream_id: None,
+/// What rules see of a request, the same as if a client had sent it through the proxy.
+fn protocol_of(kind: ForwardKind, scheme: &str, request: &RequestContext) -> ProtocolContext {
+    let (application, body_mode) = if kind == ForwardKind::Grpc {
+        (ApplicationProtocol::Grpc, BodyMode::StreamMessages)
+    } else if request.body.is_empty() {
+        (ApplicationProtocol::of(&request.headers), BodyMode::Empty)
+    } else {
+        let application = ApplicationProtocol::of_request(&request.headers, &request.body);
+        (application, BodyMode::Full)
+    };
+    ProtocolContext {
+        downstream: match kind {
+            ForwardKind::Http => WireProtocol::Http1,
+            ForwardKind::Http2 | ForwardKind::Grpc => WireProtocol::Http2,
+            ForwardKind::Http3 => WireProtocol::Http3,
         },
-        ForwardKind::Http2 => ProtocolContext {
-            downstream: WireProtocol::Http2,
-            upstream,
-            application: ApplicationProtocol::Http,
-            body_mode: BodyMode::Full,
-            scheme: scheme.to_string(),
-            connection_id: None,
-            stream_id: None,
-        },
-        ForwardKind::Http3 => ProtocolContext {
-            downstream: WireProtocol::Http3,
-            upstream,
-            application: ApplicationProtocol::Http,
-            body_mode: BodyMode::Full,
-            scheme: scheme.to_string(),
-            connection_id: None,
-            stream_id: None,
-        },
-        ForwardKind::Grpc => ProtocolContext {
-            downstream: WireProtocol::Http2,
-            upstream,
-            application: ApplicationProtocol::Grpc,
-            body_mode: BodyMode::StreamMessages,
-            scheme: scheme.to_string(),
-            connection_id: None,
-            stream_id: None,
-        },
+        upstream: None,
+        application,
+        body_mode,
+        scheme: scheme.to_string(),
+        connection_id: None,
+        stream_id: None,
     }
 }
 
@@ -938,30 +768,12 @@ fn protocol_response(ctx: ProtocolContext) -> ForwardProtocolResp {
     }
 }
 
-fn decode_grpc_message_lengths(bytes: &[u8]) -> Vec<(bool, u32)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 5 <= bytes.len() {
-        let compressed = bytes[i] != 0;
-        let len = u32::from_be_bytes([bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4]]);
-        i += 5;
-        let end = i.saturating_add(len as usize);
-        if end > bytes.len() {
-            break;
-        }
-        out.push((compressed, len));
-        i = end;
-    }
-    out
-}
-
-fn grpc_message(direction: &str, compressed: bool, length: u32) -> GrpcMessage {
-    GrpcMessage {
-        direction: direction.to_string(),
-        compressed,
-        length,
-        fields: Vec::new(),
-    }
+/// Whether the body already consists of whole gRPC frames, as a replayed capture
+/// does. A bare protobuf message never starts with 0 or 1, so typed payloads are
+/// not mistaken for frames.
+fn is_grpc_framed(bytes: &[u8]) -> bool {
+    let mut splitter = GrpcFrameSplitter::new();
+    !splitter.push(bytes).is_empty() && splitter.is_between_messages()
 }
 
 fn ws_url_to_http(url: &reqwest::Url) -> Result<reqwest::Url, String> {
@@ -974,19 +786,6 @@ fn ws_url_to_http(url: &reqwest::Url) -> Result<reqwest::Url, String> {
     out.set_scheme(scheme)
         .map_err(|_| format!("Unable to translate {} URL for egress policy", url.scheme()))?;
     Ok(out)
-}
-
-fn is_ws_forward_header(name: &str) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "host"
-            | "connection"
-            | "upgrade"
-            | "sec-websocket-key"
-            | "sec-websocket-version"
-            | "sec-websocket-accept"
-            | "content-length"
-    )
 }
 
 fn record_ws_message(
@@ -1051,34 +850,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grpc_frame_round_trips_message_lengths() {
-        let mut body = encode_grpc_frame(false, b"hello");
-        body.extend_from_slice(&encode_grpc_frame(true, b"world!"));
-
-        assert_eq!(
-            decode_grpc_message_lengths(&body),
-            vec![(false, 5), (true, 6)]
-        );
-    }
-
-    #[test]
-    fn grpc_frame_decoder_ignores_truncated_tail() {
-        let mut body = encode_grpc_frame(false, b"ok");
-        body.extend_from_slice(&[0, 0, 0, 0, 8, b'p']);
-
-        assert_eq!(decode_grpc_message_lengths(&body), vec![(false, 2)]);
-    }
-
-    #[test]
-    fn grpc_message_carries_direction_in_event_payload() {
-        let message = grpc_message("response", true, 42);
-
-        assert_eq!(message.direction, "response");
-        assert!(message.compressed);
-        assert_eq!(message.length, 42);
-    }
-
-    #[test]
     fn websocket_policy_url_translates_ws_schemes() {
         let ws = reqwest::Url::parse("ws://example.test/socket").unwrap();
         let wss = reqwest::Url::parse("wss://example.test/socket").unwrap();
@@ -1094,25 +865,107 @@ mod tests {
     }
 
     #[test]
-    fn websocket_forward_header_filter_blocks_handshake_headers() {
-        assert!(!is_ws_forward_header("Connection"));
-        assert!(!is_ws_forward_header("sec-websocket-key"));
-        assert!(!is_ws_forward_header("content-length"));
-        assert!(is_ws_forward_header("authorization"));
-        assert!(is_ws_forward_header("x-trace-id"));
+    fn web_socket_messages_are_sent_as_their_kind() {
+        let message = |opcode: &str, payload: &str| {
+            let frame = serde_json::json!({"opcode": opcode, "payload": payload});
+            websocket_message(serde_json::from_value(frame).unwrap())
+        };
+        assert_eq!(message("text", "hi"), Message::text("hi"));
+        assert_eq!(message("binary", "AAH/"), Message::binary(vec![0, 1, 255]));
+        assert_eq!(message("ping", "a"), Message::Ping("a".into()));
+        assert_eq!(message("pong", "b"), Message::Pong("b".into()));
+        let Message::Close(Some(close)) = message("close", "bye") else {
+            panic!("not a close message");
+        };
+        assert_eq!((u16::from(close.code), &close.reason[..]), (1000, "bye"));
     }
 
     #[test]
     fn grpc_protocol_response_uses_stream_message_body_mode() {
-        let response = protocol_response(protocol_context_for_kind(
-            ForwardKind::Grpc,
-            "https",
-            Some(WireProtocol::Http2),
-        ));
+        let response = protocol_response(ProtocolContext {
+            upstream: Some(WireProtocol::Http2),
+            ..protocol_of(ForwardKind::Grpc, "https", &RequestContext::default())
+        });
 
         assert_eq!(response.downstream, "HTTP/2");
         assert_eq!(response.upstream.as_deref(), Some("HTTP/2"));
         assert_eq!(response.application, "grpc");
         assert_eq!(response.body_mode, "stream_messages");
+    }
+
+    #[test]
+    fn composed_requests_are_recognised_like_proxied_ones() {
+        let seen = |content_type: &str, body: &'static str| {
+            let request = RequestContext {
+                headers: [("content-type".to_string(), content_type.to_string())]
+                    .into_iter()
+                    .collect(),
+                body: body.into(),
+                ..Default::default()
+            };
+            let protocol = protocol_of(ForwardKind::Http, "http", &request);
+            (protocol.application, protocol.body_mode)
+        };
+        let json = "application/json";
+        for (sent, expected) in [
+            (
+                seen(json, r#"{"a":1}"#),
+                (ApplicationProtocol::Json, BodyMode::Full),
+            ),
+            (
+                seen(json, r#"{"query":"{ shop { name } }"}"#),
+                (ApplicationProtocol::Graphql, BodyMode::Full),
+            ),
+            (
+                seen("text/plain", ""),
+                (ApplicationProtocol::Http, BodyMode::Empty),
+            ),
+        ] {
+            assert_eq!(sent, expected);
+        }
+    }
+
+    #[test]
+    fn replies_keep_every_byte_and_their_size() {
+        let reply = |content_type: &str, body: &'static [u8]| {
+            let headers = [("content-type".to_string(), content_type.to_string())];
+            ForwardResp::new(
+                String::new(),
+                200,
+                headers.into_iter().collect(),
+                bytes::Bytes::from_static(body),
+                None,
+            )
+        };
+        let text = reply("text/plain", "gr\u{fc}n".as_bytes());
+        assert_eq!((text.body.as_str(), text.size), ("gr\u{fc}n", 5));
+        assert_eq!(text.body_encoding, None);
+        let latin1 = reply("text/plain; charset=iso-8859-1", b"gr\xfcn");
+        assert_eq!((latin1.body.as_str(), latin1.size), ("Z3L8bg==", 4));
+        assert_eq!(latin1.body_encoding.as_deref(), Some("base64"));
+    }
+
+    #[test]
+    fn headers_that_cannot_be_sent_are_refused() {
+        let check = |name: &str, value: &str| {
+            check_headers(
+                &[(name.to_string(), value.to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        assert!(check("x-name", "\u{fc}").is_ok());
+        assert!(check("bad name", "v").unwrap_err().contains("bad name"));
+        assert!(check("x-name", "a\nb").unwrap_err().contains("x-name"));
+    }
+
+    #[test]
+    fn captured_grpc_bodies_are_not_framed_twice() {
+        let message = [0x0a, 0x02, b'h', b'i'];
+        let framed = encode_grpc_frame(false, &message);
+        assert!(!is_grpc_framed(&message));
+        assert!(is_grpc_framed(&framed));
+        assert!(is_grpc_framed(&[framed.clone(), framed].concat()));
+        assert!(!is_grpc_framed(b""));
     }
 }

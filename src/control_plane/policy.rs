@@ -1,9 +1,11 @@
-use axum::{extract::State, response::IntoResponse};
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
 use crate::AppState;
 use crate::middleware::plugins::access_control::AccessRule;
 use crate::middleware::plugins::capture_filter::CaptureFilterConfig;
+use crate::middleware::plugins::dns_override::{DnsEntry, by_host};
 use crate::middleware::plugins::map_local::MapLocalRule;
 use crate::middleware::plugins::map_remote::MapRemoteRule;
 use crate::middleware::plugins::routing::ThrottlingConfig;
@@ -11,6 +13,7 @@ use crate::middleware::plugins::rules::RewriteRuleSet;
 use crate::storage;
 
 use super::storage_error_response;
+use super::validate::{Valid, Validate, unprocessable};
 
 // ── Access control rules ───────────────────────────────────────────────────────
 
@@ -20,7 +23,7 @@ pub(super) async fn list_access_rules(State(state): State<Arc<AppState>>) -> imp
 
 pub(super) async fn create_access_rule(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(mut rule): axum::extract::Json<AccessRule>,
+    Valid(mut rule): Valid<AccessRule>,
 ) -> impl IntoResponse {
     rule.id = AccessRule::new_id();
     let saved = rule.clone();
@@ -35,7 +38,7 @@ pub(super) async fn create_access_rule(
 pub(super) async fn update_access_rule(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Json(mut rule): axum::extract::Json<AccessRule>,
+    Valid(mut rule): Valid<AccessRule>,
 ) -> impl IntoResponse {
     rule.id = id.clone();
     {
@@ -138,7 +141,7 @@ pub(super) async fn reorder_rule_sets(
 
 pub(super) async fn create_rule_set(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(mut rule): axum::extract::Json<RewriteRuleSet>,
+    Valid(mut rule): Valid<RewriteRuleSet>,
 ) -> impl IntoResponse {
     rule.id = RewriteRuleSet::new_id();
     let saved = rule.clone();
@@ -164,7 +167,7 @@ pub(super) async fn get_rule_set(
 pub(super) async fn update_rule_set(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Json(mut rule): axum::extract::Json<RewriteRuleSet>,
+    Valid(mut rule): Valid<RewriteRuleSet>,
 ) -> impl IntoResponse {
     rule.id = id.clone();
     {
@@ -275,7 +278,8 @@ fn validate_map_local_path(
 
 /// Reduce a user-supplied fixture name to a single safe path component.
 /// Rejects empty names, absolute paths, `..`, and any nested path so uploads
-/// can never escape `storage/map-local/`.
+/// can never escape `storage/map-local/`. So are names of unfinished files, which
+/// the list leaves out.
 fn sanitize_fixture_name(name: &str) -> Option<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -283,7 +287,11 @@ fn sanitize_fixture_name(name: &str) -> Option<String> {
     }
     let mut components = std::path::Path::new(trimmed).components();
     match (components.next(), components.next()) {
-        (Some(std::path::Component::Normal(c)), None) => c.to_str().map(|s| s.to_string()),
+        (Some(std::path::Component::Normal(c)), None) => c
+            .to_str()
+            .filter(|name| super::storage_paths::is_portable_file_name(name))
+            .filter(|name| !name.starts_with(storage::TEMPORARY))
+            .map(|s| s.to_string()),
         _ => None,
     }
 }
@@ -325,7 +333,7 @@ async fn materialize_inline_fixture(
     tokio::fs::create_dir_all(fixtures_dir)
         .await
         .map_err(MaterializeFixtureError::Storage)?;
-    tokio::fs::write(fixtures_dir.join(&safe), body.as_bytes())
+    storage::write_atomic(&fixtures_dir.join(&safe), body)
         .await
         .map_err(MaterializeFixtureError::Storage)?;
     rule.file_path = safe;
@@ -355,7 +363,9 @@ pub(super) async fn list_map_local_fixtures(
                 continue;
             }
             let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
-            if let Some(name) = entry.file_name().to_str() {
+            if let Some(name) = entry.file_name().to_str()
+                && !name.starts_with(storage::TEMPORARY)
+            {
                 out.push(FixtureInfo {
                     name: name.to_string(),
                     size,
@@ -412,7 +422,7 @@ pub(super) async fn upload_map_local_fixture(
         return storage_error_response(e);
     }
     let path = dir.join(&safe);
-    if let Err(e) = tokio::fs::write(&path, &body).await {
+    if let Err(e) = storage::write_atomic(&path, &body).await {
         return storage_error_response(e);
     }
     (
@@ -442,7 +452,7 @@ pub(super) async fn delete_map_local_fixture(
 
 pub(super) async fn create_map_local_rule(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(mut rule): axum::extract::Json<MapLocalRule>,
+    Valid(mut rule): Valid<MapLocalRule>,
 ) -> impl IntoResponse {
     rule.id = MapLocalRule::new_id();
     let fixtures_dir = map_local_fixtures_dir(&state);
@@ -466,7 +476,7 @@ pub(super) async fn create_map_local_rule(
 pub(super) async fn update_map_local_rule(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Json(mut rule): axum::extract::Json<MapLocalRule>,
+    Valid(mut rule): Valid<MapLocalRule>,
 ) -> impl IntoResponse {
     rule.id = id.clone();
     let fixtures_dir = map_local_fixtures_dir(&state);
@@ -519,7 +529,7 @@ pub(super) async fn list_map_remote_rules(State(state): State<Arc<AppState>>) ->
 
 pub(super) async fn create_map_remote_rule(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(mut rule): axum::extract::Json<MapRemoteRule>,
+    Valid(mut rule): Valid<MapRemoteRule>,
 ) -> impl IntoResponse {
     rule.id = MapRemoteRule::new_id();
     let saved = rule.clone();
@@ -534,7 +544,7 @@ pub(super) async fn create_map_remote_rule(
 pub(super) async fn update_map_remote_rule(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    axum::extract::Json(mut rule): axum::extract::Json<MapRemoteRule>,
+    Valid(mut rule): Valid<MapRemoteRule>,
 ) -> impl IntoResponse {
     rule.id = id.clone();
     {
@@ -570,14 +580,13 @@ pub(super) async fn delete_map_remote_rule(
     axum::http::StatusCode::OK.into_response()
 }
 
-/// Quick connectivity probe for a Map Remote destination.
-/// Fires a HEAD request (falling back to GET) and returns reachability info.
+/// Says whether the destination of a Map Remote rule answers.
 pub(super) async fn test_map_remote(
     State(state): State<Arc<AppState>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let destination = match body.get("destination").and_then(|v| v.as_str()) {
-        Some(d) => d.trim_end_matches('/').to_string(),
+        Some(destination) => destination,
         None => {
             return (
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -586,28 +595,11 @@ pub(super) async fn test_map_remote(
                 .into_response();
         }
     };
-    let client = state.proxy_engine.http_client().await;
-    let probe_url = format!("{destination}/");
-    // Try HEAD first, fall back to GET
-    let result = client
-        .head(&probe_url)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|_| reqwest::Client::new().get(&probe_url).build().unwrap_err());
-
-    match result {
-        Ok(resp) => axum::Json(serde_json::json!({
-            "ok": true,
-            "status": resp.status().as_u16(),
-        }))
-        .into_response(),
-        Err(e) => axum::Json(serde_json::json!({
-            "ok": false,
-            "error": e.to_string(),
-        }))
-        .into_response(),
-    }
+    let answer = match state.proxy_engine.probe(destination).await {
+        Ok(status) => serde_json::json!({ "ok": true, "status": status }),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }),
+    };
+    axum::Json(answer).into_response()
 }
 
 // ── Capture filter ─────────────────────────────────────────────────────────────
@@ -618,7 +610,7 @@ pub(super) async fn get_capture_filter(State(state): State<Arc<AppState>>) -> im
 
 pub(super) async fn update_capture_filter(
     State(state): State<Arc<AppState>>,
-    axum::extract::Json(new_cfg): axum::extract::Json<CaptureFilterConfig>,
+    Valid(new_cfg): Valid<CaptureFilterConfig>,
 ) -> impl IntoResponse {
     let mut cfg = state.capture_filter.write().await;
     *cfg = new_cfg;
@@ -666,16 +658,11 @@ pub(super) async fn update_dns(
     if let Ok(single) = serde_json::from_value::<SingleDnsOverrideRequest>(body.clone())
         && !single.host.trim().is_empty()
     {
-        let entry = crate::middleware::plugins::dns_override::DnsEntry {
+        let entry = DnsEntry {
             ip: single.ip,
             enabled: single.enabled.unwrap_or(true),
         };
-        let mut overrides = state.dns_overrides.write().await;
-        overrides.insert(single.host, entry);
-        if let Err(e) = storage::save_dns_overrides(&state.storage_path, &overrides).await {
-            return storage_error_response(e);
-        }
-        return axum::http::StatusCode::OK.into_response();
+        return add_dns_override(&state, single.host, entry).await;
     }
 
     let new_map = match serde_json::from_value::<
@@ -696,11 +683,12 @@ pub(super) async fn update_dns(
         }
     };
 
+    let new_map = by_host(new_map.into_iter().map(|(k, v)| (k, v.into_entry())));
+    if let Err(error) = new_map.validate() {
+        return unprocessable(error);
+    }
     let mut overrides = state.dns_overrides.write().await;
-    *overrides = new_map
-        .into_iter()
-        .map(|(k, v)| (k, v.into_entry()))
-        .collect();
+    *overrides = new_map;
     if let Err(e) = storage::save_dns_overrides(&state.storage_path, &overrides).await {
         return storage_error_response(e);
     }
@@ -713,12 +701,18 @@ pub(super) async fn update_dns(
 pub(super) async fn upsert_dns(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(host): axum::extract::Path<String>,
-    axum::extract::Json(entry): axum::extract::Json<
-        crate::middleware::plugins::dns_override::DnsEntry,
-    >,
+    axum::extract::Json(entry): axum::extract::Json<DnsEntry>,
 ) -> impl IntoResponse {
+    add_dns_override(&state, host, entry).await
+}
+
+async fn add_dns_override(state: &AppState, host: String, entry: DnsEntry) -> Response {
+    let added = by_host([(host, entry)]);
+    if let Err(error) = added.validate() {
+        return unprocessable(error);
+    }
     let mut overrides = state.dns_overrides.write().await;
-    overrides.insert(host, entry);
+    overrides.extend(added);
     if let Err(e) = storage::save_dns_overrides(&state.storage_path, &overrides).await {
         return storage_error_response(e);
     }
@@ -730,7 +724,7 @@ pub(super) async fn delete_dns(
     axum::extract::Path(host): axum::extract::Path<String>,
 ) -> impl IntoResponse {
     let mut overrides = state.dns_overrides.write().await;
-    if overrides.remove(&host).is_some() {
+    if overrides.remove(&host.to_ascii_lowercase()).is_some() {
         if let Err(e) = storage::save_dns_overrides(&state.storage_path, &overrides).await {
             return storage_error_response(e);
         }
@@ -845,6 +839,12 @@ mod tests {
         materialize_inline_fixture(&mut rule, &dir).await.unwrap();
         assert_eq!(rule.file_path, "users.json");
         assert!(rule.inline_body.is_none(), "inline_body must be cleared");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::metadata(dir.join(&rule.file_path)).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
         let written = tokio::fs::read_to_string(dir.join("users.json"))
             .await
             .unwrap();
@@ -909,5 +909,6 @@ mod tests {
         assert!(sanitize_fixture_name("a/b.json").is_none());
         assert!(sanitize_fixture_name("/etc/passwd").is_none());
         assert!(sanitize_fixture_name("./x").is_none());
+        assert!(sanitize_fixture_name(".oproxy-unfinished-report.json").is_none());
     }
 }

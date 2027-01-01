@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn feature_catalog_covers_protocol_features() {
         let catalog = assistant_feature_catalog();
-        for id in ["protocol_observability", "http3", "telemetry"] {
+        for id in ["protocol_observability", "http3"] {
             assert!(
                 catalog.iter().any(|feature| feature.id == id),
                 "feature catalog must document '{id}'"

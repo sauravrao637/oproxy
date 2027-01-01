@@ -4,8 +4,8 @@ const {
   Icon, SessionsTable, DetailPanel, RulesSurface, BreakpointsSurface,
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
-  ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction,
-} = window;
+  grpcResult, isFrameCut, isReplayableHeader, curlCommand, websocatCommand, copyText, decodeTextCapture, openInCompose,
+  SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, sendJson, plural, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
@@ -23,10 +23,9 @@ const ACCENT_OPTIONS = [
   { label: 'Magenta',  h: 320 },
 ];
 
-const METHODS = ['GET','POST','PUT','PATCH','DELETE','CONNECT','OPTIONS','HEAD'];
+const METHODS = ['GET','POST','PUT','PATCH','DELETE','CONNECT','OPTIONS','HEAD','OTHER'];
 const STATUS_BUCKETS = ['1','2','3','4','5','-'];
 const WORKSPACE_SURFACES = new Set(['sessions','dashboard','connections','compose','rules','breakpoints','mock','lua','inspector','dns','capture','webhooks','ca','settings']);
-const SESSION_SORT_KEYS = new Set(['idx','method','status','host','path','type','reqSize','total','ts','protocol']);
 const WIRE_BUCKETS = ['h1','h2','h3','socks'];
 const PROTO_FILTERS = [
   { key: 'h1', label: '1.1', title: 'HTTP/1.1' },
@@ -39,7 +38,7 @@ const APP_FILTERS = [
   { key: 'http', label: 'HTTP', title: 'HTTP requests' },
   { key: 'ws', label: 'WS', title: 'WebSocket' },
   { key: 'grpc', label: 'gRPC', title: 'gRPC' },
-  { key: 'tunnel', label: 'Tunnel', title: 'TCP/SOCKS tunnels' },
+  { key: 'tunnel', label: 'Tunnel', title: 'CONNECT and SOCKS5 tunnels that are not read' },
 ];
 
 function protocolToken(value) {
@@ -132,32 +131,24 @@ function sourceLabel(value) {
 const SESSION_LIST_LIMIT = 10000;
 const SESSION_RENDER_PAGE_SIZE = 250;
 
-const STATUS_TEXT = {
-  0: 'Pending',
-  101: 'Switching Protocols',
-  200: 'OK',
-  201: 'Created',
-  204: 'No Content',
-  206: 'Partial Content',
-  301: 'Moved Permanently',
-  302: 'Found',
-  304: 'Not Modified',
-  400: 'Bad Request',
-  401: 'Unauthorized',
-  403: 'Forbidden',
-  404: 'Not Found',
-  402: 'Payment Required',
-  408: 'Timeout',
-  409: 'Conflict',
-  410: 'Gone',
-  413: 'Payload Too Large',
-  422: 'Unprocessable Content',
-  429: 'Too Many Requests',
-  500: 'Internal Server Error',
-  502: 'Bad Gateway',
-  503: 'Service Unavailable',
-  504: 'Gateway Timeout',
-};
+/** What the Content column calls a media type. The first match counts, as in `media_label` of the server. */
+const CONTENT_TYPES = [
+  [/json/, 'json'],
+  [/html/, 'html'],
+  [/javascript|ecmascript/, 'js'],
+  [/css/, 'css'],
+  [/^image\//, 'image'],
+  [/font/, 'font'],
+  [/^video\//, 'video'],
+  [/^audio\//, 'audio'],
+  [/event-stream/, 'sse'],
+  [/xml/, 'xml'],
+  [/protobuf/, 'protobuf'],
+  [/form/, 'form'],
+  [/zip|x-tar|compressed/, 'archive'],
+  [/octet-stream/, 'binary'],
+  [/^text\//, 'text'],
+];
 
 function inferType(exchange) {
   if (exchange.request?.method === 'WS') return 'ws';
@@ -166,19 +157,11 @@ function inferType(exchange) {
   if (protocolToken(proto.downstream) === 'socks5' || protocolToken(proto.body_mode) === 'tunnel') return 'tunnel';
   if (protocolToken(proto.application) === 'grpc') return 'grpc';
   const headers = exchange.response?.headers || exchange.request?.headers || {};
-  const contentType = Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '';
-  const mime = String(contentType).split(';')[0].trim().toLowerCase();
+  const mime = (headerValues(headers, 'content-type')[0] || '').split(';')[0].trim().toLowerCase();
   if (exchange.inspector_data?.graphql) return 'graphql';
   if (exchange.inspector_data?.grpc) return 'grpc';
-  if (mime.includes('json')) return 'json';
-  if (mime.includes('html')) return 'html';
-  if (mime.includes('javascript')) return 'js';
-  if (mime.includes('css')) return 'css';
-  if (mime.startsWith('image/')) return 'image';
-  if (mime.includes('event-stream')) return 'sse';
-  if (mime.includes('xml')) return 'xml';
-  if (mime.startsWith('text/')) return 'text';
-  return exchange.response ? 'http' : 'pending';
+  if (!mime) return exchange.response ? 'none' : 'pending';
+  return CONTENT_TYPES.find(([pattern]) => pattern.test(mime))?.[1] || mime.split('/').pop().replace(/^x-/, '');
 }
 
 function protocolIdentity(exchange, inferredType, parts) {
@@ -192,7 +175,9 @@ function protocolIdentity(exchange, inferredType, parts) {
   const method = String(req.method || '').toUpperCase();
   const type = protocolToken(inferredType);
 
-  const wireProtocol = protocolLabel(ctx?.downstream || downstream || metrics.protocol || req.version || 'HTTP/1.1') || 'HTTP/1.1';
+  // The context does not tell the two versions of HTTP/1 apart.
+  const version = protocolToken(downstream) === 'http10' ? downstream : ctx?.downstream;
+  const wireProtocol = protocolLabel(version || downstream || metrics.protocol || req.version || 'HTTP/1.1') || 'HTTP/1.1';
   const appProtocol = app === 'grpc' || type === 'grpc'
     ? 'gRPC'
     : (wire === 'websocket' || bodyMode === 'frames' || method === 'WS')
@@ -250,7 +235,7 @@ function normalizeInspectorData(data) {
       kind: 'jwt',
       header: data.jwt.header || {},
       payload: data.jwt.claims || {},
-      valid: !data.jwt.alg_none_warning,
+      unsigned: !!data.jwt.alg_none_warning,
       expired: !!data.jwt.expired,
       expAt: data.jwt.expired ? null : (data.jwt.claims?.exp || null),
       expiresIn: (() => {
@@ -272,9 +257,6 @@ function normalizeInspectorData(data) {
       type: data.graphql.operation_type || 'unknown',
       operation: data.graphql.operation_name || '(anonymous)',
       variables: data.graphql.variables || {},
-      fields: data.graphql.variables && typeof data.graphql.variables === 'object'
-        ? Object.keys(data.graphql.variables).length
-        : 0,
     };
   }
   if (data.grpc) {
@@ -283,6 +265,8 @@ function normalizeInspectorData(data) {
       kind: 'grpc',
       service: data.grpc.service || '(unknown service)',
       rpc: data.grpc.method || '(unknown method)',
+      status: data.grpc.grpc_status,
+      statusMessage: data.grpc.grpc_status_message,
       // Full ordered, direction-aware message stream for the timeline view.
       messages,
       reqCount: messages.filter(m => m.direction === 'request').length,
@@ -294,6 +278,15 @@ function normalizeInspectorData(data) {
   return null;
 }
 
+/** How the time of an exchange was spent, in parts that add up to all of it. */
+function phasesOf(metrics) {
+  const { dns_ms: dns, tcp_connect_ms: tcp, tls_ms: tls, latency_ms: total = 0 } = metrics;
+  const firstByte = metrics.ttfb_ms ?? total;
+  const body = metrics.body_ms ?? Math.max(0, total - firstByte);
+  const setup = (dns || 0) + (tcp || 0) + (tls || 0);
+  return { held: Math.max(0, total - firstByte - body), dns, tcp, tls, wait: Math.max(0, firstByte - setup), body };
+}
+
 function adaptExchange(exchange, idx) {
   const req = exchange.request || {};
   const res = exchange.response || null;
@@ -301,48 +294,69 @@ function adaptExchange(exchange, idx) {
   const parts = parseUrlParts(req.uri || res?.request_uri || '/', req.host);
   const reqHeadersRaw = req.headers || {};
   const resHeadersRaw = res?.headers || {};
-  const reqContentType = reqHeadersRaw['content-type'] || reqHeadersRaw['Content-Type'] || '';
-  const resContentType = resHeadersRaw['content-type'] || resHeadersRaw['Content-Type'] || '';
+  const reqContentType = headerValues(reqHeadersRaw, 'content-type')[0] || '';
+  const resContentType = headerValues(resHeadersRaw, 'content-type')[0] || '';
+  const reqText = decodeTextCapture(req, reqContentType);
+  const resText = decodeTextCapture(res, resContentType);
   const status = metrics.status_code || res?.status || 0;
-  const ttfb = metrics.ttfb_ms || metrics.latency_ms || 0;
-  const body = metrics.body_ms || Math.max(0, (metrics.latency_ms || 0) - ttfb);
   const inferredType = inferType(exchange);
   const protocol = protocolIdentity(exchange, inferredType, parts);
-  const tags = [
+  const tags = [...new Set([
     ...(exchange.tags || []),
     exchange.inspector_data?.jwt ? 'jwt' : null,
     exchange.inspector_data?.graphql ? 'graphql' : null,
     (exchange.inspector_data?.grpc || protocol.protoBucket === 'grpc') ? 'grpc' : null,
     protocol.protoBucket === 'ws' ? 'ws' : null,
-    parts.scheme === 'https' ? 'mitm' : null,
-  ].filter(Boolean);
+  ].filter(Boolean))];
+  const ts = Date.parse(exchange.timestamp || exchange.updated_at || new Date().toISOString());
+  const wsFrames = exchange.ws_frames || [];
+  const isWs = protocol.appBucket === 'ws';
+  const frameBytes = direction => wsFrames.reduce((sum, f) => sum + (f.direction === direction ? f.payload_len : 0), 0);
+  // A socket is open for as long as its frames show.
+  const total = Math.max(metrics.latency_ms || 0, isWs && wsFrames.length > 0 ? Date.parse(wsFrames.at(-1).timestamp) - ts : 0);
+  const grpc = exchange.inspector_data?.grpc;
+  const paused = !!exchange.paused_at;
+  // Nothing more will arrive for an imported request.
+  const isLive = exchange.source !== 'imported' && !exchange.metrics;
+  const pending = isLive && !res && !paused && !isWs;
+  const arriving = isLive && !!res;
   return {
     id: exchange.id || `live_${idx}`,
     idx: idx + 1,
-    ts: Date.parse(exchange.timestamp || exchange.updated_at || new Date().toISOString()),
+    ts,
     scheme: parts.scheme,
     url: parts.url,
     method: (req.method || 'GET').toUpperCase(),
-    displayMethod: protocol.appBucket === 'ws' ? 'GET' : (req.method || 'GET').toUpperCase(),
+    displayMethod: isWs ? 'GET' : (req.method || 'GET').toUpperCase(),
     host: parts.host,
     path: parts.path,
     query: parts.query,
+    // The address without its secrets, for display.
+    shownUrl: redactText(parts.url),
+    shownPath: redactText(parts.path),
+    shownQuery: redactText(parts.query),
     status,
-    statusText: STATUS_TEXT[status] || '',
+    // A failed call is a failure, although its HTTP status says 200.
+    grpcFailure: !['0', '', null, undefined].includes(grpc?.grpc_status)
+      ? grpcResult({ status: grpc.grpc_status, statusMessage: grpc.grpc_status_message })
+      : null,
     type: inferredType,
-    reqSize: metrics.request_size_bytes || req.body_bytes || (req.body ? String(req.body).length : 0),
-    resSize: metrics.response_size_bytes || res?.body_bytes || (res?.body ? String(res.body).length : 0),
-    total: metrics.latency_ms || 0,
-    ttfb,
-    timing: { dns: 0, tcp: 0, tls: 0, ttfb, body },
+    reqSize: isWs && wsFrames.length > 0 ? frameBytes('ClientToServer') : metrics.request_size_bytes || req.full_size || req.body_bytes || (req.body ? String(req.body).length : 0),
+    resSize: isWs && wsFrames.length > 0 ? frameBytes('ServerToClient') : metrics.response_size_bytes || res?.body_bytes || (res?.body ? String(res.body).length : 0),
+    // How the body came over the wire, if it was compressed.
+    encoding: metrics.content_encoding,
+    encodedSize: metrics.encoded_size_bytes,
+    total,
+    ttfb: metrics.ttfb_ms ?? metrics.latency_ms ?? 0,
+    timing: phasesOf(metrics),
+    upstreamProtocol: isWs ? null : metrics.protocol,
     tags,
-    // paused_at is only set by the breakpoint middleware when a rule is actively holding the request.
-    // A request with no response but no paused_at is simply in-flight (pending).
-    paused: !!exchange.paused_at,
-    pending: !res && !exchange.paused_at && (req.method || 'GET').toUpperCase() !== 'WS',
+    paused,
+    pending,
+    unfinished: paused || pending || arriving,
     note: exchange.note || '',
     // Captured WebSocket frames (empty for non-WS exchanges).
-    wsFrames: exchange.ws_frames || [],
+    wsFrames,
     protocolContext: protocol.protocolContext,
     wireProtocol: protocol.wireProtocol,
     appProtocol: protocol.appProtocol,
@@ -357,15 +371,23 @@ function adaptExchange(exchange, idx) {
     commandLabel: protocol.appBucket === 'ws' ? 'websocat' : protocol.appBucket === 'tunnel' ? null : 'cURL',
     rawCommandLabel: protocol.appBucket === 'ws' ? 'raw websocat' : protocol.appBucket === 'tunnel' ? null : 'raw cURL',
     remote: req.remote_addr || '',
-    cipher: parts.scheme === 'https' ? 'TLS' : '',
     reqHeadersRaw,
     resHeadersRaw,
-    reqBodyRaw: req.body || '',
-    resBodyRaw: res?.body || '',
+    // The bodies exactly as recorded, for replaying and saving. The fields after
+    // these are for display.
+    reqCapture: { body: req.body || '', body_encoding: req.body_encoding },
+    incomplete: isWs ? wsFrames.some(f => isClientMessage(f) && isFrameCut(f)) : req.full_size != null,
+    resCapture: { body: res?.body || '', body_encoding: res?.body_encoding },
+    reqBodyRaw: reqText ?? req.body,
+    reqBodyEncoding: reqText === null ? 'base64' : null,
+    resBodyRaw: resText ?? res.body,
+    resBodyEncoding: resText === null ? 'base64' : null,
     reqHeaders: redactHeaders(reqHeadersRaw),
     resHeaders: redactHeaders(resHeadersRaw),
-    reqBody: redactBodyText(req.body || '', reqContentType),
-    resBody: redactBodyText(res?.body || '', resContentType),
+    resTrailersRaw: res?.trailers || {},
+    resTrailers: redactHeaders(res?.trailers || {}),
+    reqBody: reqText === null ? '' : redactBodyText(reqText, reqContentType),
+    resBody: resText === null ? '' : redactBodyText(resText, resContentType),
     inspector: normalizeInspectorData(exchange.inspector_data),
     flow: exchange.flow || [],
     rewriteApplied: tags.includes('rewrite') ? 'rewrite applied' : '',
@@ -373,33 +395,16 @@ function adaptExchange(exchange, idx) {
 }
 
 function headerItems(headers) {
-  return Object.entries(headers || {})
+  return headerEntries(headers)
     .filter(([k]) => {
       const key = k.toLowerCase();
-      return !['host', 'content-length', 'connection', 'proxy-connection'].includes(key) && !key.startsWith('x-oproxy-');
+      return !['host', 'content-length', 'connection', 'proxy-connection'].includes(key) && key !== 'x-oproxy-admin-token';
     })
-    .map(([key, value], i) => ({ id: `h_${Date.now()}_${i}`, on: true, key, value: String(value) }));
+    .map(([key, value], i) => ({ id: `h_${Date.now()}_${i}`, on: true, key, value }));
 }
 
 function replayableHeaders(headers) {
   return Object.fromEntries(Object.entries(headers || {}).filter(([k]) => isReplayableHeader(k)));
-}
-
-function isReplayableHeader(name) {
-  const key = String(name || '').toLowerCase();
-  return ![
-    'host',
-    'content-length',
-    'connection',
-    'keep-alive',
-    'proxy-authenticate',
-    'proxy-authorization',
-    'proxy-connection',
-    'te',
-    'trailer',
-    'transfer-encoding',
-    'upgrade',
-  ].includes(key) && !key.startsWith('x-oproxy-');
 }
 
 function sessionToComposeRequest(s) {
@@ -407,44 +412,40 @@ function sessionToComposeRequest(s) {
   if (bucket === 'tunnel') return null;
   const kind = bucket === 'ws' ? 'websocket' : bucket === 'grpc' ? 'grpc' : 'http';
   const headers = s.reqHeadersRaw ?? s.reqHeaders ?? {};
+  const messages = kind === 'websocket' ? clientMessages(s) : [];
   return {
-    importId: `${s.id}_${Date.now()}`,
-    name: `${s.method} ${s.host}${s.path || '/'}`,
+    name: `${s.host}${s.path || '/'}`,
     kind,
     method: kind === 'grpc' ? 'POST' : s.method,
     url: s.url,
     headers: headerItems(headers),
     params: [],
-    body: s.reqBodyRaw ?? s.reqBody ?? '',
+    body: s.reqCapture?.body || '',
+    bodyEncoding: s.reqCapture?.body_encoding,
     bodyMode: 'raw',
-    contentType: headers['content-type'] || headers['Content-Type'] || (kind === 'grpc' ? 'application/grpc+proto' : 'application/json'),
-    wsFrames: kind === 'websocket' ? wsFramesForCompose(s) : undefined,
+    contentType: headerValues(headers, 'content-type')[0] || (kind === 'grpc' ? 'application/grpc+proto' : 'application/json'),
+    wsFrames: messages.length > 0 ? messages : [{ opcode: 'text', payload: '' }],
+    incomplete: s.incomplete,
   };
-}
-
-function shellQuote(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
 function buildCurlFromSession(s) {
   const bucket = s.appBucket || appBucketOf(s.appProtocol, s);
   if (bucket === 'ws') return buildWebsocketCommandFromSession(s, false);
   if (bucket === 'tunnel') return '';
-  const parts = ['curl'];
-  if (bucket === 'grpc') parts.push('--http2');
-  const method = bucket === 'grpc' ? 'POST' : s.method;
-  if (method && method !== 'GET') parts.push('-X', shellQuote(method));
-  Object.entries(s.reqHeaders || {})
-    .filter(([k]) => isReplayableHeader(k))
-    .forEach(([k, v]) => parts.push('-H', shellQuote(`${k}: ${v}`)));
-  if (bucket === 'grpc' && !Object.keys(s.reqHeaders || {}).some(k => k.toLowerCase() === 'content-type')) {
-    parts.push('-H', shellQuote('Content-Type: application/grpc+proto'));
+  const headers = headerEntries(s.reqHeaders).filter(([name]) => isReplayableHeader(name));
+  if (bucket === 'grpc' && !headers.some(([name]) => name.toLowerCase() === 'content-type')) {
+    headers.push(['Content-Type', 'application/grpc+proto']);
   }
-  if (s.reqBody !== undefined && s.reqBody !== null && s.reqBody !== '') {
-    parts.push('--data-raw', shellQuote(s.reqBody));
-  }
-  parts.push(shellQuote(s.url));
-  return parts.join(' ');
+  const bodyEncoding = s.reqCapture?.body_encoding;
+  return curlCommand({
+    kind: bucket,
+    method: bucket === 'grpc' ? 'POST' : s.method,
+    url: s.shownUrl,
+    headers,
+    body: bodyEncoding ? s.reqCapture.body : s.reqBody,
+    bodyEncoding,
+  });
 }
 
 function buildRawCurlFromSession(s) {
@@ -453,19 +454,18 @@ function buildRawCurlFromSession(s) {
   if (bucket === 'tunnel') return '';
   return buildCurlFromSession({
     ...s,
+    shownUrl: s.url,
     reqHeaders: s.reqHeadersRaw ?? s.reqHeaders,
     reqBody: s.reqBodyRaw ?? s.reqBody,
   });
 }
 
 function buildWebsocketCommandFromSession(s, raw = false) {
-  const headers = raw ? (s.reqHeadersRaw ?? s.reqHeaders) : s.reqHeaders;
-  const parts = ['websocat'];
-  Object.entries(headers || {})
-    .filter(([k]) => isReplayableHeader(k))
-    .forEach(([k, v]) => parts.push('-H', shellQuote(`${k}: ${v}`)));
-  parts.push(shellQuote(s.url));
-  return parts.join(' ');
+  const headers = headerEntries(raw ? (s.reqHeadersRaw ?? s.reqHeaders) : s.reqHeaders);
+  return websocatCommand({
+    url: raw ? s.url : s.shownUrl,
+    headers: headers.filter(([name]) => isReplayableHeader(name)),
+  });
 }
 
 function isClientWsFrame(frame) {
@@ -473,73 +473,24 @@ function isClientWsFrame(frame) {
   return dir === 'client' || dir === 'request' || dir === 'clienttoserver' || dir === 'outbound';
 }
 
-function wsFramePayload(frame) {
-  return frame?.payload ?? frame?.payload_text ?? frame?.text ?? '';
-}
+const hexToBase64 = hex => btoa((hex.match(/../g) || []).map(byte => String.fromCharCode(parseInt(byte, 16))).join(''));
 
-function wsOpcodeLabel(opcode) {
-  if (opcode === 1 || opcode === '1') return 'text';
-  if (opcode === 2 || opcode === '2') return 'binary';
-  if (opcode === 8 || opcode === '8') return 'close';
-  if (opcode === 9 || opcode === '9') return 'ping';
-  if (opcode === 10 || opcode === '10') return 'pong';
-  return opcode || 'text';
-}
+const WS_MESSAGES = { 1: 'text', 2: 'binary' };
 
-function wsFramesForCompose(s) {
-  const frames = (s.wsFrames || []).filter(isClientWsFrame);
-  return (frames.length ? frames : [{ opcode: 'text', payload: '' }]).map((frame, idx) => ({
-    id: `wf_${Date.now()}_${idx}`,
-    on: true,
-    opcode: wsOpcodeLabel(frame.opcode),
-    payload: wsFramePayload(frame),
+/** Whether a client sent this as a message. Pings and the closing belong to its connection. */
+const isClientMessage = frame => isClientWsFrame(frame) && frame.opcode in WS_MESSAGES;
+
+function clientMessages(s) {
+  return s.wsFrames.filter(isClientMessage).map(frame => ({
+    opcode: WS_MESSAGES[frame.opcode],
+    payload: frame.payload_text ?? hexToBase64(frame.payload_hex || ''),
   }));
 }
 
-// Client-side sort that mirrors the backend sort_sessions logic (api/mod.rs).
-// Used after incremental merges so new sessions land in the correct display position
-// without waiting for a full reload.
-function clientSortSessions(sessions, sort) {
-  const { key, dir } = sort;
-  const cmp = (a, b) => {
-    switch (key) {
-      case 'idx': case 'ts': return a.ts - b.ts;
-      case 'method': return a.method.localeCompare(b.method);
-      case 'status': return a.status - b.status;
-      case 'host':   return a.host.localeCompare(b.host);
-      case 'path':   return a.path.localeCompare(b.path);
-      case 'type':   return a.type.localeCompare(b.type);
-      case 'protocol': return a.proto.localeCompare(b.proto);
-      case 'reqSize': return (a.reqSize || 0) - (b.reqSize || 0);
-      case 'total':  return a.total - b.total;
-      default:       return a.ts - b.ts;
-    }
-  };
-  sessions.sort((a, b) => {
-    const result = cmp(a, b);
-    return dir === 'desc' ? -result : result;
-  });
-}
-
-function copyText(text) {
-  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
-  else fallbackCopy(text);
-}
-
-function fallbackCopy(text) {
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand('copy');
-  ta.remove();
-}
-
-async function downloadHar(ids = null, filename = 'oproxy-session.har') {
+async function downloadHar({ ids, name, raw }) {
   const params = new URLSearchParams();
   if (ids?.length) params.set('ids', ids.join(','));
+  if (raw) params.set('raw', 'true');
   const suffix = params.toString() ? `?${params}` : '';
   const res = await fetch(`/admin/sessions/export/har${suffix}`);
   if (!res.ok) throw new Error(await res.text());
@@ -547,10 +498,56 @@ async function downloadHar(ids = null, filename = 'oproxy-session.har') {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = `${name}${raw ? '-raw' : ''}.har`;
   a.click();
   URL.revokeObjectURL(url);
 }
+
+/** Export button with a redacted (default) and a raw choice. */
+function HarExportButton({ getIds, name, children, ...button }) {
+  const [menu, setMenu] = React.useState(null);
+  const save = async (raw) => {
+    if (raw && !await confirmAction(
+      'Export unredacted data? The file will contain any passwords, tokens and cookies in these sessions.',
+      'Export raw', 'warn',
+    )) return;
+    downloadHar({ ids: getIds?.(), name, raw }).catch(showDownloadError);
+  };
+  const toggle = (event) => {
+    const { left, bottom } = event.currentTarget.getBoundingClientRect();
+    setMenu(menu ? null : {
+      x: left,
+      y: bottom + 4,
+      title: 'Export as HAR',
+      items: [
+        { id: 'redacted', icon: 'shield', label: 'Redacted: hides secrets, leaves out images', onSelect: () => save(false) },
+        { id: 'raw', icon: 'download', label: 'Raw: everything, including secrets', onSelect: () => save(true) },
+      ],
+    });
+  };
+  return (
+    <>
+      <button
+        {...button}
+        aria-haspopup="menu"
+        aria-expanded={!!menu}
+        // Keep the open menu's click-outside handler from closing it first,
+        // so this click closes it instead of reopening it.
+        onMouseDown={event => menu && event.stopPropagation()}
+        onClick={toggle}
+      >
+        {children}
+      </button>
+      {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
+    </>
+  );
+}
+
+const NARROW = window.matchMedia('(max-width: 980px)');
+const useNarrowWindow = () => React.useSyncExternalStore(
+  changed => { NARROW.addEventListener('change', changed); return () => NARROW.removeEventListener('change', changed); },
+  () => NARROW.matches,
+);
 
 function clientProxyAddress(cfg) {
   if (!cfg) return '—';
@@ -618,38 +615,6 @@ async function loadRuntimePart(label, url, parse) {
   }
 }
 
-// Parse search query into structured terms, mirroring Rust parse_search_query.
-// Supported prefixes: tag:, host:, method:, status:  — else plain text substring.
-function parseSearch(query) {
-  return query.trim().split(/\s+/).filter(Boolean).map(token => {
-    const lower = token.toLowerCase();
-    if (lower.startsWith('tag:'))    return { kind: 'tag',    val: lower.slice(4) };
-    if (lower.startsWith('host:'))   return { kind: 'host',   val: lower.slice(5) };
-    if (lower.startsWith('method:')) return { kind: 'method', val: lower.slice(7) };
-    if (lower.startsWith('status:')) {
-      const n = parseInt(lower.slice(7), 10);
-      return isNaN(n) ? { kind: 'text', val: lower.slice(7) } : { kind: 'status', val: n };
-    }
-    return { kind: 'text', val: lower };
-  });
-}
-
-function sessionMatchesTerms(s, terms) {
-  return terms.every(({ kind, val }) => {
-    switch (kind) {
-      case 'tag':    return s.tags.some(t => t.toLowerCase().includes(val));
-      case 'host':   return s.host.toLowerCase().includes(val);
-      case 'method': return s.method.toLowerCase() === val;
-      case 'status': return s.status === val;
-      case 'text':
-      default: {
-        const hay = (s.url + ' ' + s.method + ' ' + s.host + ' ' + s.type + ' ' + s.tags.join(' ')).toLowerCase();
-        return hay.includes(val);
-      }
-    }
-  });
-}
-
 function normalizeWorkspaceMethods(methods) {
   const allowed = new Set(METHODS);
   const picked = new Set((methods || []).map(m => String(m).toUpperCase()).filter(m => allowed.has(m)));
@@ -667,11 +632,8 @@ function activeSelection(values, allValues) {
 }
 
 function normalizeWorkspaceSort(sort) {
-  // 'idx' is no longer a user-visible sort (SEQ column removed). Treat it as 'ts'.
-  const rawKey = SESSION_SORT_KEYS.has(sort?.key) ? sort.key : 'ts';
-  const key = rawKey === 'idx' ? 'ts' : rawKey;
-  const dir = sort?.dir === 'asc' ? 'asc' : 'desc';
-  return { key, dir };
+  const key = sort?.key === 'reqSize' ? 'size' : sort?.key;
+  return SORT_VALUES[key] ? { key, dir: sort.dir === 'asc' ? 'asc' : 'desc' } : DEFAULT_SORT;
 }
 
 function workspaceViewSnapshot({ activeRail, search, regexMode, methodFilter, statusFilter, wireFilter, appFilter, hostFocus, hostFilter, sort, viewMode, selectedId }) {
@@ -715,6 +677,30 @@ function workspaceSnapshotFromState(workspace) {
   };
 }
 
+/**
+ * The request for the sessions that match what the list is filtered by. The server
+ * sorts too, as it holds more sessions than the list may show.
+ */
+function sessionListUrl({ search, regexMode, methodFilter, statusFilter, hostFocus, hostFilter, sort }, since) {
+  const params = new URLSearchParams({ limit: String(SESSION_LIST_LIMIT), sort_key: sort.key, sort_dir: sort.dir });
+  if (search.trim()) params.set('q', search);
+  if (regexMode) params.set('regex', 'true');
+  if (methodFilter.size > 0) params.set('methods', [...methodFilter].join(','));
+  if (statusFilter.size > 0) params.set('status_buckets', [...statusFilter].join(','));
+  if (hostFocus.length > 0) params.set('host_focus', hostFocus.join(','));
+  if (hostFilter) params.set('host_filter', hostFilter);
+  if (since) params.set('since', since);
+  return `/api/sessions?${params}`;
+}
+
+/** The parts of `next` that differ from `prev`, which another tab may have changed since. */
+function changedParts(prev, next) {
+  const parts = Object.entries(next).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(prev[key]));
+  return Object.fromEntries(parts);
+}
+
+const NO_SESSIONS = { total: 0, overview: { status_buckets: {}, hosts: {}, bytes: 0 }, queryError: null };
+
 function App() {
   const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
 
@@ -739,64 +725,62 @@ function App() {
   const [sseConnected, setSseConnected] = React.useState(false);
   // proxyDown becomes true ~4 s after SSE goes offline, to avoid flicker on startup/reconnect.
   const [proxyDown, setProxyDown] = React.useState(false);
-  const [sort, setSort] = React.useState({ key: 'ts', dir: 'desc' });
+  const [sort, setSort] = React.useState(DEFAULT_SORT);
   const [activeRail, setActiveRail] = React.useState('sessions');
+  // The tab of the Rules page to open. A new object asks for it again.
   const [rulesTab, setRulesTab] = React.useState(null);
+  React.useEffect(() => { if (activeRail !== 'rules') setRulesTab(null); }, [activeRail]);
   const [assistantOpen, setAssistantOpen] = React.useState(false);
+  // Once opened, the panel is only hidden, which keeps the chat and what waits for approval.
+  const assistantUsed = React.useRef(false);
+  assistantUsed.current ||= assistantOpen;
   const [assistantAttachment, setAssistantAttachment] = React.useState(null);
   const [regexMode, setRegexMode] = React.useState(false);
   const [showShortcuts, setShowShortcuts] = React.useState(false);
+  const narrow = useNarrowWindow();
+  // Two panels side by side need more room than a tablet has.
+  const split = narrow ? 'horizontal' : t.split;
   const [tinyViewport, setTinyViewport] = React.useState(false);
   const [viewMode, setViewMode] = React.useState('sequence'); // sequence | structure
   const [bulkSel, setBulkSel] = React.useState(new Set());
-  const [composeRequest, setComposeRequest] = React.useState(null);
+  const [comparing, setComparing] = React.useState(null);
+  const [showSaved, setShowSaved] = React.useState(false);
   const [createFromTarget, setCreateFromTarget] = React.useState(null); // { action, prefill }
-  const [runtime, setRuntime] = React.useState({ config: null, throttle: null, socks5: null, caBytes: 0, breakpointHeld: 0, errors: {} });
+  const [runtime, setRuntime] = React.useState({ config: null, throttle: null, capture: null, socks5: null, caBytes: 0, breakpointHeld: 0, errors: {} });
   const [sessionsError, setSessionsError] = React.useState(null);
-  const [sessionMeta, setSessionMeta] = React.useState({ total: 0, filtered_total: 0, facets: null });
+  const [sessionMeta, setSessionMeta] = React.useState(NO_SESSIONS);
   const [renderLimit, setRenderLimit] = React.useState(SESSION_RENDER_PAGE_SIZE);
   const [detailById, setDetailById] = React.useState({});
   const [workspaceHydrated, setWorkspaceHydrated] = React.useState(false);
   const mainRef = React.useRef(null);
   const [splitSize, setSplitSize] = React.useState({ detailW: 560, detailH: 360 });
-  const lastFetchRef = React.useRef(null);    // Date of last full or incremental session fetch
+  const listTimeRef = React.useRef(null);     // the server's time of the last session list
+  const listQueueRef = React.useRef({ last: Promise.resolve(), waiting: {} });
   const sessionsRef = React.useRef([]);        // always-current sessions array (no stale closure)
   const selectedIdRef = React.useRef(null);    // always-current selectedId
-  const sortRef = React.useRef(sort);          // always-current sort (used inside fetchIncremental callback)
+  const viewRef = React.useRef(null);          // always-current filters
   const renderWindowResetKeyRef = React.useRef(null);
-  const workspaceVersionRef = React.useRef(null);
   const workspaceSnapshotRef = React.useRef(null);
   const [detailVersion, setDetailVersion] = React.useState(0); // bumped to force detail re-fetch
   // Keep refs in sync on every render (standard "latest-value ref" pattern).
   sessionsRef.current = sessions;
-  sortRef.current = sort;
+  viewRef.current = { search, regexMode, methodFilter, statusFilter, hostFocus, hostFilter, sort };
   selectedIdRef.current = selectedId;
 
   const applyWorkspaceState = React.useCallback((workspace) => {
     const snapshot = workspaceSnapshotFromState(workspace);
-    workspaceVersionRef.current = Number.isFinite(workspace?.version) ? workspace.version : null;
-    // Store the snapshot ref using the SERVER's raw sort key so that any client-side
-    // key migration (e.g. idx→ts) produces a diff and triggers a workspace PATCH to
-    // persist the migrated value back to the server.
-    const rawSortKey = workspace?.sessions_view?.sort?.key;
-    const serializedSessionsView = {
-      ...snapshot.sessions_view,
-      methods: snapshot.sessions_view.methods.length === 0 ? METHODS : snapshot.sessions_view.methods,
-      status_buckets: snapshot.sessions_view.status_buckets.length === 0 ? STATUS_BUCKETS : snapshot.sessions_view.status_buckets,
-    };
-    const snapshotForRef = {
+    const { methods, status_buckets } = snapshot.sessions_view;
+    workspaceSnapshotRef.current = {
       ...snapshot,
       sessions_view: {
-        ...serializedSessionsView,
-        sort: rawSortKey && rawSortKey !== snapshot.sessions_view.sort.key
-          ? { key: rawSortKey, dir: workspace.sessions_view.sort.dir }
-          : snapshot.sessions_view.sort,
+        ...snapshot.sessions_view,
+        methods: methods.length === 0 ? METHODS : methods,
+        status_buckets: status_buckets.length === 0 ? STATUS_BUCKETS : status_buckets,
       },
     };
-    workspaceSnapshotRef.current = JSON.stringify(snapshotForRef);
     setActiveRail(snapshot.active_surface);
     const rulesTabHint = workspace?.feature_views?.rules?.tab;
-    if (rulesTabHint) setRulesTab(rulesTabHint);
+    if (rulesTabHint) setRulesTab({ tab: rulesTabHint });
     setSearch(snapshot.sessions_view.query);
     setRegexMode(snapshot.sessions_view.regex);
     setMethodFilter(new Set(snapshot.sessions_view.methods));
@@ -832,81 +816,80 @@ function App() {
     loadWorkspace();
   }, [loadWorkspace]);
 
-  const loadSessions = React.useCallback(async () => {
-    try {
-      const params = new URLSearchParams({ workspace_view: 'current', limit: String(SESSION_LIST_LIMIT) });
-      const res = await fetch(`/api/sessions?${params}`);
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      const live = (data.sessions || []).map((s, i) => adaptExchange(s, i));
-      lastFetchRef.current = new Date();
-      setSessionsError(null);
-      setSessionMeta({
-        total: data.total ?? live.length,
-        filtered_total: data.filtered_total ?? live.length,
-        facets: data.facets || null,
-      });
-      setSessions(live);
-      setSelectedId(prev => prev && live.some(s => s.id === prev) ? prev : live[0]?.id || null);
-    } catch (err) {
-      console.warn('Failed to load live sessions', err);
-      setSessionsError(err);
-      setSessionMeta({ total: 0, filtered_total: 0, facets: null });
-      setSessions([]);
-      setSelectedId(null);
-    }
+  const listSessions = React.useCallback(async (since) => {
+    const res = await fetch(sessionListUrl(viewRef.current, since));
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    listTimeRef.current = data.as_of;
+    setSessionsError(null);
+    setSessionMeta({ total: data.total, overview: data.overview, queryError: data.query_error || null });
+    return data;
   }, []);
 
-  const fetchIncremental = React.useCallback(async () => {
-    if (!lastFetchRef.current) { loadSessions(); return; }
-    const since = new Date(lastFetchRef.current.getTime() - 2000);
-    try {
-      const params = new URLSearchParams({ workspace_view: 'current', since: since.toISOString(), limit: String(SESSION_LIST_LIMIT) });
-      const res = await fetch(`/api/sessions?${params}`);
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      lastFetchRef.current = new Date();
-      const updated = data.sessions || [];
-      if (updated.length === 0) return;
-      setSessions(prev => {
-        const idxMap = new Map(prev.map((s, i) => [s.id, i]));
-        const next = [...prev];
-        let hadNew = false;
-        for (const ex of updated) {
-          const existingIdx = idxMap.get(ex.id) ?? -1;
-          const adapted = adaptExchange(ex, existingIdx >= 0 ? existingIdx : next.length);
-          if (existingIdx >= 0) {
-            next[existingIdx] = adapted;
-          } else {
-            if (next.length >= SESSION_LIST_LIMIT) next.shift();
-            next.push(adapted);
-            hadNew = true;
-          }
-        }
-        // Re-sort after any insertion so new sessions appear in the correct position
-        // (e.g. newest-first with ts desc) without requiring a full reload.
-        if (hadNew) clientSortSessions(next, sortRef.current);
-        return next;
-      });
-      // Invalidate detail cache for updated sessions so the panel gets fresh data.
-      setDetailById(prev => {
-        const next = { ...prev };
-        for (const ex of updated) delete next[ex.id];
-        return next;
-      });
-      // If the currently-selected session was updated, bump version to re-fetch its detail.
-      if (updated.some(ex => ex.id === selectedIdRef.current)) {
+  /**
+   * Asks for the session list once at a time. A request that still waits will find
+   * the latest changes, so there is never a second one of its kind behind it.
+   */
+  const queueList = React.useCallback((kind, ask) => {
+    const queue = listQueueRef.current;
+    return queue.waiting[kind] ??= queue.last = queue.last.then(() => {
+      queue.waiting[kind] = null;
+      return ask();
+    });
+  }, []);
+
+  const loadSessions = React.useCallback(() => {
+    const load = async () => {
+      try {
+        const live = (await listSessions()).sessions.map(adaptExchange);
+        setSessions(live);
+        setSelectedId(prev => live.some(s => s.id === prev) ? prev : null);
         setDetailVersion(v => v + 1);
+      } catch (err) {
+        console.warn('Failed to load live sessions', err);
+        setSessionsError(err);
+        setSessionMeta(NO_SESSIONS);
+        setSessions([]);
+        setSelectedId(null);
       }
-    } catch (err) {
+    };
+    return queueList('load', load);
+  }, [listSessions, queueList]);
+
+  const fetchIncremental = React.useCallback(() => {
+    const update = async () => {
+      // Changes reach the list a moment after they are made.
+      const since = new Date(Date.parse(listTimeRef.current) - 2000).toISOString();
+      const { sessions: updated, not_matching: hidden, total } = await listSessions(since);
+      const rows = new Map(sessionsRef.current.map(s => [s.id, s]));
+      hidden.forEach(id => rows.delete(id));
+      for (const ex of updated) rows.set(ex.id, adaptExchange(ex, (rows.get(ex.id)?.idx || rows.size + 1) - 1));
+      // The oldest sessions make room for new ones once oproxy holds enough, and
+      // all are gone after a restart.
+      if (rows.size > total) return void loadSessions();
+      const changed = [...hidden, ...updated.map(ex => ex.id)];
+      if (changed.length === 0) return;
+      setDetailById(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => id === selectedIdRef.current || !changed.includes(id))));
+      if (changed.includes(selectedIdRef.current)) setDetailVersion(v => v + 1);
+      const all = [...rows.values()];
+      sessionsRef.current = all.length > SESSION_LIST_LIMIT
+        ? sortSessions(all, viewRef.current.sort).slice(0, SESSION_LIST_LIMIT)
+        : all;
+      setSessions(sessionsRef.current);
+    };
+    return queueList('update', () => update().catch(err => {
       console.warn('Incremental fetch failed, falling back to full reload', err);
       loadSessions();
-    }
-  }, [loadSessions]);
+    }));
+  }, [listSessions, loadSessions, queueList]);
 
+  // A new filter needs a new list. Only typing is worth waiting for.
+  const listKey = sessionListUrl(viewRef.current);
   React.useEffect(() => {
-    loadSessions();
-  }, [loadSessions]);
+    if (!workspaceHydrated) return undefined;
+    const timer = setTimeout(loadSessions, listTimeRef.current ? 150 : 0);
+    return () => clearTimeout(timer);
+  }, [workspaceHydrated, listKey, loadSessions]);
 
   React.useEffect(() => {
     if (!workspaceHydrated) return undefined;
@@ -924,45 +907,35 @@ function App() {
       viewMode,
       selectedId,
     });
-    const signature = JSON.stringify(patch);
-    if (signature === workspaceSnapshotRef.current) return undefined;
+    const saved = workspaceSnapshotRef.current || { sessions_view: {} };
+    const view = changedParts(saved.sessions_view, patch.sessions_view);
+    const changes = {
+      ...(saved.active_surface !== patch.active_surface && { active_surface: patch.active_surface }),
+      ...(Object.keys(view).length > 0 && { sessions_view: view }),
+    };
+    if (Object.keys(changes).length === 0) return undefined;
 
     const timer = setTimeout(async () => {
       try {
-        const body = {
-          base_version: workspaceVersionRef.current,
-          patch,
-        };
-        if (body.base_version == null) delete body.base_version;
         const res = await fetch('/admin/workspace', {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify({ patch: changes }),
         });
-        if (res.status === 409) {
-          await loadWorkspace();
-          return;
-        }
         if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
-        if (data.workspace) {
-          workspaceVersionRef.current = Number.isFinite(data.workspace.version) ? data.workspace.version : workspaceVersionRef.current;
-          workspaceSnapshotRef.current = signature;
-          loadSessions();
-        } else {
-          workspaceSnapshotRef.current = signature;
-        }
+        workspaceSnapshotRef.current = patch;
       } catch (err) {
         console.warn('Failed to patch workspace state', err);
       }
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [workspaceHydrated, activeRail, search, regexMode, methodFilter, statusFilter, wireFilter, appFilter, hostFocus, hostFilter, sort, viewMode, selectedId, loadWorkspace, loadSessions, applyWorkspaceState]);
+  }, [workspaceHydrated, activeRail, search, regexMode, methodFilter, statusFilter, wireFilter, appFilter, hostFocus, hostFilter, sort, viewMode, selectedId]);
 
   React.useEffect(() => {
     if (!selectedId) return;
     let cancelled = false;
+    let retryTimer;
     (async () => {
       try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(selectedId)}`);
@@ -978,15 +951,18 @@ function App() {
         }
       } catch (err) {
         console.warn('Failed to load session detail', err);
+        if (!cancelled) retryTimer = setTimeout(() => setDetailVersion(v => v + 1), 3000);
       }
     })();
-    return () => { cancelled = true; };
+    return () => { cancelled = true; clearTimeout(retryTimer); };
   }, [selectedId, detailVersion]);
 
+  const pausedCount = sessions.filter(s => s.paused).length;
   const loadRuntime = React.useCallback(async () => {
-    const [config, throttle, socks5, caText, pendingBreakpoints] = await Promise.all([
+    const [config, throttle, capture, socks5, caText, pendingBreakpoints] = await Promise.all([
       loadRuntimePart('config', '/admin/config'),
       loadRuntimePart('throttling', '/admin/throttling'),
+      loadRuntimePart('capture filter', '/admin/capture-filter'),
       loadRuntimePart('socks5', '/admin/socks5/status'),
       loadRuntimePart('ca', '/admin/ca', res => res.text()),
       loadRuntimePart('breakpoints_pending', '/admin/breakpoints/pending'),
@@ -994,11 +970,12 @@ function App() {
     setRuntime({
       config: config.value,
       throttle: throttle.value,
+      capture: capture.value,
       socks5: socks5.value,
       caBytes: caText.value?.length || 0,
       breakpointHeld: Array.isArray(pendingBreakpoints.value) ? pendingBreakpoints.value.length : 0,
       errors: Object.fromEntries(
-        [config, throttle, socks5, caText, pendingBreakpoints]
+        [config, throttle, capture, socks5, caText, pendingBreakpoints]
           .filter(part => part.error)
           .map(part => [part.label, part.error]),
       ),
@@ -1009,17 +986,24 @@ function App() {
     loadRuntime();
     const id = setInterval(loadRuntime, 5000);
     return () => clearInterval(id);
-  }, [loadRuntime]);
+  }, [loadRuntime, pausedCount]);
 
   React.useEffect(() => {
     if (!liveRefresh) return;
     let es = null;
-    let debounceTimer = null;
+    let updateTimer = null;
     let watchdogTimer = null;
 
+    // Waiting for a quiet moment would never show steady traffic.
     const scheduleIncremental = () => {
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(fetchIncremental, 150);
+      updateTimer ??= setTimeout(() => {
+        updateTimer = null;
+        fetchIncremental();
+      }, 150);
+    };
+    const cancelIncremental = () => {
+      clearTimeout(updateTimer);
+      updateTimer = null;
     };
 
     function connect() {
@@ -1030,7 +1014,11 @@ function App() {
       // Server sends keep-alive pings every 15 s; reconnect if silent for 35 s.
       watchdogTimer = setTimeout(() => { setSseConnected(false); connect(); }, 35000);
 
-      es.onopen = () => setSseConnected(true);
+      es.onopen = () => {
+        setSseConnected(true);
+        // Whatever happened before the stream opened is not in it.
+        if (listTimeRef.current) scheduleIncremental();
+      };
 
       es.onmessage = (e) => {
         setSseConnected(true);
@@ -1039,13 +1027,13 @@ function App() {
         try {
           const ev = JSON.parse(e.data);
           if (ev.kind === 'sessions_cleared') {
-            clearTimeout(debounceTimer);
+            cancelIncremental();
             setSessions([]);
             setDetailById({});
             setSelectedId(null);
-            lastFetchRef.current = new Date();
+            setSessionMeta(NO_SESSIONS);
           } else if (ev.kind === 'sessions_imported' || ev.kind === 'reload') {
-            clearTimeout(debounceTimer);
+            cancelIncremental();
             loadSessions();
           } else {
             scheduleIncremental();
@@ -1066,7 +1054,7 @@ function App() {
     connect();
 
     return () => {
-      clearTimeout(debounceTimer);
+      cancelIncremental();
       clearTimeout(watchdogTimer);
       if (es) { es.close(); es = null; }
     };
@@ -1094,36 +1082,22 @@ function App() {
   const toggleStatus = (s) => toggleFacet(s, setStatusFilter);
   const toggleWire = (p) => toggleFacet(p, setWireFilter);
   const toggleApp = (p) => toggleFacet(p, setAppFilter);
-  const DEFAULT_SORT = { key: 'ts', dir: 'desc' };
-  const onSort = (key) => setSort(prev => {
-    if (prev.key !== key) {
-      // Switching to a different column: start in the most useful direction.
-      // For timestamp (the default key) that is desc (newest first); for
-      // every other column ascending is the natural starting direction.
-      return { key, dir: key === DEFAULT_SORT.key ? DEFAULT_SORT.dir : 'asc' };
-    }
-    if (prev.dir === 'asc') return { key, dir: 'desc' };
-    // desc → reset. For the default column wrap back to asc so the user can
-    // cycle; for any other column reset to the default (ts desc).
-    if (key === DEFAULT_SORT.key) return { key, dir: 'asc' };
-    return { ...DEFAULT_SORT };
-  });
+  const onSort = (key) => setSort(prev => nextSort(prev, key));
 
   // host counts (for filter chip)
-  const hostCounts = React.useMemo(() => {
-    const m = new Map();
-    sessions.forEach(s => m.set(s.host, (m.get(s.host) || 0) + 1));
-    return [...m.entries()].sort((a, b) => b[1] - a[1]);
-  }, [sessions]);
+  const hostCounts = React.useMemo(
+    () => Object.entries(sessionMeta.overview.hosts).sort((a, b) => b[1] - a[1]),
+    [sessionMeta],
+  );
 
-  // Backend owns search/method/status filtering and sorting; wire/app facets
-  // are lightweight client-side refinements over the rows already fetched.
+  // The server applies every filter but these two.
   const filtered = React.useMemo(() => {
-    return sessions.filter(s =>
-      (wireFilter.size === 0 || wireFilter.has(s.wireBucket || wireBucketOf(s.wireProtocol, s)))
+    const shown = sessions.filter(s =>
+      (wireFilter.size === 0 || wireFilter.has(s.wireBucket) || (wireFilter.has('socks') && s.tags.includes('socks5')))
       && (appFilter.size === 0 || appFilter.has(s.appBucket || appBucketOf(s.appProtocol, s)))
     );
-  }, [sessions, wireFilter, appFilter]);
+    return sortSessions(shown, sort);
+  }, [sessions, wireFilter, appFilter, sort]);
 
   // Value-based keys, not the Set objects themselves — those get rebuilt with
   // new references on every workspace sync even when unchanged, which used to
@@ -1177,22 +1151,25 @@ function App() {
         title: 'Session API unavailable.',
         hint: 'Check that oproxy is running, then reload this page.',
       }
-    : sessions.length === 0 && hasActiveFilter
-      ? {
-          title: 'No sessions match the current filters.',
-          hint: 'Try clearing search or method filters.',
-        }
-      : sessions.length === 0
+    : sessionMeta.queryError
+      ? { title: 'The search is not a valid regex.', hint: sessionMeta.queryError.split('\n').at(-1) }
+      : hasActiveFilter
         ? {
-            title: 'No sessions captured yet.',
-            hint: 'Send traffic through oproxy to populate this table.',
+            title: 'No sessions match the search and filters.',
+            hint: `${sessionMeta.total.toLocaleString()} captured in all.`,
+            onReset: () => {
+              setSearch('');
+              setHostFilter(null);
+              setHostFocus([]);
+              for (const clear of [setMethodFilter, setStatusFilter, setWireFilter, setAppFilter]) clear(new Set());
+            },
           }
         : {
-            title: 'No sessions match the current filters.',
-            hint: 'Try clearing search or method filters.',
+            title: 'No sessions captured yet.',
+            hint: runtime.capture?.mode === 'allowlist'
+              ? 'The capture filter only records the hosts on its list.'
+              : 'Send traffic through oproxy to populate this table.',
           };
-
-  const RAIL_ORDER_LOCAL = ['sessions','compose','rules','breakpoints','mock','lua','inspector','dns','capture','webhooks','ca','settings'];
 
   // keyboard nav
   React.useEffect(() => {
@@ -1201,7 +1178,7 @@ function App() {
       const mod = e.metaKey || e.ctrlKey;
 
       if (mod && /^[1-9]$/.test(e.key)) {
-        const target = RAIL_ORDER_LOCAL[+e.key - 1];
+        const target = RAIL_ITEMS[+e.key - 1]?.key;
         if (target) { e.preventDefault(); setActiveRail(target); return; }
       }
       if (mod && e.key.toLowerCase() === 'd') {
@@ -1230,7 +1207,10 @@ function App() {
         return;
       }
 
-      if (isField) return;
+      // Keys belong to an open dialog or menu before they belong to the page. The
+      // one that just closed itself is gone from the page but not from the event.
+      const overlay = '.ui-dialog, .context-menu';
+      if (isField || e.target.closest?.(overlay) || document.querySelector(overlay)) return;
       const idx = renderedSessions.findIndex(s => s.id === selectedId);
       if (e.key === 'ArrowDown' && idx < renderedSessions.length - 1) { e.preventDefault(); setSelectedId(renderedSessions[idx + 1].id); }
       if (e.key === 'ArrowUp' && idx > 0) { e.preventDefault(); setSelectedId(renderedSessions[idx - 1].id); }
@@ -1239,7 +1219,7 @@ function App() {
         else if (showShortcuts) setShowShortcuts(false);
         else setSelectedId(null);
       }
-      if (e.key === ' ' && activeRail === 'sessions') {
+      if (e.key === ' ' && activeRail === 'sessions' && !e.target.closest?.('button, a')) {
         e.preventDefault();
         setLiveRefresh(v => !v);
       }
@@ -1259,10 +1239,10 @@ function App() {
       setActiveRail('breakpoints');
     } else {
       setActiveRail('rules');
-      if (action === 'mapremote') setRulesTab('mapremote');
-      else if (action === 'maplocal') setRulesTab('maplocal');
-      else if (action === 'access') setRulesTab('access');
-      else setRulesTab('rules');
+      if (action === 'mapremote') setRulesTab({ tab: 'mapremote' });
+      else if (action === 'maplocal') setRulesTab({ tab: 'maplocal' });
+      else if (action === 'access') setRulesTab({ tab: 'access' });
+      else setRulesTab({ tab: 'rules' });
     }
     // Clear after a tick so surfaces see the update then reset.
     setTimeout(() => setCreateFromTarget(null), 500);
@@ -1311,123 +1291,70 @@ function App() {
     return () => window.removeEventListener('oproxy:create-from-session', handler);
   }, [openCreateFrom]);
 
-  // Counts for status bar
-  const counts = React.useMemo(() => {
-    const c = { total: sessions.length, ok: 0, redirect: 0, client: 0, server: 0, paused: 0, pending: 0, bytes: 0 };
-    sessions.forEach(s => {
-      const b = statusBucket(s.status);
-      if (b === '2') c.ok++;
-      else if (b === '3') c.redirect++;
-      else if (b === '4') c.client++;
-      else if (b === '5') c.server++;
-      else if (s.paused) c.paused++;
-      else if (s.pending) c.pending++;
-      c.bytes += (s.reqSize || 0) + (s.resSize || 0);
-    });
-    return c;
-  }, [sessions]);
-  const displayCounts = React.useMemo(() => ({
-    ...counts,
-    total: sessionMeta.total ?? counts.total,
-  }), [counts, sessionMeta.total]);
-
-  const resume = async (id) => {
-    const targetId = id || selectedId;
-    if (!targetId) return;
-    // Optimistically clear paused state; server response will confirm or update.
-    setSessions(prev => prev.map(s => s.id === targetId ? {
-      ...s, paused: false, tags: s.tags ? s.tags.filter(t => t !== 'bp') : [],
-    } : s));
+  /** The session list leaves out bodies, so load them before using one. Says so and
+   * returns nothing if that fails. */
+  const loadFullSession = async (s) => {
     try {
-      await fetch(`/admin/breakpoints/pending/${encodeURIComponent(targetId)}/resolve`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'resume' }),
-      });
-    } catch {}
-  };
-  const abort = async (id) => {
-    const targetId = id || selectedId;
-    if (!targetId) return;
-    // Optimistically clear paused state; server response will confirm or update.
-    setSessions(prev => prev.map(s => s.id === targetId ? {
-      ...s, paused: false, tags: s.tags ? s.tags.filter(t => t !== 'bp') : [],
-    } : s));
-    try {
-      await fetch(`/admin/breakpoints/pending/${encodeURIComponent(targetId)}/resolve`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'abort' }),
-      });
-    } catch {}
-  };
-
-  const replaySession = async (s) => {
-    if (!s) return;
-    let source = s;
-    try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}`);
-      if (res.ok) {
-        const detail = await res.json();
-        if (detail.exchange) source = adaptExchange(detail.exchange, Math.max(0, (s.idx || 1) - 1));
-      }
-    } catch {}
-    const bucket = source.appBucket || appBucketOf(source.appProtocol, source);
-    if (bucket === 'tunnel') {
-      showToast('Tunnel sessions are metadata-only and cannot be replayed from the session page.', true);
-      return;
+      const res = await sendJson(`/api/sessions/${encodeURIComponent(s.id)}`, 'GET');
+      return adaptExchange((await res.json()).exchange, Math.max(0, (s.idx || 1) - 1));
+    } catch (error) {
+      showToast(`The request could not be loaded: ${error.message}`, true);
+      return null;
     }
+  };
+
+  /** Sends a recorded request again. Says why if that is not possible. */
+  const replay = async (source) => {
+    const bucket = source.appBucket;
+    if (bucket === 'tunnel') throw new Error('Tunnel sessions are metadata-only and cannot be replayed from the session page.');
+    const request = {
+      url: source.url,
+      headers: replayableHeaders(source.reqHeadersRaw),
+      note: `Replay of ${source.id}`,
+      tags: ['replay'],
+    };
     if (bucket === 'ws') {
-      await fetch('/admin/forward/websocket', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          url: source.url,
-          headers: replayableHeaders(source.reqHeadersRaw ?? source.reqHeaders),
-          frames: wsFramesForCompose(source).filter(f => f.payload !== '').map(f => ({
-            opcode: f.opcode || 'text',
-            payload: f.payload || '',
-          })),
-          note: `Replay of ${s.id}`,
-          tags: ['replay'],
-        }),
-      }).catch(() => {});
-      await loadSessions();
-      return;
-    }
-    const wireBucket = source.wireBucket || wireBucketOf(source.wireProtocol, source);
-    const replayKind = bucket === 'grpc' ? 'grpc'
-      : wireBucket === 'h3' ? 'http3'
-      : wireBucket === 'h2' ? 'http2'
-      : 'http';
-    await fetch('/admin/forward', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        kind: replayKind,
+      await sendJson('/admin/forward/websocket', 'POST', { ...request, frames: clientMessages(source) });
+    } else {
+      await sendJson('/admin/forward', 'POST', {
+        ...request,
+        ...source.reqCapture,
+        kind: bucket === 'grpc' ? 'grpc' : { h3: 'http3', h2: 'http2' }[source.wireBucket] || 'http',
         method: bucket === 'grpc' ? 'POST' : source.method,
-        url: source.url,
-        headers: replayableHeaders(source.reqHeadersRaw ?? source.reqHeaders),
-        body: source.reqBodyRaw ?? source.reqBody ?? null,
-        note: `Replay of ${s.id}`,
-        tags: ['replay'],
-      }),
-    }).catch(() => {});
+      });
+    }
+  };
+
+  const replaySessions = async (chosen) => {
+    const sources = (await Promise.all(chosen.map(loadFullSession))).filter(Boolean);
+    if (sources.length === 0) return;
+    const incomplete = sources.filter(source => source.incomplete).length;
+    if (incomplete > 0 && !await confirmAction(
+      `oproxy does not have all of ${sources.length === 1 ? 'this request' : plural(incomplete, 'request')}, so the server would get less than before. Replay anyway?`,
+      'Replay',
+    )) return;
+    const failures = [];
+    for (const source of sources) await replay(source).catch(error => failures.push(error.message));
+    if (failures.length > 0) {
+      showToast(`${failures.length === 1 ? 'Replay failed' : `${failures.length} replays failed`}: ${[...new Set(failures)].join(' ')}`, true);
+    }
     await loadSessions();
   };
+  const replaySession = s => replaySessions([s]);
 
-  const openSessionInCompose = (s) => {
-    if (!s) return;
-    const request = sessionToComposeRequest(s);
+  const openSessionInCompose = async (s) => {
+    const source = s && await loadFullSession(s);
+    if (!source) return;
+    const request = sessionToComposeRequest(source);
     if (!request) {
       showToast('Tunnel sessions are metadata-only and cannot be opened in Compose.', true);
       return;
     }
-    setComposeRequest(request);
+    openInCompose(request);
     setActiveRail('compose');
   };
 
-  const sessionContextLabel = (s) => `${s.displayMethod || s.method} ${s.host || ''} ${s.path || '/'}`.trim();
+  const sessionContextLabel = (s) => `${s.displayMethod || s.method} ${s.host || ''} ${s.shownPath || '/'}`.trim();
 
   const askAssistantAboutSession = (s) => {
     if (!s) return;
@@ -1440,10 +1367,10 @@ function App() {
         id: s.id,
         method: s.displayMethod || s.method,
         status: s.status || null,
-        url: s.url,
+        url: s.shownUrl,
         host: s.host,
-        path: s.path,
-        query: s.query,
+        path: s.shownPath,
+        query: s.shownQuery,
         app_protocol: s.appProtocol,
         wire_protocol: s.wireProtocol,
         type: s.type,
@@ -1455,22 +1382,47 @@ function App() {
     setAssistantOpen(true);
   };
 
-  const copySessionCommand = (s) => {
-    const command = buildCurlFromSession(s);
-    if (!command) {
-      showToast('Tunnel sessions do not have a replayable shell command.', true);
+  /** Copies a session as `command` (cURL or websocat), `fetch` or `python`. */
+  const copySessionAs = async (s, format = 'command', raw = false) => {
+    if (raw && !await confirmAction('Copy unredacted request data to the clipboard?', 'Copy')) return;
+    const source = await loadFullSession(s);
+    if (!source) return;
+    let text;
+    if (format === 'command') {
+      text = raw ? buildRawCurlFromSession(source) : buildCurlFromSession(source);
+    } else {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}/export?format=${format}&raw=${raw}`);
+      if (res.ok) text = await res.text();
+    }
+    if (!text) {
+      showToast('This session cannot be copied as code.', true);
       return;
     }
-    copyText(command);
+    copyText(text);
+    if (source.incomplete) {
+      showToast('Copied, but incomplete: oproxy does not have all of the body that was sent.', true);
+    } else if (source.reqCapture?.body_encoding) {
+      showToast('Copied. This request has a binary body: open Request, switch to Raw and download it as body.bin first.');
+    }
   };
 
   const sessionActions = React.useMemo(() => ({
     askAssistant: askAssistantAboutSession,
     openInCompose: openSessionInCompose,
     replay: replaySession,
-    copyCommand: copySessionCommand,
+    copyAs: copySessionAs,
     copyUrl: (s) => copyText(s.url),
   }), [replaySession, openSessionInCompose]);
+
+  const handleSavedLoaded = async (name) => {
+    setDetailById({});
+    setSelectedId(null);
+    setBulkSel(new Set());
+    await loadSessions();
+    setActiveRail('sessions');
+    setShowSaved(false);
+    showToast(`Loaded “${name}”`);
+  };
 
   const handleImportFile = async (file) => {
     if (!file) return;
@@ -1484,16 +1436,17 @@ function App() {
     }
   };
 
-  const selectedSessions = () => sessions.filter(s => bulkSel.has(s.id));
+  // Ticked sessions can be cleared or replaced, so count only the ones still here.
+  const ticked = sessions.filter(s => bulkSel.has(s.id));
   const replaySelected = async () => {
-    for (const s of selectedSessions()) await replaySession(s);
+    await replaySessions(ticked);
     setBulkSel(new Set());
   };
   const startSplitResize = React.useCallback((event) => {
     if (!mainRef.current || activeRail !== 'sessions') return;
     event.preventDefault();
     const rect = mainRef.current.getBoundingClientRect();
-    const mode = t.split;
+    const mode = split;
     document.body.classList.add('resizing-split');
     const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
     const onMove = (moveEvent) => {
@@ -1513,7 +1466,7 @@ function App() {
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp, { once: true });
     onMove(event);
-  }, [activeRail, t.split]);
+  }, [activeRail, split]);
 
   React.useEffect(() => {
     // Defer the initial height check until the viewport settles, debounce resize
@@ -1542,25 +1495,31 @@ function App() {
     };
   }, []);
 
+  // The saved workspace replaces what is on screen, and with it anything done before.
   return (
-    <div className="app">
+    <div className="app" inert={!workspaceHydrated}>
       <TopBar
+        assistantOpen={assistantOpen}
+        onAssistant={() => { setAssistantAttachment(null); setAssistantOpen(true); }}
         liveRefresh={liveRefresh} setLiveRefresh={setLiveRefresh}
-        search={search} setSearch={setSearch}
+        search={search} setSearch={setSearch} searchError={sessionMeta.queryError}
         regexMode={regexMode} setRegexMode={setRegexMode}
         theme={t.theme} setTheme={(v) => setTweak('theme', v)}
         onClear={async () => {
           if (!await confirmAction('Clear all captured sessions?', 'Clear', 'danger')) return;
-          await fetch('/admin/sessions', { method: 'DELETE' }).catch(() => {});
+          try { await sendJson('/admin/sessions', 'DELETE'); }
+          catch (e) { notifyError(e.message || e); return; }
           setSessions([]);
           setDetailById({});
           setSelectedId(null);
+          setSessionMeta(NO_SESSIONS);
         }}
         onShortcuts={() => setShowShortcuts(true)}
         setActiveRail={setActiveRail}
         activeRail={activeRail}
         sessions={sessions}
         onImportFile={handleImportFile}
+        onSaved={() => setShowSaved(true)}
       />
 
       <div className="body">
@@ -1580,7 +1539,7 @@ function App() {
         <div
           ref={mainRef}
           className="main"
-          data-split={t.split}
+          data-split={split}
           style={{
             '--detail-w': `${splitSize.detailW}px`,
             '--detail-h': `${splitSize.detailH}px`,
@@ -1597,21 +1556,25 @@ function App() {
                   hostFilter={hostFilter} setHostFilter={setHostFilter}
                   hostFocus={hostFocus} setHostFocus={setHostFocus}
                   hostCounts={hostCounts}
-                  counts={displayCounts}
-                  total={sessionMeta.filtered_total ?? filtered.length}
+                  shown={filtered.length} total={sessionMeta.total}
                   viewMode={viewMode} setViewMode={setViewMode}
-                  sort={sort} onResetSort={() => setSort({ key: 'ts', dir: 'desc' })}
+                  sort={sort} onResetSort={() => setSort(DEFAULT_SORT)}
                 />
-                {bulkSel.size > 0 && (
+                {ticked.length > 0 && (
                   <div className="bulk-bar">
-                    <span><b>{bulkSel.size}</b> selected</span>
+                    <span><b>{ticked.length}</b> selected</span>
+                    <HarExportButton className="btn sm" name="oproxy-selected" getIds={() => ticked.map(s => s.id)}>
+                      Export HAR
+                    </HarExportButton>
+                    <button className="btn sm" onClick={replaySelected}>Replay all</button>
                     <button
                       className="btn sm"
-                      onClick={() => downloadHar(selectedSessions().map(s => s.id), 'oproxy-selected.har').catch(showDownloadError)}
+                      disabled={ticked.length !== 2}
+                      title={ticked.length === 2 ? 'Show what differs' : 'Select two sessions to compare them'}
+                      onClick={() => setComparing(ticked)}
                     >
-                      Export HAR
+                      Compare
                     </button>
-                    <button className="btn sm" onClick={replaySelected}>Replay all</button>
                     <button className="btn sm ghost" onClick={() => setBulkSel(new Set())}>Clear</button>
                   </div>
                 )}
@@ -1655,7 +1618,7 @@ function App() {
               <div
                 className="divider"
                 role="separator"
-                aria-orientation={t.split === 'vertical' ? 'vertical' : 'horizontal'}
+                aria-orientation={split === 'vertical' ? 'vertical' : 'horizontal'}
                 title="Drag to resize request details"
                 onPointerDown={startSplitResize}
                 onDoubleClick={() => setSplitSize({ detailW: 560, detailH: 360 })}
@@ -1663,26 +1626,7 @@ function App() {
               <DetailPanel
                 session={selected}
                 onClose={() => setSelectedId(null)}
-                onResume={() => resume(selectedId)}
-                onAbort={() => abort(selectedId)}
-                onCopyCurl={(s) => {
-                  const command = buildCurlFromSession(s);
-                  if (!command) {
-                    showToast('SOCKS tunnel sessions do not have a replayable shell command.', true);
-                    return;
-                  }
-                  copyText(command);
-                }}
-                onCopyRawCurl={async (s) => {
-                  if (await confirmAction('Copy unredacted request data to the clipboard?', 'Copy')) {
-                    const command = buildRawCurlFromSession(s);
-                    if (!command) {
-                      showToast('SOCKS tunnel sessions do not have a replayable shell command.', true);
-                      return;
-                    }
-                    copyText(command);
-                  }
-                }}
+                onCopyAs={copySessionAs}
                 onReplay={replaySession}
                 onOpenInCompose={openSessionInCompose}
               />
@@ -1690,18 +1634,15 @@ function App() {
           )}
           {activeRail === 'dashboard' && <ProtocolDashboard />}
           {activeRail === 'connections' && <ConnectionsSurface />}
-          {activeRail === 'rules' && <RulesSurface createFrom={['rule', 'mapremote', 'maplocal', 'access'].includes(createFromTarget?.action) ? createFromTarget.prefill : null} initialTab={rulesTab} />}
+          {activeRail === 'rules' && <RulesSurface createFrom={['rule', 'mapremote', 'maplocal', 'access'].includes(createFromTarget?.action) ? createFromTarget.prefill : null} target={rulesTab} onThrottled={loadRuntime} />}
           {activeRail === 'breakpoints' && (
             <BreakpointsSurface
-              sessions={sessions}
-              onResume={(id) => { setSelectedId(id); resume(id); }}
-              onAbort={(id) => { setSelectedId(id); abort(id); }}
               createFrom={createFromTarget?.action === 'breakpoint' ? createFromTarget.prefill : null}
             />
           )}
           {activeRail === 'inspector' && <InspectorsSurface />}
           {activeRail === 'ca' && <CertSurface />}
-          {activeRail === 'compose' && <ComposeSurface incomingRequest={composeRequest} />}
+          {activeRail === 'compose' && <ComposeSurface />}
           {activeRail === 'mock' && <MockSurface createFrom={createFromTarget?.action === 'mock' ? createFromTarget.prefill : null} />}
           {activeRail === 'lua' && <LuaSurface />}
           {activeRail === 'webhooks' && <WebhooksSurface />}
@@ -1711,24 +1652,15 @@ function App() {
         </div>
       </div>
 
-      <StatusBar counts={counts} liveRefresh={liveRefresh} sseConnected={sseConnected} t={t} runtime={runtime} setActiveRail={setActiveRail} />
+      <StatusBar overview={sessionMeta.overview} liveRefresh={liveRefresh} sseConnected={sseConnected} t={t} runtime={runtime} setActiveRail={setActiveRail} openThrottling={() => { setActiveRail('rules'); setRulesTab({ tab: 'throttle' }); }} />
 
-      <button
-        className="assistant-fab"
-        type="button"
-        aria-label="Open assistant"
-        aria-expanded={assistantOpen}
-        onClick={() => { setAssistantAttachment(null); setAssistantOpen(true); }}
-      >
-        <Icon name="bolt" size={18} stroke={1.8} />
-        <span>Assistant</span>
-      </button>
-
-      {assistantOpen && (
-        <div className="assistant-drawer-backdrop" onMouseDown={() => setAssistantOpen(false)}>
-          <div className="assistant-drawer" role="dialog" aria-label="Assistant" onMouseDown={e => e.stopPropagation()}>
+      {assistantUsed.current && (
+        <div className="assistant-drawer-backdrop" hidden={!assistantOpen} onMouseDown={() => setAssistantOpen(false)}>
+          <div className="assistant-drawer" role="dialog" aria-label="Assistant" onMouseDown={e => e.stopPropagation()}
+               onKeyDown={e => { if (e.key === 'Escape') setAssistantOpen(false); }}>
             <AssistantSurface
               mode="drawer"
+              open={assistantOpen}
               attachment={assistantAttachment}
               onClose={() => setAssistantOpen(false)}
               onRefresh={() => loadSessions()}
@@ -1803,13 +1735,23 @@ function App() {
       </TweaksPanel>
 
       {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+      {comparing?.length === 2 && <CompareDialog sessions={comparing} onClose={() => setComparing(null)} />}
+      {showSaved && (
+        <SavedSessionsDialog
+          count={sessionMeta.total ?? sessions.length}
+          onLoaded={handleSavedLoaded}
+          onClose={() => setShowSaved(false)}
+        />
+      )}
     </div>
   );
 }
 
 /* ===== Top bar ===== */
-function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, setRegexMode, theme, setTheme, onClear, onShortcuts, setActiveRail, activeRail, sessions, onImportFile }) {
-  const exportHar = () => downloadHar(null, 'oproxy-session.har').catch(showDownloadError);
+const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+window.MOD = MOD;
+
+function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, searchError, regexMode, setRegexMode, theme, setTheme, onClear, onShortcuts, setActiveRail, activeRail, sessions, onImportFile, onSaved, assistantOpen, onAssistant }) {
   const importInputRef = React.useRef(null);
   return (
     <div className="topbar">
@@ -1850,7 +1792,12 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, set
             await onImportFile?.(file);
           }}
         />
-        <button className="icon-btn" onClick={exportHar} title="Export as HAR" aria-label="Export as HAR"><Icon name="download" size={14} /></button>
+        <HarExportButton className="icon-btn" name="oproxy-session" title="Export as HAR" aria-label="Export as HAR">
+          <Icon name="download" size={14} />
+        </HarExportButton>
+        <button className="icon-btn" onClick={onSaved} title="Saved sessions" aria-label="Saved sessions">
+          <Icon name="save" size={14} />
+        </button>
       </div>
 
       {activeRail === 'sessions' && (
@@ -1860,32 +1807,38 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, set
             aria-label={regexMode ? 'Regex filter requests' : 'Filter requests'}
             placeholder={regexMode ? 'Regex filter' : 'Filter requests by method, host, path, status, or tag'}
             value={search}
+            aria-invalid={!!searchError}
+            title={searchError || 'Words that must all appear. Try host:api, method:post, status:4xx or tag:mock'}
             onChange={e => setSearch(e.target.value)}
           />
           <button className={'regex-toggle' + (regexMode ? ' on' : '')}
                   onClick={() => setRegexMode(v => !v)}
-                  title="Toggle regex search · ⌘/"
+                  title={`Toggle regex search · ${MOD}/`}
                   aria-label="Toggle regex search"
                   aria-pressed={regexMode}>.*</button>
-          <span className="ico-right">⌘F</span>
+          <span className="ico-right">{MOD}F</span>
         </div>
       )}
 
       <div className="tb-right">
-        <button className="icon-btn" onClick={() => setActiveRail('rules')} title="Active rules · ⌘3" aria-label="Open active rules">
+        <button className="assistant-open" type="button" aria-label="Open assistant" aria-expanded={assistantOpen} onClick={onAssistant}>
+          <Icon name="bolt" size={13} stroke={1.8} />
+          <span>Assistant</span>
+        </button>
+        <button className="icon-btn" onClick={() => setActiveRail('rules')} title={`Active rules${railShortcut('rules')}`} aria-label="Open active rules">
           <Icon name="rules" size={14} />
         </button>
-        <button className="icon-btn" onClick={() => setActiveRail('breakpoints')} title="Breakpoints · ⌘4" aria-label="Open breakpoints">
+        <button className="icon-btn" onClick={() => setActiveRail('breakpoints')} title={`Breakpoints${railShortcut('breakpoints')}`} aria-label="Open breakpoints">
           <Icon name="pauseRail" size={14} />
         </button>
-        <button className="icon-btn" onClick={() => setActiveRail('ca')} title="Root CA · ⌘B" aria-label="Open Root CA">
+        <button className="icon-btn" onClick={() => setActiveRail('ca')} title={`Root CA · ${MOD}B`} aria-label="Open Root CA">
           <Icon name="cert" size={14} />
         </button>
         <div className="sep" />
         <button className="icon-btn" onClick={onShortcuts} title="Keyboard shortcuts · ?" aria-label="Open keyboard shortcuts">
           <Icon name="layout" size={14} />
         </button>
-        <button className="icon-btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Toggle theme · ⌘D" aria-label="Toggle theme">
+        <button className="icon-btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title={`Toggle theme · ${MOD}D`} aria-label="Toggle theme">
           {theme === 'dark' ? <Icon name="sun" size={14} /> : <Icon name="moon" size={14} />}
         </button>
       </div>
@@ -1894,10 +1847,9 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, regexMode, set
 }
 
 /* ===== Left rail ===== */
-function LeftRail({ active, onChange }) {
-  const items = [
+const RAIL_ITEMS = [
     { key: 'sessions',    icon: 'list',       label: 'Sessions' },
-    { key: 'dashboard',   icon: 'record',     label: 'Dashboard' },
+    { key: 'dashboard',   icon: 'chart',     label: 'Dashboard' },
     { key: 'connections', icon: 'layout',     label: 'Connections' },
     { key: 'compose',     icon: 'open',       label: 'Compose' },
     { key: 'rules',       icon: 'rules',      label: 'Rules' },
@@ -1909,14 +1861,21 @@ function LeftRail({ active, onChange }) {
     { key: 'capture',     icon: 'filter',     label: 'Capture Filter' },
     { key: 'webhooks',    icon: 'replay',     label: 'Webhooks' },
     { key: 'ca',          icon: 'cert',       label: 'Root CA' },
-  ];
+];
+
+function railShortcut(key) {
+  const place = RAIL_ITEMS.findIndex(item => item.key === key) + 1;
+  return place > 0 && place < 10 ? ` · ${MOD}${place}` : '';
+}
+
+function LeftRail({ active, onChange }) {
   return (
     <div className="rail">
-      {items.map(it => (
+      {RAIL_ITEMS.map(it => (
         <button key={it.key}
                 className={'rail-btn' + (active === it.key ? ' active' : '')}
                 onClick={() => onChange(it.key)}
-                title={it.label}
+                title={it.label + railShortcut(it.key)}
                 aria-label={it.label}>
           <Icon name={it.icon} size={18} stroke={1.5} />
           <span className="label">{it.label}</span>
@@ -1935,7 +1894,7 @@ function LeftRail({ active, onChange }) {
 }
 
 /* ===== Filter bar ===== */
-function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wireFilter, toggleWire, appFilter, toggleApp, hostFilter, setHostFilter, hostFocus, setHostFocus, hostCounts, counts, total, viewMode, setViewMode, sort, onResetSort }) {
+function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wireFilter, toggleWire, appFilter, toggleApp, hostFilter, setHostFilter, hostFocus, setHostFocus, hostCounts, shown, total, viewMode, setViewMode, sort, onResetSort }) {
   const [hostMenuOpen, setHostMenuOpen] = React.useState(false);
   const [hostMenuPos, setHostMenuPos] = React.useState({ top: 0, left: 0 });
   const hostButtonRef = React.useRef(null);
@@ -1969,27 +1928,27 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
       window.removeEventListener('keydown', onKey);
     };
   }, [hostMenuOpen]);
-  const sortActive = sort && !(sort.key === 'ts' && sort.dir === 'desc');
+  const sortedBy = !isDefaultSort(sort) && SORT_COLUMNS.find(column => column.sortKey === sort.key);
   return (
     <div className="filter-bar">
-      <span className="filter-label">Method</span>
+      <div className="filter-group"><span className="filter-label">Method</span>
       <div className="chip-group">
         {METHODS.map(m => (
           <button key={m} className={'chip' + (methodFilter.has(m) ? ' on' : '')} onClick={() => toggleMethod(m)} aria-pressed={methodFilter.has(m)}>
-            {m}
+            {m === 'OTHER' ? 'Other' : m}
           </button>
         ))}
-      </div>
-      <span className="filter-label" style={{ marginLeft: 8 }}>Status</span>
+      </div></div>
+      <div className="filter-group"><span className="filter-label">Status</span>
       <div className="chip-group">
         <button className={'chip' + (statusFilter.has('1') ? ' on' : '')} data-tone="1xx" onClick={() => toggleStatus('1')} aria-pressed={statusFilter.has('1')}>1xx</button>
         <button className={'chip' + (statusFilter.has('2') ? ' on' : '')} data-tone="2xx" onClick={() => toggleStatus('2')} aria-pressed={statusFilter.has('2')}>2xx</button>
         <button className={'chip' + (statusFilter.has('3') ? ' on' : '')} data-tone="3xx" onClick={() => toggleStatus('3')} aria-pressed={statusFilter.has('3')}>3xx</button>
         <button className={'chip' + (statusFilter.has('4') ? ' on' : '')} data-tone="4xx" onClick={() => toggleStatus('4')} aria-pressed={statusFilter.has('4')}>4xx</button>
         <button className={'chip' + (statusFilter.has('5') ? ' on' : '')} data-tone="5xx" onClick={() => toggleStatus('5')} aria-pressed={statusFilter.has('5')}>5xx</button>
-        <button className={'chip' + (statusFilter.has('-') ? ' on' : '')} onClick={() => toggleStatus('-')} aria-pressed={statusFilter.has('-')}>pending</button>
-      </div>
-      <span className="filter-label" style={{ marginLeft: 8 }}>Wire</span>
+        <button className={'chip' + (statusFilter.has('-') ? ' on' : '')} onClick={() => toggleStatus('-')} aria-pressed={statusFilter.has('-')}>no reply</button>
+      </div></div>
+      <div className="filter-group"><span className="filter-label">Wire</span>
       <div className="chip-group">
         {PROTO_FILTERS.map(p => (
           <button
@@ -2002,8 +1961,8 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
             {p.label}
           </button>
         ))}
-      </div>
-      <span className="filter-label" style={{ marginLeft: 8 }}>App</span>
+      </div></div>
+      <div className="filter-group"><span className="filter-label">App</span>
       <div className="chip-group">
         {APP_FILTERS.map(p => (
           <button
@@ -2016,9 +1975,9 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
             {p.label}
           </button>
         ))}
-      </div>
+      </div></div>
 
-      <div className="host-filter" style={{ marginLeft: 8 }}>
+      <div className="host-filter">
         <button ref={hostButtonRef} onClick={openHostMenu} aria-expanded={hostMenuOpen} aria-label="Open focus host menu">
           <Icon name="filter" size={11} stroke={1.8} />
           <span>focus host</span>
@@ -2031,7 +1990,7 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
             style={{ top: hostMenuPos.top, left: hostMenuPos.left, width: hostMenuPos.width }}
           >
             <div className="item" onClick={() => { setHostFocus([]); setHostFilter(null); setHostMenuOpen(false); }}>
-              <span className="menu-label">Show all hosts</span><span className="shortcut">{counts.total}</span>
+              <span className="menu-label">Show all hosts</span><span className="shortcut">{total}</span>
             </div>
             {hostCounts.length > 0 && <hr />}
             {hostCounts.length === 0 && (
@@ -2060,12 +2019,12 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
       )}
 
       <div className="spacer" />
-      {sortActive && (
+      {sortedBy && (
         <button onClick={onResetSort}
-                title="Reset sort to chronological"
-                aria-label="Reset sort to chronological"
+                title="Show the newest first again"
+                aria-label="Show the newest first again"
                 style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--accent)', padding: '2px 8px', borderRadius: 4 }}>
-          sort: {sort.key} {sort.dir === 'asc' ? '↑' : '↓'} ✕
+          by {sortedBy.label.toLowerCase()} {sort.dir === 'asc' ? '↑' : '↓'} ✕
         </button>
       )}
       {viewMode && (
@@ -2075,21 +2034,22 @@ function FilterBar({ methodFilter, toggleMethod, statusFilter, toggleStatus, wir
         </div>
       )}
       <span className="filter-label" style={{ fontFamily: 'var(--font-mono)', textTransform: 'none', letterSpacing: 0, color: 'var(--text-mid)' }}>
-        {total} / {counts.total}
+        {shown} / {total}
       </span>
     </div>
   );
 }
 
 /* ===== Status bar ===== */
-function StatusBar({ counts, liveRefresh, sseConnected, t, runtime, setActiveRail }) {
+function StatusBar({ overview, liveRefresh, sseConnected, t, runtime, setActiveRail, openThrottling }) {
   const cfg = runtime?.config;
   const throttle = runtime?.throttle;
   const runtimeErrors = Object.entries(runtime?.errors || {});
   const bind = cfg ? `${cfg.bind_host || '127.0.0.1'}:${cfg.port || 8080}` : '—';
   const clientProxy = clientProxyAddress(cfg);
   const mitm = cfg ? (cfg.mitm_enabled ? 'on' : 'off') : '—';
-  const ca = runtime?.caBytes ? fmtBytes(runtime.caBytes) : 'unavailable';
+  const ca = runtime?.caBytes ? 'ready' : 'unavailable';
+  const answered = bucket => overview.status_buckets[bucket] || 0;
   const throttleText = throttle?.enabled
     ? `${throttle.latency_ms || 0} ms · ${throttle.bandwidth_limit_kbps || '∞'} kbps`
     : 'off';
@@ -2112,9 +2072,14 @@ function StatusBar({ counts, liveRefresh, sseConnected, t, runtime, setActiveRai
       <button className="group status-action" onClick={() => setActiveRail?.('ca')} title="Open Root CA">
         <span className="k">CA</span><span className="v">{ca}</span>
       </button>
-      <button className="group status-action" onClick={() => setActiveRail?.('rules')} title="Open traffic rules">
+      <button className="group status-action" onClick={openThrottling} title="Open throttling">
         <span className="k">THROTTLE</span><span className="v">{throttleText}</span>
       </button>
+      {['allowlist', 'denylist'].includes(runtime?.capture?.mode) && (
+        <button className="group status-action" onClick={() => setActiveRail?.('capture')} title="Some hosts are not recorded. Open Capture Filter">
+          <span className="k">CAPTURE</span><span className="v" style={{ color: 'var(--c-4xx)' }}>{runtime.capture.mode}</span>
+        </button>
+      )}
       {runtimeErrors.length > 0 && (
         <button
           className="group status-action"
@@ -2127,14 +2092,13 @@ function StatusBar({ counts, liveRefresh, sseConnected, t, runtime, setActiveRai
       )}
 
       <div className="right">
-        <div className="group"><span className="k">2xx</span><span className="v" style={{ color: 'var(--c-2xx)' }}>{counts.ok}</span></div>
-        <div className="group"><span className="k">3xx</span><span className="v" style={{ color: 'var(--c-3xx)' }}>{counts.redirect}</span></div>
-        <div className="group"><span className="k">4xx</span><span className="v" style={{ color: 'var(--c-4xx)' }}>{counts.client}</span></div>
-        <div className="group"><span className="k">5xx</span><span className="v" style={{ color: 'var(--c-5xx)' }}>{counts.server}</span></div>
+        <div className="group"><span className="k">2xx</span><span className="v" style={{ color: 'var(--c-2xx)' }}>{answered('2')}</span></div>
+        <div className="group"><span className="k">3xx</span><span className="v" style={{ color: 'var(--c-3xx)' }}>{answered('3')}</span></div>
+        <div className="group"><span className="k">4xx</span><span className="v" style={{ color: 'var(--c-4xx)' }}>{answered('4')}</span></div>
+        <div className="group"><span className="k">5xx</span><span className="v" style={{ color: 'var(--c-5xx)' }}>{answered('5')}</span></div>
         <div className="group"><span className="k">HELD</span><span className="v" style={{ color: 'var(--c-paused)' }}>{runtime?.breakpointHeld || 0}</span></div>
-        {counts.paused > 0 && <div className="group"><span className="k">PAUSED</span><span className="v" style={{ color: 'var(--c-paused)' }}>{counts.paused}</span></div>}
-        {counts.pending > 0 && <div className="group"><span className="k">PENDING</span><span className="v" style={{ color: 'var(--text-low)' }}>{counts.pending}</span></div>}
-        <div className="group"><span className="k">BYTES</span><span className="v">{fmtBytes(counts.bytes)}</span></div>
+        {answered('-') > 0 && <div className="group"><span className="k">NO REPLY</span><span className="v" style={{ color: 'var(--text-low)' }}>{answered('-')}</span></div>}
+        <div className="group"><span className="k">BYTES</span><span className="v">{fmtBytes(overview.bytes)}</span></div>
       </div>
     </div>
   );

@@ -1,0 +1,65 @@
+[package]
+name = "oproxy-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Needs nightly Rust and libFuzzer, so it stays out of the main workspace.
+[workspace]
+
+[dependencies]
+base64 = "0.23.1"
+bytes = "1.12.1"
+flate2 = "1.1.10"
+futures-util = "0.3.34"
+libfuzzer-sys = "0.4"
+oproxy = { path = ".." }
+serde_json = "1.0.157"
+tokio = { version = "1.53.5", features = ["io-util"] }
+tokio-tungstenite = "0.30.0"
+zstd = "0.14.3"
+
+[[bin]]
+name = "decompression"
+path = "fuzz_targets/decompression.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "graphql_jwt"
+path = "fuzz_targets/graphql_jwt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grpc"
+path = "fuzz_targets/grpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "har"
+path = "fuzz_targets/har.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "socks5"
+path = "fuzz_targets/socks5.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "websocket"
+path = "fuzz_targets/websocket.rs"
+test = false
+doc = false
+bench = false

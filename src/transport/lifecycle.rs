@@ -1,29 +1,18 @@
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-pub fn try_acquire_connection(
-    limiter: &Arc<Semaphore>,
-    listener: &'static str,
-    peer: Option<SocketAddr>,
-) -> Option<OwnedSemaphorePermit> {
-    match limiter.clone().try_acquire_owned() {
-        Ok(permit) => Some(permit),
-        Err(_) => {
-            tracing::warn!(listener, peer = ?peer, "Connection limit reached; dropping connection");
-            None
-        }
-    }
-}
+use crate::transport::slots::{ConnectionSlot, ConnectionSlots};
 
 #[derive(Clone)]
 pub struct ConnectionSupervisor {
-    limiter: Arc<Semaphore>,
+    slots: ConnectionSlots,
     tracked_tasks: Arc<TrackedTasks>,
 }
 
@@ -64,37 +53,59 @@ impl Drop for TrackedTaskGuard {
     }
 }
 
+/// Runs the handshake of a client until it ends. Returns nothing if the time limit, a
+/// shutdown, or a client that needs the place is first.
+pub(crate) async fn complete_handshake<F: Future>(
+    handshake: F,
+    limit: Option<Duration>,
+    slot: Option<&ConnectionSlot>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<F::Output> {
+    let bounded = async {
+        tokio::select! {
+            output = within(limit, handshake) => output,
+            _ = wait_for_shutdown(shutdown) => None,
+        }
+    };
+    match slot {
+        Some(slot) => slot.serve(bounded).await.flatten(),
+        None => bounded.await,
+    }
+}
+
+/// Returns nothing if there is a limit and `future` takes longer.
+pub(crate) async fn within<F: Future>(limit: Option<Duration>, future: F) -> Option<F::Output> {
+    match limit {
+        Some(limit) => timeout(limit, future).await.ok(),
+        None => Some(future.await),
+    }
+}
+
 impl ConnectionSupervisor {
     pub fn new(max_connections: usize) -> Self {
         Self {
-            limiter: Arc::new(Semaphore::new(max_connections)),
+            slots: ConnectionSlots::new(max_connections),
             tracked_tasks: Arc::new(TrackedTasks::new()),
         }
     }
 
-    pub fn limiter(&self) -> Arc<Semaphore> {
-        self.limiter.clone()
+    pub async fn admit(&self, listener: &'static str, peer: SocketAddr) -> Option<ConnectionSlot> {
+        let slot = self.slots.take().await;
+        if slot.is_none() {
+            tracing::warn!(listener, %peer, "Connection limit reached; dropping connection");
+        }
+        slot
     }
 
-    pub fn try_acquire(
-        &self,
-        listener: &'static str,
-        peer: Option<SocketAddr>,
-    ) -> Option<OwnedSemaphorePermit> {
-        try_acquire_connection(&self.limiter, listener, peer)
+    pub async fn wait_until_free(&self, count: u32) {
+        self.slots.wait_until_free(count).await;
     }
 
-    pub fn spawn_connection<F>(
-        &self,
-        listener: &'static str,
-        peer: Option<SocketAddr>,
-        permit: OwnedSemaphorePermit,
-        future: F,
-    ) where
+    pub fn spawn_connection<F>(&self, listener: &'static str, peer: Option<SocketAddr>, future: F)
+    where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         tokio::spawn(async move {
-            let _conn_permit = permit;
             tracing::trace!(listener, peer = ?peer, "connection task started");
             future.await;
             tracing::trace!(listener, peer = ?peer, "connection task finished");
@@ -128,6 +139,21 @@ impl ConnectionSupervisor {
     }
 }
 
+/// Runs an HTTP connection to its end. A shutdown lets the requests in progress
+/// finish; the caller's grace period bounds how long that takes.
+pub async fn drive_connection<C: Future>(
+    connection: C,
+    finish_requests: fn(Pin<&mut C>),
+    mut shutdown: watch::Receiver<bool>,
+) -> C::Output {
+    tokio::pin!(connection);
+    tokio::select! {
+        result = &mut connection => return result,
+        _ = wait_for_shutdown(&mut shutdown) => finish_requests(connection.as_mut()),
+    }
+    connection.await
+}
+
 pub async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     if *shutdown.borrow() {
         return;
@@ -144,17 +170,7 @@ pub async fn drain_runtime(
     let permits_to_wait = u32::try_from(max_connections).unwrap_or(u32::MAX);
     let drain = async {
         while listener_tasks.join_next().await.is_some() {}
-        if permits_to_wait > 0 {
-            match connections
-                .limiter()
-                .clone()
-                .acquire_many_owned(permits_to_wait)
-                .await
-            {
-                Ok(permits) => drop(permits),
-                Err(e) => tracing::debug!(error=%e, "Connection limiter closed during shutdown"),
-            }
-        }
+        connections.wait_until_free(permits_to_wait).await;
         connections.wait_for_tracked_tasks().await;
     };
 
@@ -169,6 +185,7 @@ pub async fn drain_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::pending;
     use tokio::sync::oneshot;
 
     #[tokio::test]
@@ -197,5 +214,42 @@ mod tests {
         timeout(Duration::from_secs(1), supervisor.wait_for_tracked_tasks())
             .await
             .expect("tracked task drain should finish");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshakes_take_as_long_as_the_client_needs() {
+        let (_running, mut shutdown) = watch::channel(false);
+        let day = Duration::from_secs(24 * 60 * 60);
+        let slow = || tokio::time::sleep(day);
+        assert!(
+            complete_handshake(slow(), None, None, &mut shutdown)
+                .await
+                .is_some()
+        );
+        let limit = Some(Duration::from_secs(1));
+        assert!(
+            complete_handshake(slow(), limit, None, &mut shutdown)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_handshake_makes_room_and_does_not_delay_a_shutdown() {
+        let slots = ConnectionSlots::new(1);
+        let slot = slots.take().await.unwrap();
+        let (stop, mut shutdown) = watch::channel(false);
+        let handshake = async {
+            let handshake = complete_handshake(pending::<()>(), None, Some(&slot), &mut shutdown);
+            let ended = handshake.await;
+            drop(slot);
+            ended
+        };
+        let (ended, next) = tokio::join!(handshake, slots.take());
+        assert!(ended.is_none() && next.is_some());
+
+        stop.send(true).unwrap();
+        let handshake = complete_handshake(pending::<()>(), None, None, &mut shutdown);
+        assert!(handshake.await.is_none());
     }
 }

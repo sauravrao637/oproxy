@@ -4,14 +4,8 @@ the matrix format can be inspected/tested without spinning up any process.
 """
 
 import os
-import subprocess
-import sys
 
-try:
-    import yaml
-except ImportError:
-    subprocess.run([sys.executable, "-m", "pip", "install", "pyyaml"], check=True)
-    import yaml
+import yaml
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MATRIX_PATH = os.path.join(REPO_ROOT, "tests", "qa-matrix.yaml")
