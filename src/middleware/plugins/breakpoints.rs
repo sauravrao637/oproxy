@@ -4,7 +4,8 @@ use crate::middleware::{
     Middleware, MiddlewareAction, RequestContext, ResponseContext, hint_for_rules,
 };
 use crate::session::{
-    FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent, SessionEvent, SharedSessionManager,
+    EDITED, FlowRuleKind, FlowShortCircuitReason, RequestFlowEvent, SessionEvent,
+    SharedSessionManager,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -502,7 +503,7 @@ impl Middleware for BreakpointMiddleware {
                     return MiddlewareAction::StopAndReturn;
                 };
                 ctx.apply_edits(*edited);
-                ctx.push_flow(applied("modified request and continued"));
+                ctx.push_flow(applied(EDITED));
                 MiddlewareAction::Continue
             }
             Some(BreakpointResolution::Drop) => MiddlewareAction::StopAndReturn,
@@ -528,13 +529,12 @@ impl Middleware for BreakpointMiddleware {
 
     async fn on_response(&self, ctx: &mut ResponseContext) -> MiddlewareAction {
         let target = MatchTarget::from_response(ctx);
-        if self
+        let rule = self
             .first_match(|t| matches!(t, BreakpointType::Response), &target)
-            .await
-            .is_none()
-        {
+            .await;
+        let Some(rule) = rule else {
             return MiddlewareAction::Continue;
-        }
+        };
 
         let held = BreakpointContext::Response(Box::new(ctx.clone()));
         let decision = self
@@ -548,6 +548,12 @@ impl Middleware for BreakpointMiddleware {
                     return MiddlewareAction::StopAndReturn;
                 };
                 ctx.apply_edits(*edited);
+                ctx.push_flow(RequestFlowEvent::ResponseModified {
+                    rule_kind: FlowRuleKind::Breakpoint,
+                    rule_id: rule.id,
+                    rule_name: "breakpoint".to_string(),
+                    summary: "modified response and continued".to_string(),
+                });
                 MiddlewareAction::Continue
             }
             Some(BreakpointResolution::Drop) | None => MiddlewareAction::StopAndReturn,
@@ -926,6 +932,7 @@ mod tests {
         let action = mw.on_request(&mut ctx).await;
         assert_eq!(action, MiddlewareAction::Continue);
         assert_eq!(ctx.body_text(), "modified-body");
+        assert_eq!(ctx.flow.last().unwrap().tag(), Some("edited"));
     }
 
     /// What the browser sends back: the JSON it was given, with edits.

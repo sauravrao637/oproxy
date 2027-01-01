@@ -21,6 +21,10 @@ use exchanges::{Exchanges, Position};
 /// memory growth.
 const WRITE_QUEUE_CAPACITY: usize = 8192;
 
+/// How many changes a listener may be behind. One that misses some has to load the
+/// whole list again, which is slow while there is a lot of traffic.
+const CHANGE_QUEUE_CAPACITY: usize = 4096;
+
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| {
         tracing::error!("session store read lock was poisoned; recovering protected state");
@@ -260,6 +264,40 @@ pub enum RequestFlowEvent {
     },
 }
 
+/// What a breakpoint did if somebody edited what it held.
+pub(crate) const EDITED: &str = "modified request and continued";
+
+impl RequestFlowEvent {
+    /// Marks the session in lists, so that nobody takes what a rule did for what the
+    /// client or the server sent. Other rules tag their sessions themselves.
+    pub(crate) fn tag(&self) -> Option<&'static str> {
+        use FlowRuleKind::{Breakpoint, Lua};
+        match self {
+            Self::TargetSelected { source, .. } => match source {
+                FlowTargetSource::MapRemote => Some("map-remote"),
+                FlowTargetSource::DnsOverride => Some("dns-override"),
+                _ => None,
+            },
+            Self::RuleApplied { rule_kind: Lua, .. }
+            | Self::ResponseModified { rule_kind: Lua, .. }
+            | Self::ShortCircuited {
+                reason: FlowShortCircuitReason::LuaAbort,
+                ..
+            } => Some("lua"),
+            Self::RuleApplied {
+                rule_kind: Breakpoint,
+                summary,
+                ..
+            } if summary == EDITED => Some("edited"),
+            Self::ResponseModified {
+                rule_kind: Breakpoint,
+                ..
+            } => Some("edited"),
+            _ => None,
+        }
+    }
+}
+
 impl SessionEvent {
     fn retained_body_size(&self) -> usize {
         match self {
@@ -387,6 +425,16 @@ impl Exchange {
     /// Whether it has ended. Until then, `response` holds what has arrived so far.
     pub fn is_finished(&self) -> bool {
         self.metrics.is_some()
+    }
+
+    /// Adds to the flow, and to the tags if a rule changed something.
+    fn extend_flow(&mut self, events: Vec<RequestFlowEvent>) {
+        for event in events {
+            if let Some(tag) = event.tag() {
+                self.add_tag(tag);
+            }
+            self.flow.push(event);
+        }
     }
 
     fn add_tag(&mut self, tag: &str) {
@@ -535,7 +583,7 @@ impl SessionManager {
     }
 
     pub fn with_body_budget(max_sessions: usize, max_retained_body_bytes: usize) -> Self {
-        let (change_tx, _) = broadcast::channel(64);
+        let (change_tx, _) = broadcast::channel(CHANGE_QUEUE_CAPACITY);
         let exchanges = Arc::new(RwLock::default());
         let (write_tx, write_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
 
@@ -792,6 +840,11 @@ impl SessionManager {
         exchanges.iter().map(|(_, ex)| ex.clone()).collect()
     }
 
+    /// The ids of sessions that made room for newer ones after `since`.
+    pub fn dropped_since(&self, since: DateTime<Utc>) -> Vec<String> {
+        read_lock(&self.exchanges).dropped_since(since)
+    }
+
     pub fn get_session(&self, id: &str) -> Option<Exchange> {
         let exchanges = read_lock(&self.exchanges);
         exchanges.get(id).map(|exchange| Exchange::clone(exchange))
@@ -893,6 +946,7 @@ pub trait ExchangeRecorder: Send + Sync {
     async fn save_to_file(&self, path: &Path) -> Result<(), std::io::Error>;
     async fn load_from_file(&self, path: &Path) -> Result<(), std::io::Error>;
     fn get_all_sessions(&self) -> Vec<Arc<Exchange>>;
+    fn dropped_since(&self, since: DateTime<Utc>) -> Vec<String>;
     fn get_session(&self, id: &str) -> Option<Exchange>;
 
     /// Look up a session whose request was already handed to the recorder.
@@ -1036,6 +1090,9 @@ impl ExchangeRecorder for SessionManager {
     fn get_all_sessions(&self) -> Vec<Arc<Exchange>> {
         self.get_all_sessions()
     }
+    fn dropped_since(&self, since: DateTime<Utc>) -> Vec<String> {
+        self.dropped_since(since)
+    }
     fn get_session(&self, id: &str) -> Option<Exchange> {
         self.get_session(id)
     }
@@ -1098,29 +1155,28 @@ impl SessionStore<'_> {
         let mut exchanges = write_lock(self.exchanges);
         let flow = request.flow.clone();
         let tags = request.tags.clone();
-        self.insert(
-            &mut exchanges,
-            Exchange {
-                id,
-                timestamp: request.received_at.unwrap_or_else(Utc::now),
-                updated_at: None,
-                connection_id: request.connection_id.clone(),
-                stream_id: request.stream_id,
-                downstream_protocol: request.downstream_protocol.clone(),
-                protocol_context: request.protocol_context.clone(),
-                request: *request,
-                response: None,
-                metrics: None,
-                source,
-                ws_frames: Vec::new(),
-                events: Vec::new(),
-                flow,
-                note: None,
-                tags,
-                inspector_data: None,
-                paused_at: None,
-            },
-        );
+        let mut exchange = Exchange {
+            id,
+            timestamp: request.received_at.unwrap_or_else(Utc::now),
+            updated_at: None,
+            connection_id: request.connection_id.clone(),
+            stream_id: request.stream_id,
+            downstream_protocol: request.downstream_protocol.clone(),
+            protocol_context: request.protocol_context.clone(),
+            request: *request,
+            response: None,
+            metrics: None,
+            source,
+            ws_frames: Vec::new(),
+            events: Vec::new(),
+            flow: Vec::new(),
+            note: None,
+            tags,
+            inspector_data: None,
+            paused_at: None,
+        };
+        exchange.extend_flow(flow);
+        self.insert(&mut exchanges, exchange);
         self.enforce_body_budget(&mut exchanges);
     }
 
@@ -1170,7 +1226,7 @@ impl SessionStore<'_> {
             for tag in std::mem::take(&mut response.tags) {
                 exchange.add_tag(&tag);
             }
-            exchange.flow.extend(response.flow.clone());
+            exchange.extend_flow(response.flow.clone());
             if let Some(size) = exchange.request.full_size {
                 metrics.request_size_bytes = size;
             }
@@ -1935,6 +1991,76 @@ mod tests {
         let ids: Vec<_> = all.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["id-1", "id-2", "id-3", "id-4", "id-new"]);
         assert!(sm.get_session("id-0").is_none());
+    }
+
+    /// Without a tag, what a rule did looks like what the client or the server sent.
+    #[tokio::test]
+    async fn rules_that_changed_something_are_in_the_tags() {
+        let target = |source| RequestFlowEvent::TargetSelected {
+            source,
+            target: "http://b.test".into(),
+            rule_id: None,
+            rule_name: None,
+        };
+        let applied = |rule_kind, summary: &str| RequestFlowEvent::RuleApplied {
+            rule_kind,
+            rule_id: "1".into(),
+            rule_name: "a".into(),
+            summary: summary.into(),
+        };
+        let modified = |rule_kind| RequestFlowEvent::ResponseModified {
+            rule_kind,
+            rule_id: "1".into(),
+            rule_name: "a".into(),
+            summary: "changed".into(),
+        };
+        let aborted = RequestFlowEvent::ShortCircuited {
+            reason: FlowShortCircuitReason::LuaAbort,
+            status: 418,
+            rule_id: None,
+            rule_name: None,
+        };
+        for (events, tags) in [
+            (
+                vec![target(FlowTargetSource::MapRemote)],
+                vec!["map-remote"],
+            ),
+            (
+                vec![target(FlowTargetSource::DnsOverride)],
+                vec!["dns-override"],
+            ),
+            (vec![applied(FlowRuleKind::Lua, "ran")], vec!["lua"]),
+            (vec![modified(FlowRuleKind::Lua), aborted], vec!["lua"]),
+            (
+                vec![applied(FlowRuleKind::Breakpoint, EDITED)],
+                vec!["edited"],
+            ),
+            (vec![modified(FlowRuleKind::Breakpoint)], vec!["edited"]),
+            (
+                vec![
+                    applied(FlowRuleKind::Breakpoint, "continued request"),
+                    target(FlowTargetSource::OriginalHost),
+                ],
+                vec![],
+            ),
+        ] {
+            let sm = SessionManager::new(10);
+            let mut request = req("/");
+            request.flow = events.clone();
+            sm.record_request("asked".into(), request);
+            sm.record_request("answered".into(), req("/"));
+            let reply = ResponseContext {
+                flow: events.clone(),
+                ..res("/", 200)
+            };
+            sm.record_response("answered".into(), reply, InspectionMetrics::default());
+            sm.flush().await;
+            for id in ["asked", "answered"] {
+                let session = sm.get_session(id).unwrap();
+                assert_eq!(session.tags, tags, "{id}: {events:?}");
+                assert!(session.flow.ends_with(&events), "{id}: {events:?}");
+            }
+        }
     }
 
     /// Every request would otherwise wait longer once the list is full.

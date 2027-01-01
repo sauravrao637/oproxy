@@ -26,7 +26,8 @@ pub struct SessionListResponse {
     pub overview: SessionOverview,
     /// The time this list stands for. Pass it as `since` to get what changed after it.
     pub as_of: chrono::DateTime<chrono::Utc>,
-    /// Sessions that changed after `since` and do not match the filter.
+    /// Sessions that changed after `since` and do not match the filter, or made room
+    /// for newer ones.
     pub not_matching: Vec<String>,
     /// Why the query is not a valid regex. Nothing matches it then.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,7 +144,11 @@ impl ApiHandler {
                 && search.as_ref().is_ok_and(|search| search.matches(session))
         });
         let not_matching = match options.since {
-            Some(_) => others.iter().map(|session| session.id.clone()).collect(),
+            Some(since) => {
+                let mut gone = self.session_manager.dropped_since(since);
+                gone.extend(others.iter().map(|session| session.id.clone()));
+                gone
+            }
             None => Vec::new(),
         };
         let facets = build_facets(&sessions);
@@ -1014,6 +1019,29 @@ mod tests {
             out, raw,
             "vendor +json types are not pretty-printed by current impl"
         );
+    }
+
+    /// Lists would otherwise have to be loaded anew for every request once oproxy is full.
+    #[tokio::test]
+    async fn changes_since_the_last_list_include_what_made_room() {
+        let sessions = Arc::new(SessionManager::new(2));
+        let handler = ApiHandler {
+            session_manager: sessions.clone(),
+            ..make_handler()
+        };
+        for id in ["a", "b", "c"] {
+            sessions.record_request(id.to_string(), req_with("GET", "a.test", "/"));
+        }
+        sessions.flush().await;
+        let mut options = SessionListOptions::default();
+        let first = handler.list_sessions(options.clone()).await;
+        assert_eq!((first.total, first.not_matching.len()), (2, 0));
+
+        sessions.record_request("d".to_string(), req_with("GET", "a.test", "/"));
+        sessions.flush().await;
+        options.since = Some(first.as_of);
+        let next = handler.list_sessions(options).await;
+        assert_eq!(next.not_matching, ["b"]);
     }
 
     #[tokio::test]

@@ -1,11 +1,15 @@
 use super::Exchange;
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Where an exchange stands among the others. Later ones have larger positions.
 pub(super) type Position = u64;
+
+/// How many dropped exchanges are remembered. Lists that ask less often start anew.
+const REMEMBERED: usize = 4096;
 
 /// The recorded exchanges, oldest first. Readers share them instead of copying them, and
 /// dropping the oldest takes as long with ten exchanges as with a hundred thousand.
@@ -17,6 +21,7 @@ pub(super) struct Exchanges {
     by_position: BTreeMap<Position, Arc<Exchange>>,
     positions: HashMap<String, Position>,
     next: Position,
+    dropped: VecDeque<(DateTime<Utc>, String)>,
 }
 
 impl Exchanges {
@@ -56,7 +61,15 @@ impl Exchanges {
     pub fn pop_oldest(&mut self) -> Option<(Position, Arc<Exchange>)> {
         let (position, exchange) = self.by_position.pop_first()?;
         self.positions.remove(&exchange.id);
+        self.dropped.truncate(REMEMBERED - 1);
+        self.dropped.push_front((Utc::now(), exchange.id.clone()));
         Some((position, exchange))
+    }
+
+    /// The ids of exchanges that made room for others after `since`.
+    pub fn dropped_since(&self, since: DateTime<Utc>) -> Vec<String> {
+        let recent = self.dropped.iter().take_while(|(at, _)| *at > since);
+        recent.map(|(_, id)| id.clone()).collect()
     }
 }
 
