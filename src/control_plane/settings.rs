@@ -118,6 +118,8 @@ pub(super) async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoR
     let uptime = state.started_at.elapsed().as_secs();
     axum::Json(serde_json::json!({
         "port": state.config.port,
+        "https_port": state.config.https_port,
+        "http3_port": state.config.http3_port.filter(|_| state.config.http3_enabled && cfg!(feature = "http3")),
         "bind_host": state.config.bind_host,
         "mitm_enabled": state.config.mitm.enabled,
         "max_body_bytes": state.proxy_engine.max_body_bytes(),

@@ -349,6 +349,10 @@ async fn browsers_sign_in_with_the_token() {
     let cookie = reply.headers()["set-cookie"].to_str().unwrap();
     let cookie = cookie.split(';').next().unwrap();
     assert_eq!(ask("*/*", cookie).await.unwrap().status(), 200);
+    // Going back must not look like being signed out.
+    let back = browser.get(format!("{}/login?next=/a", app.base));
+    let reply = back.header("cookie", cookie).send().await.unwrap();
+    assert_eq!(location(&reply), "/a");
 
     drop(app);
     let _ = std::fs::remove_dir_all(directory);

@@ -1,5 +1,5 @@
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::AppState;
 
-use super::auth::{encode_next_param, token_matches};
+use super::auth::{encode_next_param, is_signed_in, token_matches};
 
 // ─── Login page HTML ──────────────────────────────────────────────────────────
 
@@ -106,10 +106,15 @@ pub(super) struct LoginForm {
 }
 
 pub(super) async fn get_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
-) -> axum::response::Html<String> {
-    let raw_next = params.get("next").map(String::as_str).unwrap_or("/");
-    let next = html_escape(sanitize_next(raw_next));
+) -> axum::response::Response {
+    let next = sanitize_next(params.get("next").map_or("/", String::as_str));
+    if is_signed_in(&headers, &state.config) {
+        return axum::response::Redirect::to(next).into_response();
+    }
+    let next = html_escape(next);
     let error_block = if params.contains_key("error") {
         r#"<div class="error">Invalid token — please try again.</div>"#
     } else {
@@ -120,6 +125,7 @@ pub(super) async fn get_login(
             .replace("{{NEXT}}", &next)
             .replace("{{ERROR}}", error_block),
     )
+    .into_response()
 }
 
 pub(super) async fn post_login(

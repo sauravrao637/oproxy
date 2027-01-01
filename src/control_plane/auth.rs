@@ -173,6 +173,16 @@ fn query_admin_token(query: Option<&str>) -> Option<&str> {
     })
 }
 
+/// Whether a browser needs no token, or has shown it already.
+pub(super) fn is_signed_in(headers: &header::HeaderMap, config: &crate::config::Config) -> bool {
+    configured_admin_token(config).is_none_or(|expected| {
+        let cookies = headers.get(header::COOKIE);
+        cookies
+            .and_then(|cookies| cookies.to_str().ok())
+            .is_some_and(|cookies| cookie_has_admin_token(cookies, expected))
+    })
+}
+
 fn cookie_has_admin_token(cookies: &str, expected: &str) -> bool {
     cookies.split(';').any(|cookie| {
         let (name, value) = cookie.trim().split_once('=').unwrap_or(("", ""));
