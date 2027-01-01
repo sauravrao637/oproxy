@@ -74,6 +74,15 @@ impl TunnelTarget {
         authority(&self.host, self.port)
     }
 
+    /// The host as requests to the same server name it, which leave out the usual port.
+    fn shown_host(&self) -> String {
+        let authority = self.authority();
+        match authority.strip_suffix(":443") {
+            Some(host) => host.to_string(),
+            None => authority,
+        }
+    }
+
     fn request(&self, peer: Option<SocketAddr>) -> RequestContext {
         let (scheme, wire) = match self.via {
             Via::Connect => ("https", WireProtocol::Http1),
@@ -82,7 +91,7 @@ impl TunnelTarget {
         RequestContext {
             method: "CONNECT".to_string(),
             uri: format!("{scheme}://{}", self.authority()),
-            host: self.host.clone(),
+            host: self.shown_host(),
             remote_addr: peer.map(|peer| peer.to_string()),
             protocol_context: Some(ProtocolContext::tunnel(wire, scheme)),
             downstream_protocol: Some(wire.label().to_string()),
