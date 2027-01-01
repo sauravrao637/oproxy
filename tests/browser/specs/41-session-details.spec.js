@@ -77,6 +77,16 @@ test.describe('Session details', () => {
     await expect(panel(page)).toContainText('no such order');
   });
 
+  test('what follows a reply is shown', async ({ page }) => {
+    const session = sampleSession({ uri: 'http://a.test/' });
+    session.response.trailers = { 'x-checksum': 'abc', 'x-api-key': 'hush' };
+    await show(page, session);
+    await tab(page, 'Headers');
+    const trailers = panel(page).locator('.section', { hasText: 'Response Trailers' });
+    await expect(trailers).toContainText('x-checksum');
+    await expect(trailers).not.toContainText('hush');
+  });
+
   test('GraphQL shows the query as text, for every operation of a batch', async ({ page }) => {
     const batch = [{ query: 'query A {\n  a\n}', variables: { id: 7 } }, { query: 'mutation B { b }' }];
     await show(page, sampleSession({

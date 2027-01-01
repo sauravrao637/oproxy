@@ -384,6 +384,8 @@ function adaptExchange(exchange, idx) {
     resBodyEncoding: resText === null ? 'base64' : null,
     reqHeaders: redactHeaders(reqHeadersRaw),
     resHeaders: redactHeaders(resHeadersRaw),
+    resTrailersRaw: res?.trailers || {},
+    resTrailers: redactHeaders(res?.trailers || {}),
     reqBody: reqText === null ? '' : redactBodyText(reqText, reqContentType),
     resBody: resText === null ? '' : redactBodyText(resText, resContentType),
     inspector: normalizeInspectorData(exchange.inspector_data),

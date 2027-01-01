@@ -155,6 +155,7 @@ pub(crate) fn redact_exchange(mut ex: Exchange) -> Exchange {
     ex.request.set_body_text(body);
     if let Some(response) = &mut ex.response {
         response.headers = redact_headers(&response.headers);
+        response.trailers = redact_headers(&response.trailers);
         let body = redact_body_text(&response.body_text());
         response.set_body_text(redact_known_values(&body, &sensitive_values));
     }
@@ -398,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn frames_hide_the_secrets_of_the_headers() {
+    fn frames_and_trailers_hide_secrets() {
         let mut exchange: Exchange = serde_json::from_value(serde_json::json!({
             "id": "a", "timestamp": "2026-01-01T00:00:00Z",
             "request": {
@@ -414,7 +415,15 @@ mod tests {
             }],
         }))
         .unwrap();
+        exchange.response = serde_json::from_value(serde_json::json!({
+            "status": 200, "headers": {}, "body": "", "request_uri": "",
+            "trailers": { "x-api-key": "abc", "grpc-status": "0" },
+        }))
+        .unwrap();
         exchange = redact_exchange(exchange);
+        let trailers = exchange.response.unwrap().trailers;
+        assert_eq!(trailers.get("x-api-key").unwrap(), REDACTED);
+        assert_eq!(trailers.get("grpc-status").unwrap(), "0");
         let shown = exchange.ws_frames[0].payload_text.as_deref().unwrap();
         assert_eq!(shown, "dark [redacted], [redacted], [redacted]");
     }

@@ -207,6 +207,7 @@ impl BodyObserver for InspectionObserver {
         };
         self.record_request();
         let mut response = reply.head;
+        response.trailers = end.trailers.clone();
         response.body_ms = reply.body_started_at.elapsed().as_millis() as u64;
         let outcome = end_of_response(&end.error, response.status, reply.exchange_started_at);
         response.push_flow(outcome);
