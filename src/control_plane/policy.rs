@@ -361,7 +361,9 @@ pub(super) async fn list_map_local_fixtures(
                 continue;
             }
             let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
-            if let Some(name) = entry.file_name().to_str() {
+            if let Some(name) = entry.file_name().to_str()
+                && !name.starts_with(storage::TEMPORARY)
+            {
                 out.push(FixtureInfo {
                     name: name.to_string(),
                     size,
