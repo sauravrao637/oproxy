@@ -9,6 +9,7 @@ use crate::middleware::matcher::{Location, MatchMode};
 use crate::middleware::plugins::capture_filter::CaptureFilterConfig;
 use crate::middleware::plugins::mock::MockResponse;
 use crate::middleware::plugins::routing::ThrottlingConfig;
+use crate::session::Exchange;
 use crate::storage;
 
 use super::assistant_actions::{
@@ -260,8 +261,11 @@ async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, S
     let Some(detail) = state.api_handler.get_session_details(id).await else {
         return Err("session not found".to_string());
     };
-    let exchange = detail.exchange;
-    Ok(json!({
+    Ok(session_for_model(detail.exchange))
+}
+
+fn session_for_model(exchange: Exchange) -> Value {
+    json!({
         "id": exchange.id,
         "timestamp": exchange.timestamp,
         "updated_at": exchange.updated_at,
@@ -276,6 +280,7 @@ async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, S
         "response": exchange.response.map(|response| json!({
             "status": response.status,
             "headers": redact_value(&json!(response.headers)),
+            "trailers": redact_value(&json!(response.trailers)),
             "body_bytes": response.body.len(),
             "body_preview": body_preview(&response.body, &response.headers),
         })),
@@ -291,7 +296,7 @@ async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, S
         "ws_frame_count": exchange.ws_frames.len(),
         "event_count": exchange.events.len(),
         "paused_at": exchange.paused_at,
-    }))
+    })
 }
 
 /// `get_connections`: connection → stream tree built from recorded exchanges
@@ -934,6 +939,23 @@ mod tests {
         endpoint: String,
         #[serde(default)]
         payload: Value,
+    }
+
+    #[test]
+    fn the_model_sees_trailers_but_no_secrets() {
+        let mut response = crate::middleware::ResponseContext::default();
+        response.trailers.insert("grpc-status", "5");
+        response.trailers.insert("x-api-key", "hidden");
+        let exchange = Exchange {
+            response: Some(response),
+            ..Exchange::default()
+        };
+        let shown = session_for_model(exchange)["response"]["trailers"].to_string();
+        assert!(
+            shown.contains("grpc-status") && shown.contains('5'),
+            "{shown}"
+        );
+        assert!(!shown.contains("hidden"), "{shown}");
     }
 
     #[test]
