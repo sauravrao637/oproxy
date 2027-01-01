@@ -331,7 +331,7 @@ async fn materialize_inline_fixture(
     tokio::fs::create_dir_all(fixtures_dir)
         .await
         .map_err(MaterializeFixtureError::Storage)?;
-    tokio::fs::write(fixtures_dir.join(&safe), body.as_bytes())
+    storage::write_atomic(&fixtures_dir.join(&safe), body)
         .await
         .map_err(MaterializeFixtureError::Storage)?;
     rule.file_path = safe;
@@ -418,7 +418,7 @@ pub(super) async fn upload_map_local_fixture(
         return storage_error_response(e);
     }
     let path = dir.join(&safe);
-    if let Err(e) = tokio::fs::write(&path, &body).await {
+    if let Err(e) = storage::write_atomic(&path, &body).await {
         return storage_error_response(e);
     }
     (
@@ -835,6 +835,12 @@ mod tests {
         materialize_inline_fixture(&mut rule, &dir).await.unwrap();
         assert_eq!(rule.file_path, "users.json");
         assert!(rule.inline_body.is_none(), "inline_body must be cleared");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::metadata(dir.join(&rule.file_path)).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
         let written = tokio::fs::read_to_string(dir.join("users.json"))
             .await
             .unwrap();

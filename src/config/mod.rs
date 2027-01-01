@@ -363,13 +363,13 @@ impl Config {
                 warnings.extend(unknown_settings(&contents));
                 parsed
             }
-            Err(e) if !explicit => {
+            Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => {
                 // Default config path missing (e.g. running the bare binary
                 // outside Docker/without a YAML present) - fall back to
                 // built-in defaults. An explicitly-set OPROXY_CONFIG pointing at a
                 // missing file is fatal (the user asked for that specific file).
                 infos.push(format!(
-                    "Config file '{path}' not found - using built-in defaults ({e})"
+                    "Config file '{path}' not found - using built-in defaults"
                 ));
                 Config::default()
             }
@@ -1193,6 +1193,17 @@ mod tests {
             .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("Failed to read config file"));
+    }
+
+    #[test]
+    fn load_from_path_fails_when_the_default_cannot_be_read() {
+        // Its settings would be ignored without anyone noticing.
+        let _env = EnvGuard::new();
+        let path = std::env::temp_dir().join(format!("oproxy-{}.yaml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"port: 1 # \xff").unwrap();
+        let error = Config::load_from_path(path.to_str().unwrap(), false).unwrap_err();
+        let _ = std::fs::remove_file(path);
+        assert!(error.to_string().contains("Failed to read config file"));
     }
 
     #[test]

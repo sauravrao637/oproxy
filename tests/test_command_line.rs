@@ -57,11 +57,13 @@ fn it_says_why_it_cannot_start() {
         ("OPROXY_BIND_HOST", "my house", "Invalid bind address"),
         ("OPROXY_PORT", &port, "Failed to bind listener"),
     ] {
-        let run = Command::new(env!("CARGO_BIN_EXE_oproxy"))
-            .current_dir(&directory)
-            .env_remove("OPROXY_CONFIG")
-            .env(name, value)
-            .output();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oproxy"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("OPROXY_") {
+                command.env_remove(name);
+            }
+        }
+        let run = command.current_dir(&directory).env(name, value).output();
         let output = run.unwrap();
         assert_eq!(output.status.code(), Some(1), "{name}={value}");
         let err = String::from_utf8(output.stderr).unwrap();
