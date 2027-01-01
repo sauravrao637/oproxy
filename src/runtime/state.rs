@@ -291,9 +291,11 @@ pub(super) async fn build_runtime_services(
     let webhooks_shared = {
         let hooks = storage::load_webhooks(&storage_path);
         let shared = Arc::new(tokio::sync::RwLock::new(hooks));
-        let dispatcher =
-            crate::webhooks::WebhookDispatcher::new(shared.clone(), egress_policy.clone())
-                .map_err(|e| StartupError::ServiceInit(format!("webhook dispatcher: {e}")))?;
+        let dispatcher = crate::webhooks::WebhookDispatcher::new(
+            shared.clone(),
+            proxy_engine.clone(),
+            egress_policy.clone(),
+        );
         dispatcher.spawn(session_manager.subscribe(), session_manager.clone());
         shared
     };

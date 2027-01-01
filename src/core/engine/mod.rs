@@ -199,6 +199,11 @@ impl ProxyEngine {
         *self.short_circuit_session_manager.write().await = Some(session_manager);
     }
 
+    /// The client for requests of oproxy's own that no DNS override applies to.
+    pub(crate) async fn http_client(&self) -> reqwest::Client {
+        self.clients.read().await.default.timed.clone()
+    }
+
     /// How long to wait for the reply to a request that oproxy makes now.
     pub(crate) async fn limited_patience(&self) -> Patience {
         let limit = self.clients.read().await.timeout();

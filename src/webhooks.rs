@@ -7,10 +7,13 @@ use std::time::Duration;
 use tokio::sync::{RwLock, broadcast};
 use tracing::{info, warn};
 
+use crate::core::engine::ProxyEngine;
 use crate::session::{SessionChange, SessionChangeKind, SessionManager};
 
 type HmacSha256 = Hmac<Sha256>;
 const WEBHOOK_ATTEMPTS: u32 = 3;
+/// How long a receiver may take to answer.
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 const WEBHOOK_RETRY_BASE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -92,31 +95,26 @@ fn hmac_sha256_hex(key: &str, data: &str) -> String {
 
 pub struct WebhookDispatcher {
     configs: SharedWebhooks,
-    client: reqwest::Client,
+    engine: Arc<ProxyEngine>,
     egress_policy: crate::security::AdminEgressPolicy,
 }
 
 impl WebhookDispatcher {
     pub fn new(
         configs: SharedWebhooks,
+        engine: Arc<ProxyEngine>,
         egress_policy: crate::security::AdminEgressPolicy,
-    ) -> Result<Self, reqwest::Error> {
-        // A call that `HTTP_PROXY` sends through oproxy would be captured, which
-        // calls the webhook again.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             configs,
-            client,
+            engine,
             egress_policy,
-        })
+        }
     }
 
     pub fn spawn(self, mut change_rx: broadcast::Receiver<SessionChange>, sm: Arc<SessionManager>) {
         let configs = self.configs.clone();
-        let client = self.client.clone();
+        let engine = self.engine.clone();
         let egress_policy = self.egress_policy;
         tokio::spawn(async move {
             loop {
@@ -155,14 +153,15 @@ impl WebhookDispatcher {
                                 .secret
                                 .as_deref()
                                 .map(|s| hmac_sha256_hex(s, &payload_str));
-                            let c = client.clone();
+                            // It changes with the upstream proxy.
+                            let client = engine.http_client().await;
                             let id = hook.id.clone();
                             let configs = configs.clone();
                             let policy = egress_policy.clone();
                             tokio::spawn(async move {
+                                let sig = sig.as_deref();
                                 let outcome =
-                                    fire_webhook(&c, &policy, &url, &payload_str, sig.as_deref())
-                                        .await;
+                                    fire_webhook(&client, &policy, &url, &payload_str, sig).await;
                                 let mut hooks = configs.write().await;
                                 if let Some(hook) = hooks.iter_mut().find(|hook| hook.id == id) {
                                     let at = Utc::now();
@@ -229,7 +228,10 @@ async fn send_webhook(
     payload: &str,
     signature: Option<&str>,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    let mut request = client.post(url).header("content-type", "application/json");
+    let mut request = client
+        .post(url)
+        .timeout(WEBHOOK_TIMEOUT)
+        .header("content-type", "application/json");
     if let Some(signature) = signature {
         request = request.header("x-oproxy-signature", signature);
     }
@@ -375,8 +377,8 @@ mod tests {
         ]));
         let policy = crate::security::AdminEgressPolicy::new(false, false);
         let sessions = Arc::new(SessionManager::new(10));
-        WebhookDispatcher::new(hooks.clone(), policy)
-            .unwrap()
+        let engine = Arc::new(ProxyEngine::new(Default::default()));
+        WebhookDispatcher::new(hooks.clone(), engine, policy)
             .spawn(sessions.subscribe(), sessions.clone());
 
         sessions.record_request("a".into(), Default::default());
