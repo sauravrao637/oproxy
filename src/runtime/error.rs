@@ -1,5 +1,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum StartupError {
+    #[error(transparent)]
+    Config(#[from] crate::config::ConfigError),
     #[error("Invalid bind address '{addr}': {source}")]
     InvalidAddr {
         addr: String,

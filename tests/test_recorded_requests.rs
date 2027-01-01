@@ -112,6 +112,14 @@ async fn private_addresses_can_be_allowed_while_it_runs() {
     let (_, answer) = admin(&app, Method::POST, "/admin/config/reload", json!({})).await;
     assert_eq!(answer["allow_private_admin_egress"], true);
 
+    std::fs::write(directory.join("config.json"), "port: many").unwrap();
+    let (status, answer) = admin(&app, Method::POST, "/admin/config/reload", json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        answer["error"].as_str().unwrap().contains("config.json"),
+        "{answer}"
+    );
+
     allow(&app, false).await;
     assert_eq!(send(&app).await.0, StatusCode::FORBIDDEN);
 

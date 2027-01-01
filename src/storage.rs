@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::AsyncWriteExt;
 
 /// Every file oproxy keeps its own settings in, inside the storage directory.
 const SETTINGS_FILES: [&str; 13] = [
@@ -43,6 +44,8 @@ fn to_io_error(error: serde_json::Error) -> io::Error {
 /// `.tmp` suffix (which would let one write silently overwrite another in flight).
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Writes a file that only the user of oproxy can read, as settings and sessions
+/// hold secrets.
 pub(crate) async fn write_atomic(path: &Path, contents: String) -> io::Result<()> {
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     // Use a sequence-stamped hidden tmp file in the same directory so the
@@ -50,7 +53,14 @@ pub(crate) async fn write_atomic(path: &Path, contents: String) -> io::Result<()
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp_name = format!(".{file_name}.{seq}.tmp");
     let tmp = path.with_file_name(tmp_name);
-    tokio::fs::write(&tmp, &contents).await?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&tmp).await?;
+    file.write_all(contents.as_bytes()).await?;
+    file.flush().await?;
+    drop(file);
     tokio::fs::rename(&tmp, path).await
 }
 
@@ -264,6 +274,22 @@ mod tests {
         assert!(loaded[0].enabled);
         assert_eq!(loaded[1].id, "r2");
         assert!(!loaded[1].enabled);
+        cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("private");
+        let path = dir.join("webhooks.json");
+        // As older versions wrote it.
+        std::fs::write(&path, "[]").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+        write_atomic(&path, "[1]".into()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1]");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         cleanup(&dir);
     }
 

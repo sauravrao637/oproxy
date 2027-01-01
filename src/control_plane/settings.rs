@@ -17,7 +17,10 @@ pub(super) async fn reload_config(
     let mut changes = body.map(|body| body.0).unwrap_or_default();
     let saved = storage::load_hot_config(&state.storage_path);
     if changes.max_body_bytes.is_none() && changes.allow_private_admin_egress.is_none() {
-        let config = crate::config::Config::load();
+        let config = match crate::config::Config::load() {
+            Ok(config) => config,
+            Err(error) => return unprocessable(error.to_string()),
+        };
         changes.max_body_bytes = Some(config.max_body_bytes);
         changes.allow_private_admin_egress =
             (saved.allow_private_admin_egress).or(Some(config.allow_private_admin_egress));

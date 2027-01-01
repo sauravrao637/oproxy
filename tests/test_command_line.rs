@@ -39,3 +39,35 @@ fn it_refuses_options_that_it_does_not_have() {
         "{err}"
     );
 }
+
+/// People read this in the log of a container that does not start.
+#[test]
+fn it_says_why_it_cannot_start() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let directory = std::env::temp_dir().join(format!("oproxy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    for (name, value, reason) in [
+        ("OPROXY_CONFIG", "no-such-file.yaml", "no-such-file.yaml"),
+        (
+            "OPROXY_PORT",
+            "many",
+            "OPROXY_PORT has invalid value 'many'",
+        ),
+        ("OPROXY_BIND_HOST", "my house", "Invalid bind address"),
+        ("OPROXY_PORT", &port, "Failed to bind listener"),
+    ] {
+        let run = Command::new(env!("CARGO_BIN_EXE_oproxy"))
+            .current_dir(&directory)
+            .env_remove("OPROXY_CONFIG")
+            .env(name, value)
+            .output();
+        let output = run.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}={value}");
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(err.starts_with("oproxy could not start: "), "{err}");
+        assert!(err.contains(reason), "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+    }
+    let _ = std::fs::remove_dir_all(directory);
+}
