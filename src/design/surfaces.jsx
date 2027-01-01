@@ -1515,7 +1515,10 @@ function RulesSurface({ createFrom, target, onThrottled }) {
         const arr = Array.isArray(data) ? data : [data];
         const endpoint = tab === 'rules' ? '/admin/rule-sets' : tab === 'mapremote' ? '/admin/map-remote-rules' : tab === 'maplocal' ? '/admin/map-local-rules' : '/admin/access-rules';
         const withoutId = rule => JSON.stringify({ ...rule, id: '' });
-        const present = new Set(shownRules.map(withoutId));
+        // The page may show rules that someone else has deleted meanwhile.
+        const current = await fetchJson(endpoint, null);
+        if (!current) return;
+        const present = new Set(current.map(withoutId));
         const missing = arr.filter(rule => !present.has(withoutId(rule)));
         const known = arr.length - missing.length;
         let ok = 0;

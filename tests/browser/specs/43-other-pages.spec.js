@@ -248,8 +248,18 @@ test('the setup guide names the address it was opened at', async ({ page, reques
   await page.goto('http://docker.test:9000/setup');
   await expect(page.locator('#localhost-addr')).toHaveText('docker.test:9000');
   await expect(page.locator('#lan-addr')).toHaveText('docker.test:9000');
+  for (const field of ['#ios-ip', '#and-ip']) await expect(page.locator(field)).toHaveText('docker.test');
   await expect(page.locator('#lin-ca-url')).toHaveText('http://docker.test:9000/admin/ca');
   await expect(page.locator('#cli-ca')).toHaveText('http://docker.test:9000/admin/ca');
+
+  // Another name for this computer, which other devices cannot use.
+  const reachable = { ...info, lan_ip: '192.0.2.7', lan_listening: true };
+  await page.route('http://localhost.:9000/**', route => (
+    route.request().url().endsWith('/setup') ? route.fulfill({ contentType: 'text/html', body: html }) : route.fulfill({ json: reachable })
+  ));
+  await page.goto('http://localhost.:9000/setup');
+  await expect(page.locator('#localhost-addr')).toHaveText('127.0.0.1:9000');
+  await expect(page.locator('#ios-ip')).toHaveText('192.0.2.7');
 });
 
 test('an address that oproxy does not have is not found', async ({ request }) => {

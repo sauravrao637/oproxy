@@ -270,6 +270,22 @@ test.describe('Compose requests', () => {
     await expect(body).toHaveValue('{\n  "id": 12345678901234567890,\n  "price": 1.0,\n  "a": 1,\n  "a": 2\n}');
   });
 
+  test('headers that are added while a file is read stay', async ({ page }) => {
+    await open(page, 'http://a.test/', 'POST');
+    await page.evaluate(() => {
+      const read = FileReader.prototype.readAsDataURL;
+      FileReader.prototype.readAsDataURL = function (file) { window.finishReading = () => read.call(this, file); };
+    });
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'From file' }).click()]);
+    await chooser.setFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from([0, 255]) });
+    await pane(page, 'Headers');
+    await addRow(page, 'Header', 'x-added', 'meanwhile');
+    await page.evaluate(() => window.finishReading());
+    await expect(page.getByLabel('Header', { exact: true }).last()).toHaveValue('content-type');
+    const names = await page.getByLabel('Header', { exact: true }).evaluateAll(rows => rows.map(row => row.value));
+    expect(names).toContain('x-added');
+  });
+
   test('a body can come from a file, byte for byte', async ({ page }) => {
     const bytes = Buffer.from([0, 255, 10, 13, 128]);
     const received = [];
@@ -286,6 +302,11 @@ test.describe('Compose requests', () => {
         await expect(page.getByText('Binary body, 5 B')).toBeVisible();
         await page.getByRole('button', { name: 'Send', exact: true }).click();
       };
+      // A row that is off says nothing about the type.
+      await pane(page, 'Headers');
+      await addRow(page, 'Header', 'content-type', 'text/plain');
+      await page.locator('.kvedit-row').last().getByRole('button', { name: 'Toggle header row' }).click();
+      await pane(page, 'Body');
       await choose();
       await expect.poll(() => received.length).toBe(1);
       expect(received[0]).toEqual({ type: 'image/png', body: bytes });

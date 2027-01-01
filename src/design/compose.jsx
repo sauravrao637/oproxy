@@ -795,12 +795,16 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
       // The reader writes `data:<type>;base64,<content>`.
       const reader = new FileReader();
       reader.onload = () => {
-        const isNamed = tab.headers.some(h => h.key.trim().toLowerCase() === 'content-type');
+        // It may have been edited while the file was read.
+        const { headers, kind } = openTabs.state.tabs.find(t => t.id === tab.id) || tab;
+        const isNamed = enabledPairs(headers).some(h => resolveVars(h.key).trim().toLowerCase() === 'content-type');
         const type = { id: newId('n'), on: true, key: 'content-type', value: file.type };
         openTabs.patch(tab.id, {
+          dirty: true,
+          incomplete: false,
           body: reader.result.split(',')[1] || '',
           bodyEncoding: 'base64',
-          ...(tab.kind === 'http' && file.type && !isNamed && { headers: [...tab.headers, type] }),
+          ...(kind === 'http' && file.type && !isNamed && { headers: [...headers, type] }),
         });
       };
       reader.onerror = () => notifyError(reader.error.message);

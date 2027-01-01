@@ -386,7 +386,7 @@ client := &amp;http.Client{Transport: &amp;http.Transport{
 
       // The address of this page leads to oproxy from here, which may be another
       // device or the host of a container. Only the TLS port is not for proxy clients.
-      const isHere  = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+      const isHere  = /^(localhost\.?|127(\.\d+){3}|\[::1\])$/.test(location.hostname);
       const localIp = isHere ? '127.0.0.1' : location.hostname;
       const lanIp   = isHere && d.lan_listening ? d.lan_ip || localIp : localIp;
       const port    = location.protocol === 'http:' ? location.port || '80' : String(d.port);
@@ -462,7 +462,7 @@ client := &amp;http.Client{Transport: &amp;http.Transport{
       setText('cli-ca', localCa);
 
       // iOS / Android → LAN IP
-      const devIp = lanIp !== localIp ? lanIp : '(see LAN IP above)';
+      const devIp = !isHere || lanIp !== localIp ? lanIp : '(see LAN IP above)';
       setText('ios-lan', `${lanIp}:${port}`);
       setText('and-lan', `${lanIp}:${port}`);
       setText('ios-ip', devIp);

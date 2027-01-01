@@ -131,6 +131,14 @@ test.describe('Rules page', () => {
     const saved = await (await request.get('/admin/access-rules')).json();
     created.push(`/admin/access-rules/${saved.at(-1).id}`);
     expect(saved.map(r => r.name)).toEqual(rules.map(r => r.name));
+
+    // Someone deletes a rule that this page still shows.
+    await request.delete(`/admin/access-rules/${saved.at(-1).id}`);
+    const [again] = await Promise.all([page.waitForEvent('filechooser'), page.getByTitle('Import rules from JSON').click()]);
+    await again.setFiles({ name: 'rules.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(rules)) });
+    const restored = async () => (await (await request.get('/admin/access-rules')).json()).find(r => r.name === 'New');
+    await expect.poll(restored).toBeTruthy();
+    created.push(`/admin/access-rules/${(await restored()).id}`);
   });
 
   test('changes to fixtures that fail say so', async ({ page, request }) => {

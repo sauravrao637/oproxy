@@ -200,6 +200,14 @@ test.describe('Session details', () => {
     await page.locator('.cmp-body-tabs .tab', { hasText: 'Body' }).click();
     await page.getByLabel('Request body', { exact: true }).fill('all of it');
     await expect(warning).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+    await panel(page).getByRole('button', { name: 'Send to builder' }).click();
+    await expect(warning).toBeVisible();
+    await page.locator('.cmp-body-tabs .tab', { hasText: 'Body' }).click();
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'From file' }).click()]);
+    await chooser.setFiles({ name: 'all.txt', mimeType: 'text/plain', buffer: Buffer.from('all of it') });
+    await expect(warning).toHaveCount(0);
   });
 
   test('a request that did not load is neither sent nor copied', async ({ page }) => {
