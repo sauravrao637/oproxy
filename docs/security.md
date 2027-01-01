@@ -90,7 +90,7 @@ don't publish the port beyond host loopback (`-p 127.0.0.1:8080:8080`, not
 
 Server-side `storage_path` persists rule and control-plane state. Live sessions are in memory unless explicitly saved or exported.
 
-On Unix, only the user that runs oproxy can read the files that it writes there. On Windows they have the permissions of their folder.
+On Unix, only the user that runs oproxy can read the files that it writes there. Files from versions before 0.1.12 keep their permissions until they are written again, so check them with `ls -lR` after an upgrade. On Windows, files have the permissions of their folder.
 
 Sensitive locations:
 
@@ -124,5 +124,7 @@ Bodies reach scripts as Lua strings holding the exact bytes, so binary traffic i
 Webhooks can be configured for `request_captured` and `response_captured`. Payloads include event type, session id, timestamp, request method, URI, and response status if present.
 
 The Webhooks page shows when each one was last called and what the receiver answered. Calls that do not get through are tried three times.
+
+Calls take the upstream proxy if there is one, and do not follow redirects.
 
 If a webhook secret is set, oproxy sends an `x-oproxy-signature` HMAC-SHA256 header over the JSON payload.

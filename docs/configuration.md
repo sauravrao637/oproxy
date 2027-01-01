@@ -165,10 +165,11 @@ address there. With remote admin and a token, the UI also opens under this name.
 
 ### `upstream_proxy`
 
-oproxy connects to servers directly unless you set `upstream_proxy`, in the file or under
-Settings. It does not follow `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, which are often set
-so that other programs use oproxy, and names them in the log if they are set. Only the Assistant
-and the update check, which are not proxied traffic, follow them.
+oproxy connects to servers directly unless you set `upstream_proxy`, in the file or
+under Settings. Traffic, Compose, replays and webhooks then go through it. It does not
+follow `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, which are often set so that other
+programs use oproxy, and names them in the log if they are set. Only the Assistant and
+the update check, which are not proxied traffic, follow them.
 
 ## Example Minimal Config
 
@@ -228,7 +229,9 @@ map_local_base_path: /map-local
 Invalid values for typed configuration environment variables are fatal by design:
 with a malformed value (e.g. `OPROXY_PORT=notaport` or `OPROXY_MITM_ENABLED=maybe`),
 oproxy says what is wrong and exits with status 1, rather than silently falling
-back to a default. So does a config file that cannot be read. In Docker/Compose
+back to a default. It does the same if the config file cannot be read. Only if
+`OPROXY_CONFIG` is unset and `./configs/default.yaml` does not exist, it uses the
+built-in defaults. In Docker/Compose
 the container fails to start; its log then has a line like `oproxy could not
 start: Environment variable OPROXY_PORT has invalid value 'notaport': invalid
 digit found in string`.

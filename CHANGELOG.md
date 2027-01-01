@@ -20,7 +20,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request for a bare path, as a server gets it, is answered by oproxy unless a rule or a DNS
   override says where to send it. It was sent to its `Host`.
 - `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` no longer decide where traffic goes. Set
-  `upstream_proxy` instead.
+  `upstream_proxy` instead, which webhooks now use as well.
+- Webhooks do not follow redirects, which could lead to addresses that are not allowed.
 - New Lua scripts start disabled.
 - For programs that embed the engine: `ProxyEngineConfig` takes all ports as `bind_ports`, in place
   of `bind_port`.
@@ -34,7 +35,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The flow of a session names the Lua scripts that changed it, and what they changed.
 - Trailers of replies are part of sessions, and shown under Headers.
 - A body in Compose can come from a file, which also makes gRPC messages possible.
-- The websocat command that Compose copies sends the messages too.
+- The websocat command that Compose copies sends the messages too, if all are single lines of text.
 - The UI opens under `advertised_host`, if remote admin is on and a token is set.
 
 ### Removed
@@ -43,7 +44,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Security
 - Other machines could use the admin API without a token, through a `CONNECT` or SOCKS5 tunnel to
   oproxy's own address, when it listened on `0.0.0.0` or `::`. Such tunnels are refused.
-- On Unix, files in the storage directory can be read only by the user that runs oproxy.
+- On Unix, only the user that runs oproxy can read the files that it writes to the storage directory.
+  Files from older versions keep their permissions until oproxy writes them again.
 - Secrets of webhooks are hidden while you edit one.
 
 ### Fixed
@@ -52,7 +54,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Test button of Map Remote reaches servers as traffic does, also through DNS overrides.
 - Errors name the upstream proxy when it is the one that fails, and say if it wants a password.
 - A wrong setting stops oproxy with a plain message instead of a crash report, and a first start
-  no longer warns about files that do not exist yet.
+  no longer warns about files that do not exist yet. A default config file that cannot be read stops
+  it too, instead of being ignored.
 - Deletions, uploads and other changes that fail say so in the UI, and webhooks show why a call
   failed.
 - Importing rules leaves out those that are there already.
