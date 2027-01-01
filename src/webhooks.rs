@@ -101,7 +101,10 @@ impl WebhookDispatcher {
         configs: SharedWebhooks,
         egress_policy: crate::security::AdminEgressPolicy,
     ) -> Result<Self, reqwest::Error> {
+        // A call that `HTTP_PROXY` sends through oproxy would be captured, which
+        // calls the webhook again.
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(10))
             .build()?;
         Ok(Self {

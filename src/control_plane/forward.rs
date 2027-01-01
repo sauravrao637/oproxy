@@ -508,7 +508,10 @@ pub(super) async fn forward_websocket_exchange(
         protocol,
     } = prepared;
     let started = std::time::Instant::now();
-    let opened = state.proxy_engine.open_websocket(&url, &headers).await;
+    let opened = state
+        .proxy_engine
+        .open_websocket(&url, &headers, false)
+        .await;
     let (mut ws, _) = opened.map_err(|error| {
         let error = match error {
             NotOpened::Declined(status, ..) => {

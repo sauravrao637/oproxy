@@ -161,6 +161,15 @@ async fn build_proxy_engine(
     let hot_config = storage::load_hot_config(storage_path);
     let max_body_bytes = hot_config.max_body_bytes.unwrap_or(config.max_body_bytes);
     let stored_proxy = storage::load_upstream_proxy(storage_path);
+    let upstream_proxy = stored_proxy.or_else(|| config.upstream_proxy.clone());
+    if upstream_proxy.is_none()
+        && let Some(variable) = proxy_variable(|name| std::env::var_os(name).is_some())
+    {
+        tracing::info!(
+            "{variable} is set, but oproxy connects to servers directly. To send traffic \
+             through another proxy, set the upstream proxy in the config file or in Settings"
+        );
+    }
     let engine = Arc::new(ProxyEngine::new(ProxyEngineConfig {
         middleware_chain,
         ca: Some(ca),
@@ -172,7 +181,7 @@ async fn build_proxy_engine(
         stream_threshold_bytes: config.stream_threshold_bytes,
         pool_max_idle_per_host: config.pool_max_idle_per_host,
         pool_idle_timeout_secs: config.pool_idle_timeout_secs,
-        upstream_proxy: stored_proxy.or_else(|| config.upstream_proxy.clone()),
+        upstream_proxy,
         dns_overrides,
     }));
     engine
@@ -184,6 +193,19 @@ async fn build_proxy_engine(
         engine.set_alt_svc_header(format!("h3=\":{port}\"; ma=86400"));
     }
     engine
+}
+
+/// The variable, if any, that tells other programs to use a proxy.
+fn proxy_variable(is_set: impl Fn(&str) -> bool) -> Option<&'static str> {
+    const NAMES: [&str; 6] = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+    NAMES.into_iter().find(|name| is_set(name))
 }
 
 async fn add_short_circuit_middlewares(
@@ -341,5 +363,18 @@ impl AppState {
         config.mitm.root_ca_path = directory.join("certs");
         let services = build_runtime_services(&config, Vec::new()).await;
         services.unwrap_or_else(|error| panic!("{error}")).state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_variable_meant_for_other_programs_is_found() {
+        assert_eq!(proxy_variable(|_| false), None);
+        for name in ["http_proxy", "ALL_PROXY"] {
+            assert_eq!(proxy_variable(|asked| asked == name), Some(name));
+        }
     }
 }

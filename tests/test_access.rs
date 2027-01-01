@@ -325,6 +325,11 @@ async fn browsers_sign_in_with_the_token() {
     let reply = ask("text/html", "").await.unwrap();
     assert_eq!(reply.status(), 302);
     assert_eq!(location(&reply), "/login?next=/api/sessions%3Flimit%3D1");
+    // Browsers fetch what the sign-in page names without a token.
+    for public in ["login", "manifest.json", "icons/icon.svg"] {
+        let reply = browser.get(format!("{}/{public}", app.base)).send().await;
+        assert_eq!(reply.unwrap().status(), 200, "{public}");
+    }
     // Scripts could do nothing with a page.
     assert_eq!(ask("*/*", "").await.unwrap().status(), 401);
 

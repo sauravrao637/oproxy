@@ -26,8 +26,10 @@ impl ProxyEngine {
         mitm_destination: Option<String>,
     ) -> Result<(InFlight, RequestBody), Ended> {
         let started_at = Instant::now();
+        let is_bare = mitm_destination.is_none() && request.uri().authority().is_none();
         let head = self.read_head(&request, mitm_destination);
         let mut exchange = InFlight::new(head, started_at);
+        exchange.is_bare = is_bare;
         let mut body = RequestStream::new(request.into_body());
         let declared = header_value(&exchange.request.headers, "content-length")
             .and_then(|length| length.trim().parse::<u64>().ok());

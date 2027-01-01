@@ -76,7 +76,9 @@ impl ProxyEngine {
             Ok(complete) => complete,
             Err(error) => {
                 exchange.request.flow = response.flow;
-                return Err(self.fail(exchange, explain(&error), reply.ttfb_ms).await);
+                return Err(self
+                    .fail(exchange, explain(&error, "upstream server"), reply.ttfb_ms)
+                    .await);
             }
         };
         response.body_ms = head_at.elapsed().as_millis() as u64;

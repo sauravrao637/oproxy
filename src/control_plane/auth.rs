@@ -57,7 +57,14 @@ pub(super) async fn admin_auth_layer(
     // be protected by the same cookie/token auth as the rest of the admin UI.
     let is_ui_or_public_api = matches!(
         req.uri().path(),
-        "/" | "/login" | "/health" | "/robots.txt" | "/favicon.ico" | "/setup" | "/setup/mobile"
+        "/" | "/login"
+            | "/health"
+            | "/robots.txt"
+            | "/favicon.ico"
+            | "/manifest.json"
+            | "/icons/icon.svg"
+            | "/setup"
+            | "/setup/mobile"
     ) || req.uri().path().starts_with("/assets/");
 
     // These admin paths are also public (CA cert download, setup network info)
@@ -330,14 +337,10 @@ fn is_public_setup_endpoint(req: &axum::extract::Request) -> bool {
 fn is_management_request(req: &axum::extract::Request, config: &crate::config::Config) -> bool {
     let peer_ip = downstream_peer_ip(req);
     match requested_host(req) {
-        Some(host) => is_management_host(
-            host,
-            &config.bind_host,
-            config.allow_remote_admin,
-            configured_admin_token(config).is_some(),
-            peer_ip,
-            management_port(req, host, config),
-        ),
+        Some(host) => {
+            let port = management_port(req, host, config);
+            is_management_host(host, config, peer_ip, port)
+        }
         None => peer_ip.is_some_and(|ip| ip.is_loopback()),
     }
 }
@@ -366,19 +369,17 @@ fn management_port(
 
 fn is_management_host(
     host_header: &str,
-    bind_host: &str,
-    allow_remote_admin: bool,
-    remote_admin_token_configured: bool,
+    config: &crate::config::Config,
     peer_ip: Option<IpAddr>,
     proxy_port: u16,
 ) -> bool {
+    if authority_port(host_header).unwrap_or(80) != proxy_port {
+        return false;
+    }
     let host = host_without_port(host_header).to_ascii_lowercase();
-    let host_port = authority_port(host_header);
+    let is_remote_admin = config.allow_remote_admin && configured_admin_token(config).is_some();
 
     if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0") {
-        if host_port.unwrap_or(80) != proxy_port {
-            return false;
-        }
         if peer_ip.is_some_and(|ip| ip.is_loopback()) {
             return true;
         }
@@ -394,24 +395,23 @@ fn is_management_host(
         // checked for anything beyond the small public-path allowlist, so
         // this doesn't grant more than what an attacker could already reach
         // via the correct LAN hostname/IP once that combination is enabled.
-        return allow_remote_admin && remote_admin_token_configured;
+        return is_remote_admin;
     }
 
-    if !allow_remote_admin || !remote_admin_token_configured {
+    if !is_remote_admin {
         return false;
     }
 
-    let bind_host = bind_host.trim().to_ascii_lowercase();
-    if !matches!(bind_host.as_str(), "0.0.0.0" | "::" | "[::]") {
-        return host == host_without_port(&bind_host).to_ascii_lowercase();
-    }
-
-    if host == "0.0.0.0" {
+    let is_host = |name: &str| host_without_port(name).eq_ignore_ascii_case(&host);
+    if config.advertised_host.as_deref().is_some_and(is_host) {
         return true;
     }
-
-    crate::setup::public_lan_ip_for_setup()
-        .is_some_and(|lan_host| host == lan_host.to_ascii_lowercase())
+    match config.bind_host.trim() {
+        "0.0.0.0" | "::" | "[::]" => {
+            crate::setup::public_lan_ip_for_setup().is_some_and(|lan| is_host(&lan))
+        }
+        bound => is_host(bound),
+    }
 }
 
 /// Returns true when the request looks like a browser top-level navigation
@@ -453,7 +453,6 @@ fn host_without_port(host_header: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn configured_admin_token_treats_absent_empty_and_whitespace_as_no_token() {
@@ -481,127 +480,61 @@ mod tests {
     }
 
     #[test]
-    fn management_host_accepts_localhost_and_configured_lan_bindings() {
-        let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        let remote = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
-        let proxy_port = 8080u16;
-        assert!(is_management_host(
-            "localhost:8080",
-            "127.0.0.1",
-            false,
-            false,
-            loopback,
-            proxy_port
-        ));
-        assert!(is_management_host(
-            "127.0.0.1:8080",
-            "127.0.0.1",
-            false,
-            false,
-            loopback,
-            proxy_port
-        ));
-        // IPv6 Host headers must use bracket notation ([::1]:port), as mandated by RFC 7230.
-        // Bare "::1:8080" is not a valid Host header value and is not supported.
-        assert!(is_management_host(
-            "[::1]:8080",
-            "127.0.0.1",
-            false,
-            false,
-            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            proxy_port
-        ));
-        // 0.0.0.0 as host header (Linux routes http://0.0.0.0:port to local machine)
-        assert!(
-            is_management_host(
-                "0.0.0.0:8080",
-                "0.0.0.0",
-                false,
-                false,
-                loopback,
-                proxy_port
-            ),
-            "loopback peer with Host: 0.0.0.0 should reach admin UI"
-        );
-        assert!(
-            !is_management_host("0.0.0.0:8080", "0.0.0.0", false, false, remote, proxy_port),
-            "remote clients must not reach admin by sending Host: 0.0.0.0 when remote admin is not opted into"
-        );
-        assert!(
-            !is_management_host(
-                "localhost:8080",
-                "0.0.0.0",
-                false,
-                false,
-                remote,
-                proxy_port
-            ),
-            "remote clients must not reach admin by spoofing a localhost Host header when remote admin is not opted into"
-        );
-        // Under Docker port publishing, a host-local browser request
-        // is indistinguishable at this layer from a non-loopback peer, so once an
-        // operator has explicitly opted into allow_remote_admin + a token (the same
-        // combination already required for the LAN-bind_host branch below), a
-        // loopback-family Host header must be accepted rather than permanently
-        // 502ing the Web UI in bridge-networked containers. Anything sensitive
-        // still requires the token via admin_auth_layer.
-        assert!(
-            is_management_host("127.0.0.1:8080", "0.0.0.0", true, true, remote, proxy_port),
-            "loopback-family Host header must be trusted once remote admin + token are opted \
-             into, so Docker Desktop bridge-networked deployments can reach the Web UI"
-        );
-        assert!(
-            !is_management_host("127.0.0.1:8080", "0.0.0.0", true, false, remote, proxy_port),
-            "opting into allow_remote_admin without a token must not unlock the loopback fallback"
-        );
-        assert!(
-            !is_management_host("127.0.0.1:9999", "0.0.0.0", true, true, remote, proxy_port),
-            "the loopback fallback still requires the port to match the proxy's own port"
-        );
-        // Forward-proxy request to localhost on different port should not be admin
-        assert!(
-            !is_management_host(
-                "127.0.0.1:9999",
-                "127.0.0.1",
-                false,
-                false,
-                loopback,
-                proxy_port
-            ),
-            "forward-proxy request to 127.0.0.1:9999 should not be admin when proxy is on 8080"
-        );
-        assert!(!is_management_host(
-            "192.168.1.10:8080",
-            "192.168.1.10",
-            false,
-            true,
-            remote,
-            proxy_port
-        ));
-        assert!(is_management_host(
-            "192.168.1.10:8080",
-            "192.168.1.10",
-            true,
-            true,
-            remote,
-            proxy_port
-        ));
-        assert!(!is_management_host(
-            "192.168.1.10:8080",
-            "192.168.1.10",
-            true,
-            false,
-            remote,
-            proxy_port
-        ));
-        assert!(!is_management_host(
-            "example.com",
-            "127.0.0.1",
-            true,
-            true,
-            remote,
-            proxy_port
-        ));
+    fn the_ui_opens_under_the_names_that_oproxy_has() {
+        const LOCAL: &str = "127.0.0.1";
+        const REMOTE: &str = "192.168.1.50";
+        // `bind_host`, whether remote admin is on, the client, the `Host` header.
+        for (bound, remote_admin, client, host, expected) in [
+            ("127.0.0.1", false, LOCAL, "localhost:8080", true),
+            ("127.0.0.1", false, LOCAL, "127.0.0.1:8080", true),
+            ("127.0.0.1", false, "::1", "[::1]:8080", true),
+            // Another server on this machine.
+            ("127.0.0.1", false, LOCAL, "127.0.0.1:9999", false),
+            // Linux connects to this address as to a loopback one.
+            ("0.0.0.0", false, LOCAL, "0.0.0.0:8080", true),
+            // A client elsewhere may write any name.
+            ("0.0.0.0", false, REMOTE, "0.0.0.0:8080", false),
+            ("0.0.0.0", false, REMOTE, "localhost:8080", false),
+            // Docker hides that the client is a local one, so the token decides.
+            ("0.0.0.0", true, REMOTE, "127.0.0.1:8080", true),
+            ("0.0.0.0", true, REMOTE, "127.0.0.1:9999", false),
+            ("192.168.1.10", false, REMOTE, "192.168.1.10:8080", false),
+            ("192.168.1.10", true, REMOTE, "192.168.1.10:8080", true),
+            ("192.168.1.10", true, REMOTE, "192.168.1.10:3000", false),
+            ("127.0.0.1", true, REMOTE, "example.com:8080", false),
+            // A container does not know the address of its host, unless told.
+            ("0.0.0.0", false, REMOTE, "Docker.Test:8080", false),
+            ("0.0.0.0", true, REMOTE, "Docker.Test:8080", true),
+            ("0.0.0.0", true, REMOTE, "docker.test:3000", false),
+            ("0.0.0.0", true, REMOTE, "other.test:8080", false),
+        ] {
+            let config = crate::config::Config {
+                bind_host: bound.into(),
+                advertised_host: Some("docker.test".into()),
+                allow_remote_admin: remote_admin,
+                admin_token: remote_admin.then(|| "secret".into()),
+                ..Default::default()
+            };
+            let client = client.parse().ok();
+            let actual = is_management_host(host, &config, client, 8080);
+            assert_eq!(
+                actual, expected,
+                "{host} for {client:?}, {bound}, remote admin: {remote_admin}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_admin_needs_a_token() {
+        let config = crate::config::Config {
+            allow_remote_admin: true,
+            bind_host: "192.168.1.10".into(),
+            ..Default::default()
+        };
+        let client = "192.168.1.50".parse().ok();
+        for host in ["127.0.0.1:8080", "192.168.1.10:8080"] {
+            assert!(!is_management_host(host, &config, client, 8080), "{host}");
+        }
     }
 
     #[test]

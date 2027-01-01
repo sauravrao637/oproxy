@@ -149,7 +149,7 @@ mod tests {
         app.oneshot(
             Request::builder()
                 .method("GET")
-                .uri(path)
+                .uri(format!("http://127.0.0.1:19177{path}"))
                 // Port 19177 is very unlikely to have anything listening
                 .header("host", "127.0.0.1:19177")
                 .body(Body::empty())
@@ -182,7 +182,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/")
+                    .uri("http://127.0.0.1:19177/")
                     // Port 19177 is very unlikely to have anything listening
                     .header("host", "127.0.0.1:19177")
                     .body(Body::empty())
@@ -229,7 +229,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/api/data")
+                    .uri("http://127.0.0.1:19177/api/data")
                     .header("host", "127.0.0.1:19177")
                     .body(Body::empty())
                     .unwrap(),
@@ -924,6 +924,12 @@ mod tests {
         let sessions: SharedSessionManager = Arc::new(SessionManager::new(10_000));
         let mut chain = MiddlewareChain::new();
         chain.add_middleware(Arc::new(InspectionMiddleware::new(sessions.clone())));
+        // Without a rule, oproxy has no server to ask for a direct client.
+        let rule = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "a", "enabled": true, "location": {"host": "oproxy.test"},
+            "destination": format!("http://{addr}"),
+        }));
+        chain.add_middleware(Arc::new(MapRemoteMiddleware::new(vec![rule.unwrap()])));
         let engine = Arc::new(ProxyEngine::new(ProxyEngineConfig {
             middleware_chain: Arc::new(RwLock::new(chain)),
             mitm_enabled: false,
@@ -940,12 +946,11 @@ mod tests {
             async move { engine.handle_request(req).await }
         });
 
-        let direct = "/stream".to_string();
-        let proxied = format!("http://{addr}/stream");
-        for (uri, told) in [(direct, true), (proxied, false)] {
+        let proxied = "http://oproxy.test/stream";
+        for (uri, told) in [("/stream", true), (proxied, false)] {
             let request = Request::builder()
-                .uri(&uri)
-                .header("host", addr.to_string())
+                .uri(uri)
+                .header("host", "oproxy.test")
                 .body(Body::empty())
                 .unwrap();
             let response = app.clone().oneshot(request).await.unwrap();

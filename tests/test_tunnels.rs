@@ -394,11 +394,14 @@ async fn websockets_that_do_not_open_are_recorded() {
     let address = proxy.app.base.trim_start_matches("http://").to_string();
     let open = async |port: u16| {
         let stream = TcpStream::connect(&address).await.unwrap();
-        let url = format!("ws://127.0.0.1:{port}/live");
-        match tokio_tungstenite::client_async(&url, stream).await {
-            Err(tungstenite::Error::Http(reply)) => reply.status().as_u16(),
-            other => panic!("{other:?}"),
-        }
+        let request = format!(
+            "GET http://127.0.0.1:{port}/live HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Connection: Upgrade, close\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let reply = converse(stream, request.as_bytes()).await;
+        let status = reply.split(' ').nth(1).unwrap();
+        status.parse::<u16>().unwrap()
     };
 
     assert_eq!(open(refusing).await, 401);

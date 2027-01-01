@@ -144,7 +144,7 @@ routing_table       Arc<RwLock<HashMap<...>>>
 ...                 (throttling, dns_overrides, map_local, capture_filter)
 ```
 
-`ProxyEngine` keeps its reqwest clients in `core/engine/clients.rs`. Hosts with a DNS override get their own clients, which connect to the override's address and keep the URL, `Host` and TLS name; `engine.clients_for(&upstream).await` picks the right ones. Call `engine.http_client().await` for a request without overrides; call `engine.set_upstream_proxy(url).await` to rebuild clients.
+`ProxyEngine` keeps its reqwest clients in `core/engine/clients.rs`. Hosts with a DNS override get their own clients, which connect to the override's address and keep the URL, `Host` and TLS name; `engine.clients_for(&upstream).await` picks the right ones. Call `engine.set_upstream_proxy(url).await` to rebuild clients.
 
 ### Persistence
 

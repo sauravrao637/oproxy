@@ -3,8 +3,8 @@
 use super::{
     Ended, InFlight, PreparedUpstream, ProxyEngine, RequestBody, SharedObservers,
     clients::ClientSet, passing_body::PassingBody, passing_body::RequestStream,
-    passing_body::body_without_length, wire::has_no_body, wire::protocol_label,
-    wire::strip_hop_by_hop_response_headers, wire::unknown_transfer_coding,
+    passing_body::body_without_length, wire::destination_origin, wire::has_no_body,
+    wire::protocol_label, wire::strip_hop_by_hop_response_headers, wire::unknown_transfer_coding,
 };
 use crate::core::forward::BodyMode;
 use crate::middleware::{HeaderMap, ResponseContext, header_value};
@@ -14,9 +14,13 @@ use bytes::Bytes;
 use futures_util::Stream;
 use http_body::Frame;
 use http_body_util::StreamBody;
+use std::time::Duration;
 use sync_wrapper::SyncStream;
 use tokio::time::Instant;
 use tracing::debug;
+
+/// How long a server has to answer [`ProxyEngine::probe`].
+const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long to wait for a server.
 #[derive(Clone, Copy)]
@@ -106,12 +110,13 @@ impl ProxyEngine {
             }
         };
 
+        let next = self.next_hop(upstream.instead.as_ref()).await;
         let sent_at = Instant::now();
         let reply = request.send().await;
         let ttfb_ms = sent_at.elapsed().as_millis() as u64;
         let reply = match reply {
             Ok(reply) => reply,
-            Err(error) => return Err(self.fail(exchange, explain(&error), ttfb_ms).await),
+            Err(error) => return Err(self.fail(exchange, explain(&error, next), ttfb_ms).await),
         };
         let mut headers = HeaderMap::from(reply.headers());
         let chunked = header_value(&headers, "transfer-encoding")
@@ -135,6 +140,31 @@ impl ProxyEngine {
             chunked,
             body: PassingBody::new(reply.into()),
         })
+    }
+
+    /// Asks a server that a rule names for anything, and returns the status of its
+    /// reply or why there is none.
+    pub(crate) async fn probe(&self, destination: &str) -> Result<u16, String> {
+        let mut url = format!("{}/", destination_origin(destination));
+        let mut headers = reqwest::header::HeaderMap::new();
+        let instead = self.apply_dns_override(&mut url, &mut headers).await?;
+        let next = self.next_hop(instead.as_ref()).await;
+        let upstream = PreparedUpstream {
+            url,
+            headers,
+            method: reqwest::Method::HEAD,
+            instead,
+        };
+        let client = self.clients_for(&upstream).await.timed;
+        let reply = client
+            .request(upstream.method, &upstream.url)
+            .headers(upstream.headers)
+            .timeout(PROBE_LIMIT)
+            .send()
+            .await;
+        reply
+            .map(|reply| reply.status().as_u16())
+            .map_err(|error| explain(&error, next))
     }
 
     /// Reports that the server could not be reached or broke off its reply.
@@ -171,8 +201,9 @@ impl ProxyEngine {
     }
 }
 
-/// Logs why a request failed, and says it in words for the client.
-pub(super) fn explain(error: &reqwest::Error) -> String {
+/// Logs why a request failed, and says it in words for the client. `next` is who
+/// oproxy connects to, as [`ProxyEngine::next_hop`] names it.
+pub(crate) fn explain(error: &reqwest::Error, next: &str) -> String {
     let mut chain = error.to_string();
     let mut source = std::error::Error::source(error);
     let mut by_client = false;
@@ -185,7 +216,7 @@ pub(super) fn explain(error: &reqwest::Error) -> String {
         return "the client did not send all of the request body".to_string();
     }
     tracing::error!(error = %loggable_error(&chain), "Proxy error");
-    classify_forward_error(error, &chain)
+    classify_forward_error(error, &chain, next)
 }
 
 /// Shows each piece of a request body to the observers before it is sent.
@@ -231,11 +262,16 @@ fn watched(
 /// `Display` and its `source()` chain (already flattened into
 /// `source_chain` by the caller) - falling back to the raw error text when
 /// nothing recognisable matches.
-fn classify_forward_error(error: &reqwest::Error, source_chain: &str) -> String {
+fn classify_forward_error(error: &reqwest::Error, source_chain: &str, next: &str) -> String {
     if error.is_timeout() {
         return "the upstream connection timed out".to_string();
     }
     let haystack = source_chain.to_ascii_lowercase();
+    if haystack.contains("proxy authorization required") {
+        return "the upstream proxy asks for a username and password, or refused them. \
+                Put them in its address: http://name:password@host:port"
+            .to_string();
+    }
     if haystack.contains("certificate")
         || haystack.contains("unknownissuer")
         || haystack.contains("invalid peer certificate")
@@ -254,24 +290,27 @@ fn classify_forward_error(error: &reqwest::Error, source_chain: &str) -> String 
         || haystack.contains("name or service not known")
         || haystack.contains("no such host")
     {
-        return "DNS resolution failed for the upstream host".to_string();
+        return format!("DNS resolution failed for the {next}");
     }
     // "actively refused" covers Windows' WSAECONNREFUSED wording ("...the
     // target machine actively refused it"), which doesn't contain the
     // literal phrase "connection refused" the way Linux/macOS errors do.
     if haystack.contains("connection refused") || haystack.contains("actively refused") {
-        return "the upstream server refused the connection (nothing appears \
-                to be listening on that host/port)"
-            .to_string();
+        return format!(
+            "the {next} refused the connection (nothing appears to be listening on that host/port)"
+        );
     }
     if haystack.contains("connection reset") {
-        return "the upstream server reset the connection".to_string();
+        return format!("the {next} reset the connection");
     }
     if haystack.contains("no route to host") || haystack.contains("network is unreachable") {
-        return "the upstream host is unreachable".to_string();
+        return format!("the {next} is unreachable");
+    }
+    if haystack.contains("tunnel error") {
+        return "the upstream proxy did not open a connection to the server".to_string();
     }
     if error.is_connect() {
-        return format!("failed to connect to the upstream server: {error}");
+        return format!("failed to connect to the {next}: {error}");
     }
     format!("{error}")
 }
@@ -301,7 +340,11 @@ mod tests {
     #[tokio::test]
     async fn classify_forward_error_recognises_tls_certificate_failures() {
         let error = any_real_forward_error().await;
-        let msg = classify_forward_error(&error, "invalid peer certificate: UnknownIssuer");
+        let msg = classify_forward_error(
+            &error,
+            "invalid peer certificate: UnknownIssuer",
+            "upstream server",
+        );
         assert!(msg.contains("TLS certificate verification failed"), "{msg}");
         assert!(
             msg.contains("OPROXY_INSECURE_UPSTREAM"),
@@ -315,6 +358,7 @@ mod tests {
         let msg = classify_forward_error(
             &error,
             "dns error: failed to lookup address information: Name or service not known",
+            "upstream server",
         );
         assert!(msg.contains("DNS resolution failed"), "{msg}");
     }
@@ -326,7 +370,7 @@ mod tests {
             "Connection refused (os error 111)",
             "No connection could be made because the target machine actively refused it. (os error 10061)",
         ] {
-            let msg = classify_forward_error(&error, text);
+            let msg = classify_forward_error(&error, text, "upstream server");
             assert!(msg.contains("refused the connection"), "{text} -> {msg}");
         }
     }
@@ -335,16 +379,24 @@ mod tests {
     async fn classify_forward_error_recognises_connection_reset_and_unreachable() {
         let error = any_real_forward_error().await;
         assert!(
-            classify_forward_error(&error, "Connection reset by peer (os error 104)")
-                .contains("reset the connection")
+            classify_forward_error(
+                &error,
+                "Connection reset by peer (os error 104)",
+                "upstream server"
+            )
+            .contains("reset the connection")
         );
         assert!(
-            classify_forward_error(&error, "No route to host (os error 113)")
+            classify_forward_error(&error, "No route to host (os error 113)", "upstream server")
                 .contains("unreachable")
         );
         assert!(
-            classify_forward_error(&error, "Network is unreachable (os error 101)")
-                .contains("unreachable")
+            classify_forward_error(
+                &error,
+                "Network is unreachable (os error 101)",
+                "upstream server"
+            )
+            .contains("unreachable")
         );
     }
 
@@ -355,7 +407,11 @@ mod tests {
             error.is_connect(),
             "test setup: connecting to port 1 should produce a connect-class error"
         );
-        let msg = classify_forward_error(&error, "some totally unrecognised diagnostic text");
+        let msg = classify_forward_error(
+            &error,
+            "some totally unrecognised diagnostic text",
+            "upstream server",
+        );
         assert_eq!(
             msg,
             format!("failed to connect to the upstream server: {error}"),

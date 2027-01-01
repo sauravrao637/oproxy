@@ -324,7 +324,9 @@ mod tests {
             assert!(text.contains("This is oproxy itself"), "{host}: {text}");
 
             let url = format!("ws://{host}/");
-            let opened = engine.open_websocket(&url, &Default::default()).await;
+            let opened = engine
+                .open_websocket(&url, &Default::default(), false)
+                .await;
             let Err(NotOpened::Failed(reason)) = opened else {
                 panic!("a WebSocket to {host} must fail");
             };

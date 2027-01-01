@@ -576,14 +576,13 @@ pub(super) async fn delete_map_remote_rule(
     axum::http::StatusCode::OK.into_response()
 }
 
-/// Quick connectivity probe for a Map Remote destination.
-/// Fires a HEAD request (falling back to GET) and returns reachability info.
+/// Says whether the destination of a Map Remote rule answers.
 pub(super) async fn test_map_remote(
     State(state): State<Arc<AppState>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let destination = match body.get("destination").and_then(|v| v.as_str()) {
-        Some(d) => d.trim_end_matches('/').to_string(),
+        Some(destination) => destination,
         None => {
             return (
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -592,28 +591,11 @@ pub(super) async fn test_map_remote(
                 .into_response();
         }
     };
-    let client = state.proxy_engine.http_client().await;
-    let probe_url = format!("{destination}/");
-    // Try HEAD first, fall back to GET
-    let result = client
-        .head(&probe_url)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|_| reqwest::Client::new().get(&probe_url).build().unwrap_err());
-
-    match result {
-        Ok(resp) => axum::Json(serde_json::json!({
-            "ok": true,
-            "status": resp.status().as_u16(),
-        }))
-        .into_response(),
-        Err(e) => axum::Json(serde_json::json!({
-            "ok": false,
-            "error": e.to_string(),
-        }))
-        .into_response(),
-    }
+    let answer = match state.proxy_engine.probe(destination).await {
+        Ok(status) => serde_json::json!({ "ok": true, "status": status }),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }),
+    };
+    axum::Json(answer).into_response()
 }
 
 // ── Capture filter ─────────────────────────────────────────────────────────────

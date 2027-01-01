@@ -42,7 +42,6 @@ use axum::{
 use clients::{ClientSettings, UpstreamClients};
 use own_address::OwnAddress;
 use reply::Delivery;
-use reqwest::Client;
 use std::{
     sync::{
         Arc,
@@ -198,11 +197,6 @@ impl ProxyEngine {
         session_manager: crate::session::SharedSessionManager,
     ) {
         *self.short_circuit_session_manager.write().await = Some(session_manager);
-    }
-
-    /// Returns a clone of the HTTP client (cheap — reqwest::Client is Arc-wrapped internally).
-    pub async fn http_client(&self) -> Client {
-        self.clients.read().await.default.timed.clone()
     }
 
     /// How long to wait for the reply to a request that oproxy makes now.

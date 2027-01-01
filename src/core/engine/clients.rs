@@ -89,7 +89,10 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
         );
     }
     let builder = |protocols: &[&str]| {
+        // Else `HTTP_PROXY` and its like decide where traffic goes, without anyone
+        // telling oproxy. They may even name it, which makes every request a loop.
         let builder = Client::builder()
+            .no_proxy()
             .pool_max_idle_per_host(settings.max_idle_per_host)
             .pool_idle_timeout(settings.idle_timeout)
             .redirect(Policy::none())
@@ -121,7 +124,7 @@ fn build(settings: &ClientSettings, route: Route<'_>) -> ClientSet {
             }
             // Port 0 stands for the port in the URL.
             Route::Direct { host, address } => {
-                let builder = builder.no_proxy().resolve(host, (*address, 0).into());
+                let builder = builder.resolve(host, (*address, 0).into());
                 // The URL has the new address then, but not the server's certificate.
                 match host.parse() {
                     Ok(asked_for) if !insecure => {

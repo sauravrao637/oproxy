@@ -145,7 +145,7 @@ async fn assert_intercepted_tls(
         } else {
             proxy_ca.get_root_cert_pem()
         };
-        let client = Client::builder()
+        let client = reqwest::Client::builder()
             .tls_certs_only([reqwest::Certificate::from_pem(trusted_pem.as_bytes()).unwrap()])
             .no_proxy()
             .http1_only()
