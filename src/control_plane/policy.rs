@@ -278,7 +278,8 @@ fn validate_map_local_path(
 
 /// Reduce a user-supplied fixture name to a single safe path component.
 /// Rejects empty names, absolute paths, `..`, and any nested path so uploads
-/// can never escape `storage/map-local/`.
+/// can never escape `storage/map-local/`. So are names of unfinished files, which
+/// the list leaves out.
 fn sanitize_fixture_name(name: &str) -> Option<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -289,6 +290,7 @@ fn sanitize_fixture_name(name: &str) -> Option<String> {
         (Some(std::path::Component::Normal(c)), None) => c
             .to_str()
             .filter(|name| super::storage_paths::is_portable_file_name(name))
+            .filter(|name| !name.starts_with(storage::TEMPORARY))
             .map(|s| s.to_string()),
         _ => None,
     }
@@ -907,5 +909,6 @@ mod tests {
         assert!(sanitize_fixture_name("a/b.json").is_none());
         assert!(sanitize_fixture_name("/etc/passwd").is_none());
         assert!(sanitize_fixture_name("./x").is_none());
+        assert!(sanitize_fixture_name(".oproxy-unfinished-report.json").is_none());
     }
 }

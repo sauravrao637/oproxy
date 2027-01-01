@@ -76,7 +76,9 @@ fn it_says_why_it_cannot_start() {
                 command.env_remove(name);
             }
         }
-        command.current_dir(&directory).env(name, value);
+        command.current_dir(&directory);
+        // The default port may be in use.
+        command.env("OPROXY_PORT", "0").env(name, value);
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         let mut run = command.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);

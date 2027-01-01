@@ -168,7 +168,8 @@ address there. With remote admin and a token, the UI also opens under this name.
 oproxy connects to servers directly unless you set `upstream_proxy`, in the file or
 under Settings. Traffic, Compose, replays and webhooks then go through it, except:
 
-- requests to hosts with a DNS override, which go to the address of the override
+- requests to hosts with a DNS override, which go to the address of the override. Webhooks,
+  replays and Compose requests with **Rules** off ignore overrides, so they take the proxy
 - tunnels that oproxy passes on without reading them (`CONNECT` and SOCKS5)
 
 oproxy does not start with a value that it cannot use, as traffic would then go out
