@@ -143,7 +143,7 @@ impl ApiHandler {
                 && search.as_ref().is_ok_and(|search| search.matches(session))
         });
         let not_matching = match options.since {
-            Some(_) => others.into_iter().map(|session| session.id).collect(),
+            Some(_) => others.iter().map(|session| session.id.clone()).collect(),
             None => Vec::new(),
         };
         let facets = build_facets(&sessions);
@@ -151,11 +151,11 @@ impl ApiHandler {
         sort_sessions(&mut sessions, &options.filter.sort);
 
         let off = options.offset.unwrap_or(0);
-        let mut paged: Vec<_> = if let Some(lim) = options.limit {
-            sessions.into_iter().skip(off).take(lim).collect()
-        } else {
-            sessions.into_iter().skip(off).collect()
-        };
+        let page = sessions
+            .iter()
+            .skip(off)
+            .take(options.limit.unwrap_or(usize::MAX));
+        let mut paged: Vec<_> = page.map(|session| Exchange::clone(session)).collect();
 
         if !options.include_bodies {
             for exchange in &mut paged {
@@ -314,20 +314,20 @@ fn matches_session_filter(session: &Exchange, filter: &SessionListFilter) -> boo
 }
 
 /// Sorts by what the columns of the list show, as the UI does. It may only get a part.
-fn sort_sessions(sessions: &mut [Exchange], sort: &SessionSort) {
+fn sort_sessions(sessions: &mut [Arc<Exchange>], sort: &SessionSort) {
     match sort.key.as_str() {
         "idx" | "ts" => sessions.sort_by_key(|session| session.timestamp),
         "method" => sessions.sort_by_key(|session| session.shown_method().to_ascii_uppercase()),
-        "status" => sessions.sort_by_key(response_status),
+        "status" => sessions.sort_by_key(|session| response_status(session)),
         "host" => sessions.sort_by_key(|session| session.request.host.to_ascii_lowercase()),
-        "path" => sessions.sort_by_key(session_path),
-        "type" => sessions.sort_by_key(Exchange::content_label),
-        "reqSize" => sessions.sort_by_key(request_size),
-        "total" => sessions.sort_by_key(session_latency),
-        "protocol" => sessions.sort_by_key(Exchange::wire_label),
-        "app" => sessions.sort_by_key(Exchange::app_label),
-        "size" => sessions.sort_by_key(shown_size),
-        "source" => sessions.sort_by_key(source_label),
+        "path" => sessions.sort_by_key(|session| session_path(session)),
+        "type" => sessions.sort_by_key(|session| session.content_label()),
+        "reqSize" => sessions.sort_by_key(|session| request_size(session)),
+        "total" => sessions.sort_by_key(|session| session_latency(session)),
+        "protocol" => sessions.sort_by_key(|session| session.wire_label()),
+        "app" => sessions.sort_by_key(|session| session.app_label()),
+        "size" => sessions.sort_by_key(|session| shown_size(session)),
+        "source" => sessions.sort_by_key(|session| source_label(session)),
         "tls" => sessions.sort_by_key(|session| !is_encrypted(session)),
         _ => sessions.sort_by_key(|session| session.timestamp),
     }
@@ -337,7 +337,7 @@ fn sort_sessions(sessions: &mut [Exchange], sort: &SessionSort) {
     }
 }
 
-fn build_facets(sessions: &[Exchange]) -> SessionListFacets {
+fn build_facets(sessions: &[Arc<Exchange>]) -> SessionListFacets {
     let mut facets = SessionListFacets::default();
     for session in sessions {
         *facets
@@ -356,7 +356,7 @@ fn build_facets(sessions: &[Exchange]) -> SessionListFacets {
     facets
 }
 
-fn build_overview(sessions: &[Exchange]) -> SessionOverview {
+fn build_overview(sessions: &[Arc<Exchange>]) -> SessionOverview {
     let mut overview = SessionOverview::default();
     for session in sessions {
         let bucket = status_bucket(session).to_string();
@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn sessions_sort_by_what_the_list_shows() {
-        let session = |id: &str, source: &str, method: &str, content_type: &str| -> Exchange {
+        let session = |id: &str, source: &str, method: &str, content_type: &str| -> Arc<Exchange> {
             serde_json::from_value(serde_json::json!({
                 "id": id, "timestamp": "2026-01-01T00:00:00Z", "source": source,
                 "request": {

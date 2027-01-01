@@ -100,11 +100,11 @@ pub(super) async fn list_connections(State(state): State<Arc<AppState>>) -> impl
 /// Pure aggregation of exchanges into per-connection summaries (most-recently
 /// active first). Extracted from the handler so it is unit-testable.
 pub(super) fn aggregate_connections(
-    sessions: Vec<crate::session::Exchange>,
+    sessions: Vec<Arc<crate::session::Exchange>>,
 ) -> Vec<ConnectionSummary> {
     // Preserve first-seen order of connections.
     let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::HashMap<String, Vec<crate::session::Exchange>> =
+    let mut groups: std::collections::HashMap<String, Vec<Arc<crate::session::Exchange>>> =
         std::collections::HashMap::new();
     for ex in sessions {
         let Some(cid) = ex.connection_id.clone() else {
@@ -246,7 +246,7 @@ pub(super) async fn protocol_metrics(State(state): State<Arc<AppState>>) -> impl
 
 /// Pure aggregation for [`protocol_metrics`], extracted for unit testing.
 pub(super) fn aggregate_protocol_metrics(
-    sessions: Vec<crate::session::Exchange>,
+    sessions: Vec<Arc<crate::session::Exchange>>,
 ) -> ProtocolMetrics {
     use std::collections::{BTreeMap, HashSet};
 
@@ -736,25 +736,19 @@ pub(super) async fn export_har(
             .map(ToOwned::to_owned)
             .collect::<std::collections::HashSet<_>>()
     });
-    let exchanges = {
-        let guard = state.session_manager.get_all_sessions();
-        let mut map = indexmap::IndexMap::new();
-        for ex in guard {
-            if ids.as_ref().is_some_and(|wanted| !wanted.contains(&ex.id)) {
-                continue;
-            }
-            map.insert(ex.id.clone(), ex);
-        }
-        map
-    };
+    let sessions = state.session_manager.get_all_sessions();
+    let wanted = sessions
+        .iter()
+        .map(|session| &**session)
+        .filter(|session| ids.as_ref().is_none_or(|ids| ids.contains(&session.id)));
     let (har, disposition) = if q.raw.unwrap_or(false) {
         (
-            crate::har::exchanges_to_har(&exchanges),
+            crate::har::exchanges_to_har(wanted),
             "attachment; filename=\"capture-raw.har\"",
         )
     } else {
         (
-            crate::har::exchanges_to_har_redacted(&exchanges),
+            crate::har::exchanges_to_har_redacted(wanted),
             "attachment; filename=\"capture.har\"",
         )
     };
@@ -792,6 +786,7 @@ mod tests {
     use super::{aggregate_connections, peak_concurrency};
     use crate::middleware::RequestContext;
     use crate::session::Exchange;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn imported_sessions_are_readable_when_import_returns() {
@@ -842,7 +837,7 @@ mod tests {
                 response_size_bytes: 100,
                 ..Default::default()
             });
-            e
+            Arc::new(e)
         };
         let m = aggregate_protocol_metrics(vec![
             mk("a", "HTTP/2", 200, 10),
@@ -884,7 +879,7 @@ mod tests {
             ..Default::default()
         });
 
-        let m = aggregate_protocol_metrics(vec![e]);
+        let m = aggregate_protocol_metrics(vec![Arc::new(e)]);
 
         assert!(m.downstream_mix.iter().all(|c| c.label != "admin"));
         assert_eq!(m.downstream_mix[0].label, "HTTP/2");
@@ -898,7 +893,7 @@ mod tests {
         let mut ws = ex("ws", Some("c1"), Some(0), "ws.test", "/socket");
         ws.request.method = "WS".to_string();
 
-        let m = aggregate_protocol_metrics(vec![ws]);
+        let m = aggregate_protocol_metrics(vec![Arc::new(ws)]);
 
         assert_eq!(m.websockets, 1);
     }
@@ -931,14 +926,18 @@ mod tests {
         }
     }
 
+    fn shared<const N: usize>(exchanges: [Exchange; N]) -> Vec<Arc<Exchange>> {
+        exchanges.map(Arc::new).into()
+    }
+
     #[test]
     fn aggregate_groups_by_connection_and_omits_unidentified() {
-        let connections = aggregate_connections(vec![
+        let connections = aggregate_connections(shared([
             ex("a", Some("c1"), Some(0), "api.test", "/a"),
             ex("b", Some("c1"), Some(1), "api.test", "/b"),
             ex("c", Some("c2"), Some(0), "cdn.test", "/c"),
             ex("d", None, None, "x.test", "/d"), // no connection id → omitted
-        ]);
+        ]));
 
         assert_eq!(connections.len(), 2, "two identified connections");
         let c1 = connections
@@ -956,10 +955,10 @@ mod tests {
 
     #[test]
     fn aggregate_dedups_hosts_and_counts_distinct_streams() {
-        let connections = aggregate_connections(vec![
+        let connections = aggregate_connections(shared([
             ex("a", Some("c1"), Some(0), "api.test", "/a"),
             ex("b", Some("c1"), Some(0), "api.test", "/b"), // same stream id reused
-        ]);
+        ]));
         let c1 = &connections[0];
         assert_eq!(c1.exchange_count, 2);
         assert_eq!(c1.stream_count, 1, "distinct stream ids");
