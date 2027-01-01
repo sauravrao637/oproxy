@@ -67,7 +67,7 @@ RUN groupadd --system oproxy && \
 VOLUME ["/app/certs", "/app/storage"]
 
 # Default ports - override with OPROXY_PORT / config if needed.
-EXPOSE 8080 1080
+EXPOSE 8080 1080 8443/udp
 
 # OPROXY_CONFIG   - path to the YAML config file
 # OPROXY_PORT     - port override (takes precedence over the config file)

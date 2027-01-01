@@ -17,6 +17,11 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tag marks them.
 - Rules, mocks, scripts and the upstream proxy are checked when they are saved. Those that
   cannot work are refused with the reason, unless they are off.
+- A request for a bare path, as a server gets it, is answered by oproxy unless a rule or a DNS
+  override says where to send it. It was sent to its `Host`.
+- `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` no longer decide where traffic goes. Set
+  `upstream_proxy` instead.
+- New Lua scripts start disabled.
 - For programs that embed the engine: `ProxyEngineConfig` takes all ports as `bind_ports`, in place
   of `bind_port`.
 
@@ -27,6 +32,10 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the YAML file that do not exist are named in a warning.
 - The session list marks requests that came through the SOCKS5 port, and its SOCKS filter finds them.
 - The flow of a session names the Lua scripts that changed it, and what they changed.
+- Trailers of replies are part of sessions, and shown under Headers.
+- A body in Compose can come from a file, which also makes gRPC messages possible.
+- The websocat command that Compose copies sends the messages too.
+- The UI opens under `advertised_host`, if remote admin is on and a token is set.
 
 ### Removed
 - The `otel` feature with `otel_enabled` and `otel_endpoint`. It never exported proxied traffic.
@@ -34,8 +43,21 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Security
 - Other machines could use the admin API without a token, through a `CONNECT` or SOCKS5 tunnel to
   oproxy's own address, when it listened on `0.0.0.0` or `::`. Such tunnels are refused.
+- On Unix, files in the storage directory can be read only by the user that runs oproxy.
+- Secrets of webhooks are hidden while you edit one.
 
 ### Fixed
+- Requests to a published port of a container, under a name that oproxy does not know, no longer go
+  round in circles until nothing is left to answer others.
+- The Test button of Map Remote reaches servers as traffic does, also through DNS overrides.
+- Errors name the upstream proxy when it is the one that fails, and say if it wants a password.
+- A wrong setting stops oproxy with a plain message instead of a crash report, and a first start
+  no longer warns about files that do not exist yet.
+- Deletions, uploads and other changes that fail say so in the UI, and webhooks show why a call
+  failed.
+- Importing rules leaves out those that are there already.
+- Esc closes the Assistant while you type in it.
+- The setup guide names the address it was opened at, which helps with containers and other devices.
 - Requests that an access rule, a redirect or a block answers are recorded. The capture filter
   decides about them too.
 - The session list no longer stands still while traffic is steady, shows new WebSocket messages, and

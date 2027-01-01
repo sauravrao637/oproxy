@@ -15,6 +15,9 @@ and compares what arrives. This page lists all known differences.
 - A tunnel is confirmed before oproxy has connected to the server. In a tunnel whose server
   speaks first, that takes 0.3 seconds longer.
 - The admin token, `x-oproxy-admin-token`, stays here.
+- Clients of a proxy ask for full URLs. A request for a bare path, as a server gets it, is taken
+  to be for oproxy itself and gets a `404` if there is nothing. It is passed on only if a Map
+  Remote rule, a rewrite of the host or a DNS override says where to.
 
 ## Because of the libraries
 

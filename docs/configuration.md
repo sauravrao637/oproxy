@@ -161,7 +161,14 @@ from inside the container's network namespace. Set `advertised_host`
 (`OPROXY_ADVERTISED_HOST`) to the address phones/browsers should actually use
 (typically the Docker host's LAN IP) to fix this; native and host-networked
 deployments don't need it, since auto-detection already returns a reachable
-address there.
+address there. With remote admin and a token, the UI also opens under this name.
+
+### `upstream_proxy`
+
+oproxy connects to servers directly unless you set `upstream_proxy`, in the file or under
+Settings. It does not follow `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, which are often set
+so that other programs use oproxy, and names them in the log if they are set. Only the Assistant
+and the update check, which are not proxied traffic, follow them.
 
 ## Example Minimal Config
 
@@ -219,15 +226,12 @@ map_local_base_path: /map-local
 ## Environment Variables
 
 Invalid values for typed configuration environment variables are fatal by design:
-a malformed value (e.g.
-`OPROXY_PORT=notaport` or `OPROXY_MITM_ENABLED=maybe`) causes the process to
-panic and exit immediately at startup, rather than silently falling back to a
-default. This is intentional - a typo'd env var should be loud and immediate
-(a crash-looping container with a clear panic message) rather than a proxy
-that silently runs with different settings than the operator intended. In
-Docker/Compose this surfaces as the container failing to start; check the
-container logs for a line like `Environment variable OPROXY_PORT has invalid
-value 'notaport': invalid digit found in string`.
+with a malformed value (e.g. `OPROXY_PORT=notaport` or `OPROXY_MITM_ENABLED=maybe`),
+oproxy says what is wrong and exits with status 1, rather than silently falling
+back to a default. So does a config file that cannot be read. In Docker/Compose
+the container fails to start; its log then has a line like `oproxy could not
+start: Environment variable OPROXY_PORT has invalid value 'notaport': invalid
+digit found in string`.
 
 The env-only `OPROXY_INSECURE_UPSTREAM` switch is an exception: values other
 than trimmed, case-insensitive `1`, `true`, or `yes` keep verification enabled
