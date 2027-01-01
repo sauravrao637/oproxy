@@ -9,6 +9,7 @@ use crate::middleware::matcher::{Location, MatchMode};
 use crate::middleware::plugins::capture_filter::CaptureFilterConfig;
 use crate::middleware::plugins::mock::MockResponse;
 use crate::middleware::plugins::routing::ThrottlingConfig;
+use crate::redaction::redact_exchange;
 use crate::session::Exchange;
 use crate::storage;
 
@@ -245,12 +246,12 @@ async fn read_list_sessions(state: &Arc<AppState>, args: Value) -> Result<Value,
     }))
 }
 
-fn body_preview(body: &[u8], headers: &crate::middleware::HeaderMap) -> String {
+/// The start of `redacted`, which is the body as the redacted view shows it.
+fn body_preview(body: &[u8], headers: &HeaderMap, redacted: &str) -> String {
     if !crate::middleware::body::is_text(body, headers) {
         return format!("[{} bytes of binary data]", body.len());
     }
-    let text = String::from_utf8_lossy(body);
-    redact_string(&text.chars().take(500).collect::<String>())
+    redact_string(&redacted.chars().take(500).collect::<String>())
 }
 
 async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, String> {
@@ -265,24 +266,26 @@ async fn read_get_session(state: &Arc<AppState>, args: Value) -> Result<Value, S
 }
 
 fn session_for_model(exchange: Exchange) -> Value {
+    let shown = redact_exchange(exchange.clone());
+    let responses = exchange.response.as_ref().zip(shown.response.as_ref());
     json!({
         "id": exchange.id,
         "timestamp": exchange.timestamp,
         "updated_at": exchange.updated_at,
         "request": {
             "method": exchange.request.method,
-            "uri": redact_uri(&exchange.request.uri),
+            "uri": redact_uri(&shown.request.uri),
             "host": exchange.request.host,
-            "headers": redact_value(&json!(exchange.request.headers)),
+            "headers": redact_value(&json!(shown.request.headers)),
             "body_bytes": exchange.request.body.len(),
-            "body_preview": body_preview(&exchange.request.body, &exchange.request.headers),
+            "body_preview": body_preview(&exchange.request.body, &exchange.request.headers, &shown.request.body_text()),
         },
-        "response": exchange.response.map(|response| json!({
+        "response": responses.map(|(response, shown)| json!({
             "status": response.status,
-            "headers": redact_value(&json!(response.headers)),
-            "trailers": redact_value(&json!(response.trailers)),
+            "headers": redact_value(&json!(shown.headers)),
+            "trailers": redact_value(&json!(shown.trailers)),
             "body_bytes": response.body.len(),
-            "body_preview": body_preview(&response.body, &response.headers),
+            "body_preview": body_preview(&response.body, &response.headers, &shown.body_text()),
         })),
         "metrics": exchange.metrics,
         "source": exchange.source,
@@ -946,11 +949,17 @@ mod tests {
         let mut response = crate::middleware::ResponseContext::default();
         response.trailers.insert("grpc-status", "5");
         response.trailers.insert("x-api-key", "hidden");
+        // The second one only shows once the body is cut.
+        let list = format!(r#"{{"password":["pw1","pw2"],"z":"{}"}}"#, "z".repeat(600));
+        response.body = list.into();
         let exchange = Exchange {
             response: Some(response),
             ..Exchange::default()
         };
-        let shown = session_for_model(exchange)["response"]["trailers"].to_string();
+        let response = &session_for_model(exchange)["response"];
+        let body = response["body_preview"].as_str().unwrap();
+        assert!(body.contains("zzz") && !body.contains("pw"), "{body}");
+        let shown = response["trailers"].to_string();
         assert!(
             shown.contains("grpc-status") && shown.contains('5'),
             "{shown}"

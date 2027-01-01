@@ -88,7 +88,18 @@ pub(crate) fn redact_string(input: &str) -> String {
     if looks_like_jwt(&out) {
         out = "[REDACTED]".to_string();
     }
-    shorten(crate::redaction::redact_text(&out))
+    shorten(hide_as_in_redacted_view(out))
+}
+
+fn hide_as_in_redacted_view(text: String) -> String {
+    let hidden = crate::redaction::redact_body_text(&text);
+    let parse = |json: &str| serde_json::from_str::<Value>(json).ok();
+    // It lays out JSON anew, which would misquote a body that holds no secret.
+    if parse(&text).is_some_and(|before| parse(&hidden) == Some(before)) {
+        text
+    } else {
+        hidden
+    }
 }
 
 fn shorten(mut text: String) -> String {
@@ -246,6 +257,13 @@ mod tests {
         for key in ["api_key", "x-api-key", "private-key"] {
             assert_eq!(redacted["nested"][0][key], "[REDACTED]", "{key}");
         }
+        let harmless = r#"{"b": 1, "a": [2]}"#;
+        assert_eq!(redact_string(harmless), harmless);
+        let listed = redact_string(r#"{"user":"ann","password":["hunter2","hunter3"]}"#);
+        assert!(
+            listed.contains("ann") && !listed.contains("hunter"),
+            "{listed}"
+        );
         let body = redacted["body"].as_str().unwrap();
         assert!(body.contains("ann") && !body.contains("hunter2"), "{body}");
     }
