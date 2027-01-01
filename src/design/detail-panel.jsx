@@ -863,7 +863,7 @@ function SnippetMenu({ secrets, onCopy }) {
   );
 }
 
-function DetailPanel({ session: s, onClose, onResume, onAbort, onCopyAs, onReplay, onOpenInCompose }) {
+function DetailPanel({ session: s, onClose, onCopyAs, onReplay, onOpenInCompose }) {
   const [tab, setTab] = React.useState('overview');
   const [rawView, setRawView] = React.useState(false);
   const redactable = React.useMemo(() => !!s && hidesAnything(s), [s]);

@@ -51,7 +51,7 @@ function MockSurface({ createFrom }) {
     await load();
   };
   const resetMock = async (rule) => {
-    await fetch(`/admin/mock/rules/${encodeURIComponent(rule.id)}/reset`, { method: 'POST' }).catch(e => notifyError(e.message || e));
+    await sendJson(`/admin/mock/rules/${encodeURIComponent(rule.id)}/reset`, 'POST').catch(e => notifyError(e.message || e));
     await load();
   };
   const totalCalls = rules.reduce((a, r) => a + (r.call_count || 0), 0);

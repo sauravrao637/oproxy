@@ -199,6 +199,11 @@ async fn a_dropped_reply_of_a_rule_ends_its_session() {
             let (_, held) = admin(&app, Method::GET, pending, Value::Null).await;
             if let Some(id) = held[0]["id"].as_str() {
                 let path = format!("{pending}/{id}/resolve");
+                // None of these may let it go on unchanged.
+                for unclear in [json!({"action": "abort"}), json!({"action": "modify"})] {
+                    let (status, _) = admin(&app, Method::POST, &path, unclear).await;
+                    assert_eq!(status, 422);
+                }
                 let (status, answer) =
                     admin(&app, Method::POST, &path, json!({"action": "drop"})).await;
                 assert!(status.is_success(), "{answer}");

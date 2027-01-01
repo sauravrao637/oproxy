@@ -881,8 +881,12 @@ function MapLocalPathField({ value, onChange, onInline, inlineBody, hint, placeh
     setBusy(true);
     try {
       const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`, { cache: 'no-store' });
-      onInline(res.ok ? await res.text() : '');
-    } catch { onInline(''); }
+      if (res.status === 404) { onInline(''); return; }
+      if (!res.ok) throw new Error(await errorText(res));
+      const content = await res.arrayBuffer();
+      try { onInline(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(content)); }
+      catch { notifyError(`${name} is not text, so it can only be replaced by an upload`); }
+    } catch (err) { notifyError(err.message || err); }
     finally { setBusy(false); }
   };
 
@@ -1292,10 +1296,8 @@ function FixturesTab({ onReload }) {
       if (!file) return;
       setUploading(true);
       try {
-        const text = await file.text();
-        // JSON validation for .json files
         if (file.name.endsWith('.json')) {
-          try { JSON.parse(text); }
+          try { JSON.parse(await file.text()); }
           catch (err) {
             if (!await confirmAction(`"${file.name}" is not valid JSON: ${err.message}\n\nUpload anyway?`, 'Upload', 'warn')) {
               setUploading(false); return;
@@ -1304,8 +1306,7 @@ function FixturesTab({ onReload }) {
         }
         const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(file.name)}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'text/plain' },
-          body: text,
+          body: file,
         });
         if (!res.ok) throw new Error(await errorText(res));
         load();
@@ -1678,7 +1679,7 @@ function BreakpointModal({ rule, onClose, onSave }) {
   );
 }
 
-function BreakpointsSurface({ sessions, onResume, onAbort, createFrom }) {
+function BreakpointsSurface({ createFrom }) {
   const [bps, setBps] = React.useState(BP_INITIAL);
   const [pending, setPending] = React.useState([]);
   const [diagnostics, setDiagnostics] = React.useState([]);

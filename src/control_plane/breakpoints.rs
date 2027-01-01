@@ -64,9 +64,11 @@ pub(super) async fn list_bp_diagnostics(State(state): State<Arc<AppState>>) -> i
 }
 
 #[derive(serde::Deserialize)]
-pub(super) struct ResolutionRequest {
-    action: String,
-    context: Option<BreakpointContext>,
+#[serde(tag = "action", rename_all = "lowercase")]
+pub(super) enum ResolutionRequest {
+    Continue,
+    Drop,
+    Modify { context: Box<BreakpointContext> },
 }
 
 pub(super) async fn resolve_bp(
@@ -74,13 +76,10 @@ pub(super) async fn resolve_bp(
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::extract::Json(req): axum::extract::Json<ResolutionRequest>,
 ) -> impl IntoResponse {
-    let resolution = match req.action.as_str() {
-        "drop" => BreakpointResolution::Drop,
-        "modify" => req
-            .context
-            .map(|bc| BreakpointResolution::Modify(Box::new(bc)))
-            .unwrap_or(BreakpointResolution::Continue),
-        _ => BreakpointResolution::Continue,
+    let resolution = match req {
+        ResolutionRequest::Continue => BreakpointResolution::Continue,
+        ResolutionRequest::Drop => BreakpointResolution::Drop,
+        ResolutionRequest::Modify { context } => BreakpointResolution::Modify(context),
     };
     match state.api_handler.resolve_breakpoint(id, resolution).await {
         Ok(_) => axum::http::StatusCode::OK.into_response(),

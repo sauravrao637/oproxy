@@ -1291,37 +1291,6 @@ function App() {
     return () => window.removeEventListener('oproxy:create-from-session', handler);
   }, [openCreateFrom]);
 
-  const resume = async (id) => {
-    const targetId = id || selectedId;
-    if (!targetId) return;
-    // Optimistically clear paused state; server response will confirm or update.
-    setSessions(prev => prev.map(s => s.id === targetId ? {
-      ...s, paused: false, tags: s.tags ? s.tags.filter(t => t !== 'bp') : [],
-    } : s));
-    try {
-      await fetch(`/admin/breakpoints/pending/${encodeURIComponent(targetId)}/resolve`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'resume' }),
-      });
-    } catch {}
-  };
-  const abort = async (id) => {
-    const targetId = id || selectedId;
-    if (!targetId) return;
-    // Optimistically clear paused state; server response will confirm or update.
-    setSessions(prev => prev.map(s => s.id === targetId ? {
-      ...s, paused: false, tags: s.tags ? s.tags.filter(t => t !== 'bp') : [],
-    } : s));
-    try {
-      await fetch(`/admin/breakpoints/pending/${encodeURIComponent(targetId)}/resolve`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'abort' }),
-      });
-    } catch {}
-  };
-
   /** The session list leaves out bodies, so load them before using one. Says so and
    * returns nothing if that fails. */
   const loadFullSession = async (s) => {
@@ -1657,8 +1626,6 @@ function App() {
               <DetailPanel
                 session={selected}
                 onClose={() => setSelectedId(null)}
-                onResume={() => resume(selectedId)}
-                onAbort={() => abort(selectedId)}
                 onCopyAs={copySessionAs}
                 onReplay={replaySession}
                 onOpenInCompose={openSessionInCompose}
@@ -1670,9 +1637,6 @@ function App() {
           {activeRail === 'rules' && <RulesSurface createFrom={['rule', 'mapremote', 'maplocal', 'access'].includes(createFromTarget?.action) ? createFromTarget.prefill : null} target={rulesTab} onThrottled={loadRuntime} />}
           {activeRail === 'breakpoints' && (
             <BreakpointsSurface
-              sessions={sessions}
-              onResume={(id) => { setSelectedId(id); resume(id); }}
-              onAbort={(id) => { setSelectedId(id); abort(id); }}
               createFrom={createFromTarget?.action === 'breakpoint' ? createFromTarget.prefill : null}
             />
           )}
