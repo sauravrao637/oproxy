@@ -40,6 +40,18 @@ test.describe('Scripts (Lua)', () => {
     expect(after.some(s => s.id === created.id)).toBeFalsy();
   });
 
+  test('a new script changes nothing until it is turned on', async ({ page, request }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Lua Scripts', exact: true }).click();
+    await page.getByRole('button', { name: /New script/ }).click();
+    await page.getByRole('textbox', { name: 'Script name' }).fill('just-made');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.locator('.script-item', { hasText: 'just-made' })).toBeVisible();
+    const script = (await (await request.get('/admin/scripts')).json()).find(s => s.name === 'just-made');
+    await request.delete(`/admin/scripts/${script.id}`);
+    expect(script.enabled).toBe(false);
+  });
+
   test('errors are shown, and unsaved code is kept', async ({ page, request }) => {
     const names = ['first-script', 'second-script'];
     for (const name of names) await request.post('/admin/scripts', { data: { id: '', name, enabled: true, code: '-- noop' } });

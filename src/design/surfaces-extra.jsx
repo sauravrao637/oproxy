@@ -47,7 +47,7 @@ function MockSurface({ createFrom }) {
   };
   const deleteMock = async (rule) => {
     if (!await confirmAction('Delete this mock rule?', 'Delete', 'danger')) return;
-    await fetch(`/admin/mock/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
+    await sendJson(`/admin/mock/rules/${encodeURIComponent(rule.id)}`, 'DELETE').catch(e => notifyError(e.message || e));
     await load();
   };
   const resetMock = async (rule) => {
@@ -215,7 +215,7 @@ function LuaSurface() {
   const newScript = async () => {
     const name = await ask('Script name', `Script ${scripts.length + 1}`);
     if (!nonEmpty(name)) return;
-    if (!await send('', 'POST', { id: '', name, enabled: true, code: NEW_SCRIPT })) return;
+    if (!await send('', 'POST', { id: '', name, enabled: false, code: NEW_SCRIPT })) return;
     setActiveId((await load()).at(-1)?.id);
   };
   const renameScript = async () => {
@@ -291,9 +291,10 @@ function DeliveryResult({ delivery }) {
   if (!delivery) return <span className="mute">Never</span>;
   const ok = delivery.status >= 200 && delivery.status < 300;
   return (
-    <span title={delivery.error ? `Failed: ${delivery.error}` : `The receiver answered ${delivery.status}`}>
+    <span title={delivery.error ? undefined : `The receiver answered ${delivery.status}`}>
       {new Date(delivery.at).toLocaleTimeString()}
       {' · '}<span style={{ color: ok ? 'var(--c-2xx)' : 'var(--c-5xx)' }}>{delivery.status || 'failed'}</span>
+      {delivery.error && <div className="mute" style={{ fontSize: 11 }}>{delivery.error}</div>}
     </span>
   );
 }
@@ -311,7 +312,7 @@ function WebhooksSurface() {
       { name: 'name', label: 'Name', value: hook.name, placeholder: 'optional' },
       { name: 'url', label: 'Webhook URL', value: hook.url, placeholder: 'https://example.com/hook' },
       { name: 'events', label: 'Events', type: 'checkboxGroup', value: hook.events, options: WEBHOOK_EVENTS },
-      { name: 'secret', label: 'Secret', value: hook.secret, placeholder: 'optional' },
+      { name: 'secret', label: 'Secret', type: 'password', value: hook.secret, placeholder: 'optional' },
     ], ({ name, url, events, secret }) => {
       if (!url) throw new Error('Enter the address to call');
       if (!events.length) throw new Error('Select at least one event');
@@ -330,7 +331,7 @@ function WebhooksSurface() {
   };
   const deleteHook = async (h) => {
     if (!await confirmAction('Delete this webhook?', 'Delete', 'danger')) return;
-    await fetch(`/admin/webhooks/${encodeURIComponent(h.id)}`, { method: 'DELETE' }).catch(e => notifyError(e.message || e));
+    await sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'DELETE').catch(e => notifyError(e.message || e));
     await load();
   };
   return (

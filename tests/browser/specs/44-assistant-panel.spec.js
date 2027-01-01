@@ -56,6 +56,18 @@ test.describe('Assistant panel', () => {
     });
   });
 
+  test('Esc closes the panel from where one types', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Open assistant' }).click();
+    const panel = page.getByRole('dialog', { name: 'Assistant' });
+    const message = page.getByLabel('Assistant message');
+    await message.fill('half a question');
+    await message.press('Escape');
+    await expect(panel).toBeHidden();
+    await page.getByRole('button', { name: 'Open assistant' }).click();
+    await expect(message).toHaveValue('half a question');
+  });
+
   test('the newest message is in view, also after opening the panel again', async ({ page }) => {
     await withProvider(() => ({ content: `${'line\n\n'.repeat(60)}THE END` }), async port => {
       await openAssistant(page, port);

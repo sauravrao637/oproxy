@@ -1538,7 +1538,8 @@ function App() {
         theme={t.theme} setTheme={(v) => setTweak('theme', v)}
         onClear={async () => {
           if (!await confirmAction('Clear all captured sessions?', 'Clear', 'danger')) return;
-          await fetch('/admin/sessions', { method: 'DELETE' }).catch(() => {});
+          try { await sendJson('/admin/sessions', 'DELETE'); }
+          catch (e) { notifyError(e.message || e); return; }
           setSessions([]);
           setDetailById({});
           setSelectedId(null);
@@ -1691,7 +1692,8 @@ function App() {
 
       {assistantUsed.current && (
         <div className="assistant-drawer-backdrop" hidden={!assistantOpen} onMouseDown={() => setAssistantOpen(false)}>
-          <div className="assistant-drawer" role="dialog" aria-label="Assistant" onMouseDown={e => e.stopPropagation()}>
+          <div className="assistant-drawer" role="dialog" aria-label="Assistant" onMouseDown={e => e.stopPropagation()}
+               onKeyDown={e => { if (e.key === 'Escape') setAssistantOpen(false); }}>
             <AssistantSurface
               mode="drawer"
               open={assistantOpen}

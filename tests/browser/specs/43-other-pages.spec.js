@@ -238,6 +238,20 @@ test('the setup guide only offers other devices an address they can reach', asyn
   }
 });
 
+test('the setup guide names the address it was opened at', async ({ page, request }) => {
+  const info = await (await request.get('/admin/setup/network-info')).json();
+  const html = await (await request.get('/setup')).text();
+  // As on the host of a container, which publishes another port.
+  await page.route('http://docker.test:9000/**', route => (
+    route.request().url().endsWith('/setup') ? route.fulfill({ contentType: 'text/html', body: html }) : route.fulfill({ json: info })
+  ));
+  await page.goto('http://docker.test:9000/setup');
+  await expect(page.locator('#localhost-addr')).toHaveText('docker.test:9000');
+  await expect(page.locator('#lan-addr')).toHaveText('docker.test:9000');
+  await expect(page.locator('#lin-ca-url')).toHaveText('http://docker.test:9000/admin/ca');
+  await expect(page.locator('#cli-ca')).toHaveText('http://docker.test:9000/admin/ca');
+});
+
 test('an address that oproxy does not have is not found', async ({ request }) => {
   const reply = await request.get('/rules');
   expect(reply.status()).toBe(404);

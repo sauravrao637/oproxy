@@ -47,6 +47,28 @@ test.describe('Webhooks', () => {
     expect(after.some(w => w.id === created.id)).toBeFalsy();
   });
 
+  test('the secret is hidden, and failed calls say why', async ({ page, request }) => {
+    const hook = { id: '', url: 'http://127.0.0.1:9/failing', events: ['request_captured'], enabled: true, secret: 'hush' };
+    const { id } = await (await request.post('/admin/webhooks', { data: hook })).json();
+    try {
+      await page.route('**/admin/webhooks', async route => {
+        const response = await route.fetch();
+        const hooks = await response.json();
+        const failed = { at: new Date().toISOString(), error: 'it could not be reached' };
+        await route.fulfill({ response, json: hooks.map(h => ({ ...h, last_delivery: failed })) });
+      });
+      await page.goto('/');
+      await page.getByRole('button', { name: 'Webhooks', exact: true }).click();
+      await expect(page.locator('.rule-row', { hasText: hook.url })).toContainText('it could not be reached');
+      await page.getByRole('button', { name: `Edit webhook ${hook.url}` }).click();
+      const secret = page.getByLabel('Secret');
+      await expect(secret).toHaveValue('hush');
+      await expect(secret).toHaveAttribute('type', 'password');
+    } finally {
+      await request.delete(`/admin/webhooks/${id}`);
+    }
+  });
+
   test('a double click saves once', async ({ page, request }) => {
     await page.route('**/admin/webhooks', async route => {
       if (route.request().method() === 'POST') await new Promise(resolve => setTimeout(resolve, 300));

@@ -1,5 +1,6 @@
 // @ts-check
 const http = require('node:http');
+const fs = require('node:fs');
 const { test, expect } = require('@playwright/test');
 const { gotoRail, withServer } = require('./helpers');
 
@@ -113,6 +114,40 @@ test.describe('Rules page', () => {
     await expect(page.getByText('e.g. matches: /api/123')).toBeVisible();
     await path.fill('(?x) ^/api');
     await expect(page.getByText(/matches/)).toBeHidden();
+  });
+
+  test('rules that are here already are not imported twice', async ({ page, request }) => {
+    const rule = { name: 'Here', enabled: true, action: 'block', location: { host: 'a.test' } };
+    await add(request, '/admin/access-rules', rule);
+    await gotoRail(page, 'Rules');
+    await page.getByRole('button', { name: 'Access', exact: true }).click();
+    await expect(page.getByText('a.test')).toBeVisible();
+    const [download] = await Promise.all([page.waitForEvent('download'), page.getByTitle('Export rules as JSON').click()]);
+    const exported = JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
+    const rules = [...exported, { ...exported.at(-1), name: 'New' }];
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByTitle('Import rules from JSON').click()]);
+    await chooser.setFiles({ name: 'rules.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(rules)) });
+    await expect(page.getByText(`Imported 1 rule, left out ${exported.length} already here`)).toBeVisible();
+    const saved = await (await request.get('/admin/access-rules')).json();
+    created.push(`/admin/access-rules/${saved.at(-1).id}`);
+    expect(saved.map(r => r.name)).toEqual(rules.map(r => r.name));
+  });
+
+  test('changes to fixtures that fail say so', async ({ page, request }) => {
+    await request.post('/admin/map-local-rules/fixtures/kept.txt', { data: 'text', headers: { 'content-type': 'text/plain' } });
+    await page.route('**/fixtures/*.txt', route => {
+      const refusal = { DELETE: 'the disk is read-only', POST: 'the disk is full' }[route.request().method()];
+      return refusal ? route.fulfill({ status: 500, json: { error: refusal } }) : route.continue();
+    });
+    await gotoRail(page, 'Rules');
+    await page.getByRole('button', { name: 'Fixtures', exact: true }).click();
+    await page.getByText('kept.txt').locator('..').getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await expect(page.getByText('the disk is read-only')).toBeVisible();
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: /Upload/ }).click()]);
+    await chooser.setFiles({ name: 'new.txt', mimeType: 'text/plain', buffer: Buffer.from('text') });
+    await expect(page.getByText('the disk is full')).toBeVisible();
+    await request.delete('/admin/map-local-rules/fixtures/kept.txt');
   });
 
   test('a late failure of one page does not show on the next', async ({ page }) => {

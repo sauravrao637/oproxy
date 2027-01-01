@@ -129,9 +129,9 @@
 
       <div class="addr-grid">
         <div class="addr-card primary">
-          <div class="addr-label">This machine</div>
+          <div class="addr-label">This device</div>
           <div class="addr-value" id="localhost-addr">127.0.0.1:8080</div>
-          <div class="addr-sub">Use for apps running on this computer</div>
+          <div class="addr-sub">Use for apps on the device that you read this on</div>
         </div>
         <div class="addr-card" id="lan-card">
           <div class="addr-label">Other devices  <span id="lan-badge"></span></div>
@@ -148,9 +148,6 @@
         </div>
       </div>
 
-      <div id="container-note" class="warn-note" style="display:none">
-        ⚠️ Running inside a container. The IP shown for "Other devices" is the container bridge address — not reachable from external devices. Use the host machine's LAN IP with the published port instead.
-      </div>
       <div id="mitm-note" class="info-note" style="display:none">
         🔒 MITM interception is <strong>enabled</strong> — HTTPS traffic is decrypted and inspected. Install the CA certificate (Step 2) on each client to avoid TLS errors.
       </div>
@@ -387,11 +384,14 @@ client := &amp;http.Client{Transport: &amp;http.Transport{
       hide('info-loading');
       show('proxy-info');
 
-      const localIp = '127.0.0.1';
-      const lanIp   = d.lan_listening ? d.lan_ip || localIp : localIp;
-      const port    = String(d.port || 8080);
+      // The address of this page leads to oproxy from here, which may be another
+      // device or the host of a container. Only the TLS port is not for proxy clients.
+      const isHere  = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+      const localIp = isHere ? '127.0.0.1' : location.hostname;
+      const lanIp   = isHere && d.lan_listening ? d.lan_ip || localIp : localIp;
+      const port    = location.protocol === 'http:' ? location.port || '80' : String(d.port);
       const localCa = `http://${localIp}:${port}/admin/ca`;
-      const lanCa   = d.lan_listening ? d.ca_url || localCa : localCa;
+      const lanCa   = `http://${lanIp}:${port}/admin/ca`;
 
       // ── Config pills ──────────────────────────────────────────────
       const pills = document.getElementById('config-pills');
@@ -409,16 +409,9 @@ client := &amp;http.Client{Transport: &amp;http.Transport{
       // ── Address cards ─────────────────────────────────────────────
       setText('localhost-addr', `${localIp}:${port}`);
 
-      if (lanIp !== localIp) {
+      if (!isHere || lanIp !== localIp) {
         setText('lan-addr', `${lanIp}:${port}`);
-        if (!d.lan_ip_available) {
-          // Container: detected bridge IP, might not be reachable
-          document.getElementById('lan-badge').innerHTML = '<span class="badge badge-warn">container bridge</span>';
-          setText('lan-sub', 'Bridge IP — may not be reachable from external devices');
-          show('container-note');
-        } else {
-          document.getElementById('lan-badge').innerHTML = '<span class="badge badge-on">LAN</span>';
-        }
+        document.getElementById('lan-badge').innerHTML = '<span class="badge badge-on">LAN</span>';
       } else if (!d.lan_listening) {
         setText('lan-addr', 'not reachable');
         setText('lan-sub', 'oproxy only accepts connections from this computer. Restart it with OPROXY_BIND_HOST=0.0.0.0 to let others in.');
@@ -444,7 +437,7 @@ client := &amp;http.Client{Transport: &amp;http.Transport{
       setHref('ca-download', '/admin/ca');
 
       // ── Platform-specific fills ───────────────────────────────────
-      // Linux / macOS / Windows → use localhost
+      // Linux / macOS / Windows
       fill('.lin-ip-i, .lin-ip2-i', localIp);
       fill('.lin-port-i, .lin-port2-i', port);
       setText('lin-ca-url', localCa);
@@ -463,7 +456,7 @@ client := &amp;http.Client{Transport: &amp;http.Transport{
       setText('mac-host', localIp);
       setText('mac-port', port);
 
-      // CLI → localhost
+      // CLI
       fill('.cli-ip-i, .cli-ip2-i, .cli-ip3-i, .cli-ip4-i, .cli-ip5-i, .cli-ip6-i', localIp);
       fill('.cli-port-i, .cli-port2-i, .cli-port3-i, .cli-port4-i, .cli-port5-i, .cli-port6-i', port);
       setText('cli-ca', localCa);
