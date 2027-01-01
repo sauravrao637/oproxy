@@ -480,6 +480,70 @@ async fn servers_hear_the_name_that_http2_clients_call_them() {
         let told = body.data().await.unwrap().unwrap();
         assert_eq!(told, format!("{version} {name}"));
     }
+    // The Test button of a Map Remote rule connects in the same way.
+    let other = json!({"ip": "127.0.0.1"});
+    proxy
+        .admin(Method::PUT, "/admin/dns/127.0.0.5", other)
+        .await;
+    let rule = json!({"destination": format!("https://127.0.0.5:{port}")});
+    let test = "/admin/map-remote-rules/test";
+    let answer = proxy.admin(Method::POST, test, rule).await;
+    assert_eq!(answer, json!({"ok": true, "status": 200}));
+}
+
+/// Unlike HTTP/1, HTTP/2 can send trailers after a body whose length is known.
+#[tokio::test]
+async fn trailers_after_a_known_length_are_recorded() {
+    let acceptor = with_http2(tls::self_signed());
+    let port = server(move |stream| {
+        let acceptor = acceptor.clone();
+        async move {
+            let stream = acceptor.accept(stream).await.unwrap();
+            let mut connection = h2::server::handshake(stream).await.unwrap();
+            while let Some(Ok((_, mut respond))) = connection.accept().await {
+                let head = Response::builder().header("content-length", 4);
+                let mut body = respond
+                    .send_response(head.body(()).unwrap(), false)
+                    .unwrap();
+                body.send_data("body".into(), false).unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let trailers = [("x-checksum".parse().unwrap(), "abc".parse().unwrap())];
+                    body.send_trailers(trailers.into_iter().collect()).unwrap();
+                });
+            }
+        }
+    })
+    .await;
+    let proxy = Proxy::start(true).await;
+    let url = format!("https://127.0.0.1:{port}/");
+
+    let mut client = http2_client(&proxy, port).await;
+    let request = Request::get(&url).body(()).unwrap();
+    let (reply, _) = client.send_request(request, true).unwrap();
+    let mut body = reply.await.unwrap().into_body();
+    assert_eq!(body.data().await.unwrap().unwrap(), "body");
+    let trailers = body.trailers().await.unwrap().unwrap();
+    assert_eq!(trailers["x-checksum"], "abc");
+    let session = proxy.session().await;
+    assert_eq!(session["response"]["trailers"]["x-checksum"], "abc");
+    assert_eq!(session["response"]["body"], "body");
+    proxy.forget().await;
+
+    // An HTTP/1 client is done once it has the length.
+    let address = proxy.app.base.strip_prefix("http://").unwrap();
+    let stream = TcpStream::connect(address).await.unwrap();
+    let request =
+        format!("GET {url} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nconnection: close\r\n\r\n");
+    let reply = converse(stream, request.as_bytes()).await;
+    assert!(reply.ends_with("body"), "{reply}");
+    let session = proxy.session().await;
+    assert_eq!(session["response"]["status"], 200);
+    let tags = session["tags"].to_string();
+    assert!(
+        !tags.contains("incomplete") && !tags.contains("cut"),
+        "{tags}"
+    );
 }
 
 /// Cookies and tokens get larger than the 16 KB that HTTP libraries take.

@@ -120,6 +120,9 @@ impl ProxyEngine {
         let is_complete =
             reply.body.is_finished() || has_no_body(&response.request_method, response.status);
         let mut unread = reply.length.filter(|_| !has_messages);
+        // HTTP/2 has trailers after any body, and its clients ask for the end of it.
+        let may_have_trailers = reply.protocol == "HTTP/2"
+            && !matches!(&exchange.request.downstream_protocol, Some(p) if p.starts_with("HTTP/1"));
         let lost_its_body = response.status == 204 && !reply.body.is_finished();
         if has_messages || lost_its_body {
             response.headers.remove("content-length");
@@ -161,9 +164,9 @@ impl ProxyEngine {
                     *unread = unread.saturating_sub(chunk.len() as u64);
                 }
                 let chunk = end.show(chunk).await;
-                // Once a client has the length it was promised, nobody asks for
-                // the end of the body.
-                if unread == Some(0) {
+                // Once an HTTP/1 client has the length it was promised, nobody asks
+                // for the end of the body.
+                if unread == Some(0) && !may_have_trailers {
                     end.record(&HeaderMap::new(), None).await;
                 }
                 if let Some(chunk) = chunk.filter(|chunk| !chunk.is_empty()) {

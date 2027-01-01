@@ -2,9 +2,9 @@
 
 use super::{
     Ended, InFlight, PreparedUpstream, ProxyEngine, RequestBody, SharedObservers,
-    clients::ClientSet, passing_body::PassingBody, passing_body::RequestStream,
-    passing_body::body_without_length, wire::destination_origin, wire::has_no_body,
-    wire::protocol_label, wire::strip_hop_by_hop_response_headers, wire::unknown_transfer_coding,
+    passing_body::PassingBody, passing_body::RequestStream, passing_body::body_without_length,
+    wire::destination_origin, wire::has_no_body, wire::protocol_label,
+    wire::strip_hop_by_hop_response_headers, wire::unknown_transfer_coding,
 };
 use crate::core::forward::BodyMode;
 use crate::middleware::{HeaderMap, ResponseContext, header_value};
@@ -64,14 +64,7 @@ impl ProxyEngine {
         patience: Patience,
     ) -> Result<UpstreamReply, Ended> {
         debug!(url = %loggable_url(&upstream.url), "Forwarding request");
-        let ClientSet {
-            streaming, http1, ..
-        } = self.clients_for(&upstream).await;
-        let client = if upstream.needs_http1() {
-            http1
-        } else {
-            streaming
-        };
+        let client = self.client_for(&upstream).await;
         let mut request = client
             .request(upstream.method, &upstream.url)
             .headers(upstream.headers);
@@ -145,6 +138,14 @@ impl ProxyEngine {
     /// Asks a server that a rule names for anything, and returns the status of its
     /// reply or why there is none.
     pub(crate) async fn probe(&self, destination: &str) -> Result<u16, String> {
+        let answer = tokio::time::timeout(PROBE_LIMIT, self.probe_without_limit(destination));
+        answer.await.unwrap_or_else(|_| {
+            let limit = PROBE_LIMIT.as_secs();
+            Err(format!("there was no answer within {limit} seconds"))
+        })
+    }
+
+    async fn probe_without_limit(&self, destination: &str) -> Result<u16, String> {
         let mut url = format!("{}/", destination_origin(destination));
         let mut headers = reqwest::header::HeaderMap::new();
         let instead = self.apply_dns_override(&mut url, &mut headers).await?;
@@ -155,11 +156,10 @@ impl ProxyEngine {
             method: reqwest::Method::HEAD,
             instead,
         };
-        let client = self.clients_for(&upstream).await.timed;
+        let client = self.client_for(&upstream).await;
         let reply = client
             .request(upstream.method, &upstream.url)
             .headers(upstream.headers)
-            .timeout(PROBE_LIMIT)
             .send()
             .await;
         reply

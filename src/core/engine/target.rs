@@ -220,6 +220,16 @@ impl ProxyEngine {
         }
     }
 
+    /// The client to send a prepared request with, unless it opens a WebSocket.
+    pub(super) async fn client_for(&self, upstream: &PreparedUpstream) -> reqwest::Client {
+        let clients = self.clients_for(upstream).await;
+        if upstream.needs_http1() {
+            clients.http1
+        } else {
+            clients.streaming
+        }
+    }
+
     /// Who a connection for a prepared request is made to, in words for the client.
     pub(super) async fn next_hop(&self, instead: Option<&Override>) -> &'static str {
         if instead.is_none() && self.clients.read().await.uses_upstream_proxy() {

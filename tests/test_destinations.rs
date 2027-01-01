@@ -151,6 +151,54 @@ async fn proxy_variables_do_not_decide_where_traffic_goes() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+/// Where only the proxy of a company gets out, webhooks have to take it too.
+#[tokio::test]
+async fn webhooks_take_the_upstream_proxy() {
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings = json!({"upstream_proxy": format!("http://{}", proxy.local_addr().unwrap())});
+    let (taken, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy.accept().await {
+            let mut head = [0; 4096];
+            let length = client.read(&mut head).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&head[..length]).into_owned();
+            let _ = taken.send(head.lines().next().unwrap_or_default().to_string());
+            // Following it could lead to an address that webhooks may not reach.
+            let status = match head.starts_with("POST") {
+                true => "302 Found\r\nlocation: http://elsewhere.test/",
+                false => "200 OK",
+            };
+            let reply =
+                format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            let _ = client.write_all(reply.as_bytes()).await;
+        }
+    });
+    let (app, directory) = Application::with_settings(settings).await;
+    let hook = json!({"url": "http://hook.test/", "events": ["request_captured"], "enabled": true});
+    let hooks = format!("{}/admin/webhooks", app.base);
+    let reply = app.client.post(hooks).json(&hook).send().await.unwrap();
+    assert!(reply.status().is_success());
+
+    let reply = client_of(&app).get("http://server.test/").send().await;
+    assert_eq!(reply.unwrap().status(), 200);
+    let both = async { [asked.recv().await.unwrap(), asked.recv().await.unwrap()] };
+    let both = tokio::time::timeout(Duration::from_secs(10), both).await;
+    let mut both = both.expect("no webhook came");
+    both.sort();
+    assert_eq!(
+        both,
+        [
+            "GET http://server.test/ HTTP/1.1",
+            "POST http://hook.test/ HTTP/1.1"
+        ]
+    );
+    let more = tokio::time::timeout(Duration::from_millis(300), asked.recv()).await;
+    assert!(more.is_err(), "{more:?}");
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
 /// What the Test button of a Map Remote rule shows.
 #[tokio::test]
 async fn testing_a_destination_says_why_it_fails() {
@@ -172,6 +220,10 @@ async fn testing_a_destination_says_why_it_fails() {
     assert_eq!(answer["ok"], false);
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains("upstream server refused"), "{error}");
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let answer = test(silent.local_addr().unwrap().to_string()).await;
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("no answer within 5 seconds"), "{error}");
 
     drop(app);
     let _ = std::fs::remove_dir_all(directory);
