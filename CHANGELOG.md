@@ -23,6 +23,10 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `upstream_proxy` instead, which webhooks now use as well.
 - Webhooks do not follow redirects, which could lead to addresses that are not allowed.
 - New Lua scripts start disabled.
+- oproxy does not start with an `upstream_proxy` that it cannot use. It sent traffic directly
+  instead, with no more than a line in the log.
+- Resolving a breakpoint with an unknown action, or with `modify` and no `context`, is refused.
+  It let the request go on unchanged.
 - For programs that embed the engine: `ProxyEngineConfig` takes all ports as `bind_ports`, in place
   of `bind_port`.
 
@@ -33,7 +37,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the YAML file that do not exist are named in a warning.
 - The session list marks requests that came through the SOCKS5 port, and its SOCKS filter finds them.
 - The flow of a session names the Lua scripts that changed it, and what they changed.
-- Trailers of replies are part of sessions, and shown under Headers.
+- Trailers of replies are part of sessions, and shown under Headers. Search, the comparison of two
+  sessions, the Assistant and HAR files have them too.
 - A body in Compose can come from a file, which also makes gRPC messages possible.
 - The websocat command that Compose copies sends the messages too, if all are single lines of text.
 - The UI opens under `advertised_host`, if remote admin is on and a token is set.
@@ -47,6 +52,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Unix, only the user that runs oproxy can read the files that it writes to the storage directory.
   Files from older versions keep their permissions until oproxy writes them again.
 - Secrets of webhooks are hidden while you edit one.
+- The Assistant's model could see credentials such as `x-api-key` headers and passwords in JSON
+  bodies. Whatever the redacted view hides is now hidden from it too.
 
 ### Fixed
 - Requests to a published port of a container, under a name that oproxy does not know, no longer go
@@ -55,7 +62,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Errors name the upstream proxy when it is the one that fails, and say if it wants a password.
 - A wrong setting stops oproxy with a plain message instead of a crash report, and a first start
   no longer warns about files that do not exist yet. A default config file that cannot be read stops
-  it too, instead of being ignored.
+  it too, instead of being ignored, and an unknown `log.level` is named in the log.
+- Images and other binary files that are uploaded as fixtures keep every byte.
 - Deletions, uploads and other changes that fail say so in the UI, and webhooks show why a call
   failed.
 - Importing rules leaves out those that are there already.

@@ -69,7 +69,7 @@ This keeps product knowledge maintainable: new oproxy features should add or upd
 ## Security Model
 
 - API keys are never written to oproxy storage.
-- Sensitive keys such as `authorization`, `cookie`, `token`, `secret`, and `api_key` are redacted before context is sent to a model.
+- Whatever the redacted view of a session hides, such as `authorization`, `cookie`, `x-api-key` and passwords in bodies, is redacted before context is sent to a model.
 - Secrets that you type into the chat are hidden from the model where they are recognised, such as passwords in URLs, bearer tokens and `password=…`. The rest of the message is sent. Changes that need such a secret are made in the UI, since the model cannot fill it in.
 - The model can call only server-side allowlisted tools.
 - Mutating, destructive, replay, and network actions are stored server-side with short-lived confirmation tokens.

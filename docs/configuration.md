@@ -166,10 +166,17 @@ address there. With remote admin and a token, the UI also opens under this name.
 ### `upstream_proxy`
 
 oproxy connects to servers directly unless you set `upstream_proxy`, in the file or
-under Settings. Traffic, Compose, replays and webhooks then go through it. It does not
-follow `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, which are often set so that other
-programs use oproxy, and names them in the log if they are set. Only the Assistant and
-the update check, which are not proxied traffic, follow them.
+under Settings. Traffic, Compose, replays and webhooks then go through it, except:
+
+- requests to hosts with a DNS override, which go to the address of the override
+- tunnels that oproxy passes on without reading them (`CONNECT` and SOCKS5)
+
+oproxy does not start with a value that it cannot use, as traffic would then go out
+directly.
+
+It does not follow `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, which are often set so that
+other programs use oproxy. If one is set and `upstream_proxy` is not, the log says so. Only
+the Assistant and the update check, which are not proxied traffic, follow them.
 
 ## Example Minimal Config
 

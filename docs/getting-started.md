@@ -67,7 +67,7 @@ For browsers, configure a manual HTTP and HTTPS proxy at `127.0.0.1:8080`, then 
 ## Find Sessions
 
 The search box takes words. A session has to contain all of them, in its address, headers,
-bodies, tags or messages. These look in one place only:
+trailers, bodies, tags or messages. These look in one place only:
 
 | Search | Finds |
 | --- | --- |
