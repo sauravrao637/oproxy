@@ -161,7 +161,7 @@ test.describe('Session list', () => {
     }
   });
 
-  test('columns make room when the details are open, and sizes are readable', async ({ page, request }) => {
+  test('columns make room when the details are open', async ({ page, request }) => {
     const metrics = { latency_ms: 1, request_size_bytes: 1, response_size_bytes: 1_047_000, status_code: 200, ttfb_ms: 1, body_ms: 0 };
     await load(request, [{ id: 'a', uri: 'http://a.test/a', metrics, protocol: 'HTTP/1.1' }]);
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -177,8 +177,6 @@ test.describe('Session list', () => {
     await expect(page.locator('thead')).not.toContainText('WATERFALL');
     await expect.poll(fits).toBe(true);
     await expect(page.locator('thead')).toContainText(/SIZE.*TIME/);
-    const size = page.locator('.cell-num', { hasText: '1022.5 KB' });
-    expect(await size.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.reload();
     await rows(page).click();
@@ -189,6 +187,24 @@ test.describe('Session list', () => {
     await expect.poll(spare).toBeGreaterThanOrEqual(12);
     const box = page.locator('tbody .cell-check');
     expect(await box.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  });
+
+  test('columns are wide enough for what they show, in any font', async ({ page, request }) => {
+    const metrics = { latency_ms: 59_990, request_size_bytes: 1, response_size_bytes: 1_047_000, status_code: 200, ttfb_ms: 1, body_ms: 0 };
+    await load(request, [
+      { id: 'a', uri: 'https://a.test/a', method: 'OPTIONS', metrics, protocol: 'HTTP/1.1' },
+      { id: 'b', uri: 'http://a.test/b', method: 'CONNECT', metrics: { ...metrics, latency_ms: 999 }, protocol: 'SOCKS5' },
+    ]);
+    await page.setViewportSize({ width: 1920, height: 900 });
+    await page.goto('/');
+    // As wide as JetBrains Mono, which few have. What browsers use instead may be narrower.
+    await page.addStyleTag({ content: ':root { --font-mono: "Courier New", monospace !important; }' });
+    await expect(page.locator('thead')).toContainText('SOURCE');
+    await expect(rows(page)).toHaveCount(2);
+    const cut = await page.locator('.t').evaluate(table => [...table.querySelectorAll('tbody td')]
+      .filter(cell => cell.scrollWidth > cell.clientWidth)
+      .map(cell => `${cell.textContent}: ${cell.scrollWidth} > ${cell.clientWidth}`));
+    expect(cut).toEqual([]);
   });
 
   test('the focus follows the selection', async ({ page, request }) => {

@@ -102,15 +102,15 @@ function pct(n, total) { return ((n / total) * 100) + '%'; }
 const COLUMN_DEFS = [
   { key: 'method',    label: 'METHOD',    sortKey: 'method',  defaultWidth: 78,  align: 'left'   },
   { key: 'status',    label: 'STATUS',    sortKey: 'status',  defaultWidth: 62,  align: 'left'   },
-  { key: 'host',      label: 'HOST',      sortKey: 'host',    defaultWidth: 150, align: 'left'   },
+  { key: 'host',      label: 'HOST',      sortKey: 'host',    defaultWidth: 144, align: 'left'   },
   { key: 'path',      label: 'PATH',      sortKey: 'path',    defaultWidth: null, align: 'left'  }, // flex — gets remaining space
   { key: 'app',       label: 'APP',       sortKey: 'app',     defaultWidth: 72,  align: 'center', tooltip: 'Application family', leaves: 6 },
   { key: 'proto',     label: 'WIRE',      sortKey: 'protocol', defaultWidth: 68, align: 'center', tooltip: 'Downstream wire protocol', leaves: 7 },
   { key: 'type',      label: 'CONTENT',   sortKey: 'type',    defaultWidth: 72,  align: 'left', tooltip: 'Payload/content shape', leaves: 3 },
   { key: 'source',    label: 'SOURCE',    sortKey: 'source',  defaultWidth: 76,  align: 'left', tooltip: 'Capture source', leaves: 1 },
   { key: 'tls',       label: 'TLS',       sortKey: 'tls',     defaultWidth: 48,  align: 'center', tooltip: 'Transport security', leaves: 2 },
-  { key: 'size',      label: 'SIZE',      sortKey: 'size',    defaultWidth: 84,  align: 'right', tooltip: 'Size of the reply, or of the request if there is none' },
-  { key: 'time',      label: 'TIME',      sortKey: 'total',   defaultWidth: 72,  align: 'right'  },
+  { key: 'size',      label: 'SIZE',      sortKey: 'size',    defaultWidth: 90,  align: 'right', tooltip: 'Size of the reply, or of the request if there is none' },
+  { key: 'time',      label: 'TIME',      sortKey: 'total',   defaultWidth: 76,  align: 'right'  },
   { key: 'waterfall', label: 'WATERFALL', sortKey: null,      defaultWidth: 170, align: 'left', leaves: 4 },
   { key: 'when',      label: 'WHEN',      sortKey: 'ts',      defaultWidth: 100,  align: 'right', leaves: 5 },
 ];
