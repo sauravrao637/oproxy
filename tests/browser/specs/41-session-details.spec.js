@@ -264,11 +264,13 @@ test.describe('Session details', () => {
   test('a body of megabytes opens without freezing the page, and the browser finds text in it', async ({ page }) => {
     const users = Array.from({ length: 45_000 }, (_, id) => ({ id, name: `user ${id}`, ok: true, note: 'x'.repeat(50) }));
     await show(page, sampleSession({ responseHeaders: { 'content-type': 'application/json' }, responseBody: JSON.stringify(users) }));
-    const before = Date.now();
     await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
     await expect(page.locator('.code-body')).toContainText('"user 0"');
-    await page.evaluate(() => new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(drawn))));
-    expect(Date.now() - before).toBeLessThan(3000);
+    // Laying out or colouring all lines takes many seconds.
+    const last = page.locator('.code-body .src').last();
+    await expect(last).toContainText(']');
+    expect(await last.evaluate(el => el.checkVisibility({ contentVisibilityAuto: true }))).toBe(false);
+    expect(await page.locator('.code-body *').count()).toBeLessThan(2000);
     expect(await page.evaluate(() => window.find('"user 44000"'))).toBe(true);
   });
 
