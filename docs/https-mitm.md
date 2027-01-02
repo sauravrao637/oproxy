@@ -39,6 +39,8 @@ Use it with curl:
 curl --cacert oproxy-ca.crt -x http://127.0.0.1:8080 https://example.com
 ```
 
+On Windows, `curl.exe` also needs `--ssl-revoke-best-effort`. [Why](troubleshooting.md)
+
 Other clients need the proxy and the CA too. `tests/client_tests.py` tries these settings on
 Linux with every client below:
 

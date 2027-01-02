@@ -23,6 +23,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `upstream_proxy` instead, which webhooks now use as well.
 - Webhooks do not follow redirects, which could lead to addresses that are not allowed.
 - New Lua scripts start disabled.
+- `POST /admin/webhooks` answers 201 with the new webhook, as the other lists do.
 - oproxy does not start with an `upstream_proxy` that it cannot use. It sent traffic directly
   instead, with no more than a line in the log.
 - Resolving a breakpoint with an unknown action, or with `modify` and no `context`, is refused.
@@ -41,6 +42,10 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sessions, the Assistant and HAR files have them too.
 - A body in Compose can come from a file, which also makes gRPC messages possible.
 - The websocat command that Compose copies sends the messages too, if all are single lines of text.
+- The session list marks requests that a Map Remote or Map Local rule, a DNS override, a Lua script,
+  an access rule or an edit at a breakpoint changed. All of these are tags that you can search for.
+- The menu counts the messages that breakpoints hold, and the status of a held reply can be edited.
+- Pages are part of the address, so the browser's Back button and bookmarks work.
 - The UI opens under `advertised_host`, if remote admin is on and a token is set.
 
 ### Removed
@@ -56,6 +61,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bodies. Whatever the redacted view hides is now hidden from it too.
 
 ### Fixed
+- oproxy no longer gets slower once the session list is full.
+- Pages with rules follow changes made elsewhere, and a switch no longer undoes them. Edits at a
+  breakpoint are kept when the request could not be resolved.
+- A reply that breaks off halfway is shown as failed, with the reason, instead of as `200`.
+- Bodies of several megabytes open at once. They froze the page for many seconds.
+- Columns of the session list make room for the path and its badges instead of hiding them, and the
+  arrow keys keep the selected session in view.
+- Ctrl+F in the session details finds text there.
+- WebSockets that a mock answers end with a closing message.
+- The sign-in page no longer shows up for browsers that are signed in.
 - Requests to a published port of a container, under a name that oproxy does not know, no longer go
   round in circles until nothing is left to answer others.
 - The Test button of Map Remote reaches servers as traffic does, also through DNS overrides.
@@ -269,6 +284,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Vulnerable Rust and UI build dependencies are updated.
 
 ### Fixed
+- oproxy no longer gets slower once the session list is full.
+- Pages with rules follow changes made elsewhere, and a switch no longer undoes them. Edits at a
+  breakpoint are kept when the request could not be resolved.
+- A reply that breaks off halfway is shown as failed, with the reason, instead of as `200`.
+- Bodies of several megabytes open at once. They froze the page for many seconds.
+- Columns of the session list make room for the path and its badges instead of hiding them, and the
+  arrow keys keep the selected session in view.
+- Ctrl+F in the session details finds text there.
+- WebSockets that a mock answers end with a closing message.
+- The sign-in page no longer shows up for browsers that are signed in.
 - Traffic
   - Binary bodies, repeated headers such as `Set-Cookie`, header values that are not UTF-8,
     and gRPC trailers pass through rules, scripts, breakpoints and replays unchanged.
@@ -301,6 +326,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   structure view.
 
 ### Fixed
+- oproxy no longer gets slower once the session list is full.
+- Pages with rules follow changes made elsewhere, and a switch no longer undoes them. Edits at a
+  breakpoint are kept when the request could not be resolved.
+- A reply that breaks off halfway is shown as failed, with the reason, instead of as `200`.
+- Bodies of several megabytes open at once. They froze the page for many seconds.
+- Columns of the session list make room for the path and its badges instead of hiding them, and the
+  arrow keys keep the selected session in view.
+- Ctrl+F in the session details finds text there.
+- WebSockets that a mock answers end with a closing message.
+- The sign-in page no longer shows up for browsers that are signed in.
 - Response recording now reflects the actual terminal response status after
   response middleware, generated proxy responses, and encoded-response size
   failures instead of preserving stale upstream-only statuses.
@@ -319,6 +354,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (setup, UI build, release-version and dist checks).
 
 ### Fixed
+- oproxy no longer gets slower once the session list is full.
+- Pages with rules follow changes made elsewhere, and a switch no longer undoes them. Edits at a
+  breakpoint are kept when the request could not be resolved.
+- A reply that breaks off halfway is shown as failed, with the reason, instead of as `200`.
+- Bodies of several megabytes open at once. They froze the page for many seconds.
+- Columns of the session list make room for the path and its badges instead of hiding them, and the
+  arrow keys keep the selected session in view.
+- Ctrl+F in the session details finds text there.
+- WebSockets that a mock answers end with a closing message.
+- The sign-in page no longer shows up for browsers that are signed in.
 - Streamed responses are now recorded, and oversized uploads are streamed instead of
   rejected with 413.
 - MITM'd WebSocket upgrades route through the upgrade-aware handler; MITM cert validity

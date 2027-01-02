@@ -56,6 +56,8 @@ curl http://127.0.0.1:8080/admin/ca -o oproxy-ca.crt
 curl --cacert oproxy-ca.crt --socks5-hostname 127.0.0.1:1080 https://example.com
 ```
 
+On Windows, `curl.exe` also needs `--ssl-revoke-best-effort`. [Why](troubleshooting.md)
+
 Environment variable for clients that support it:
 
 ```bash

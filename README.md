@@ -88,6 +88,8 @@ curl http://127.0.0.1:8080/admin/ca -o oproxy-ca.crt
 curl --cacert oproxy-ca.crt -x http://127.0.0.1:8080 https://example.com
 ```
 
+On Windows, `curl.exe` also needs `--ssl-revoke-best-effort`. [Why](docs/troubleshooting.md)
+
 For browser HTTPS capture, configure the browser or OS to use `127.0.0.1:8080` as the HTTP and HTTPS proxy, then import the CA from `http://127.0.0.1:8080/admin/ca`.
 
 If your server has a self-signed certificate, oproxy answers `502`. Start it with

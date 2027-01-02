@@ -62,7 +62,7 @@ Then mount: `docker run -v ./mock-responses:/mock-responses oproxy:latest`
 ## Using the UI
 
 1. Navigate to **Rules** → **Map Local**
-2. Click **New Map Local Rule**
+2. Click **Add rule**
 3. Configure location matching:
    - **Host**: domain to match (e.g., `api.example.com`)
    - **Path**: URL path glob (e.g., `/api/v1/users/*`)
@@ -159,9 +159,9 @@ Directory structure:
 ```
 mock-responses/
 ├── api/
-│   ├── users.json        # GET /api/users
-│   ├── users/1.json      # GET /api/users/1
-│   └── posts.json        # GET /api/posts
+│   ├── users.json        # GET /api/users.json
+│   ├── users/1.json      # GET /api/users/1.json
+│   └── posts.json        # GET /api/posts.json
 └── errors/
     ├── 404.html          # GET /errors/404.html, with a rewrite rule for the status
     └── 500.html          # GET /errors/500.html, with a rewrite rule for the status
@@ -170,6 +170,9 @@ mock-responses/
 Rules:
 - **Host**: `api.myapp.local` | **Path**: `/api/*` | **Local path**: `.`
 - **Host**: `api.myapp.local` | **Path**: `/errors/*` | **Local path**: `.`
+
+The path of the request has to be that of the file, with its extension. To answer `/api/users`,
+add a rule for that path alone, with the file `api/users.json`.
 
 ### Single File Override
 
