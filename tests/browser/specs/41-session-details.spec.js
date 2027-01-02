@@ -261,6 +261,30 @@ test.describe('Session details', () => {
     await expect(page.getByLabel('Filter requests')).toBeFocused();
   });
 
+  test('the colours of JSON can be read in both themes', async ({ page }) => {
+    await show(page, sampleSession({ responseBody: '{"text":"a","number":1,"flag":true}' }));
+    await tab(page, 'Response');
+    await expect(panel(page).locator('.code .bool')).toBeVisible();
+    for (const theme of ['dark', 'light']) {
+      const contrast = await page.evaluate(theme => {
+        document.documentElement.dataset.theme = theme;
+        const canvas = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+        const light = color => {
+          canvas.fillStyle = color;
+          canvas.fillRect(0, 0, 1, 1);
+          const [r, g, b] = [...canvas.getImageData(0, 0, 1, 1).data].map(v => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+        };
+        const behind = light(getComputedStyle(document.querySelector('.code')).backgroundColor);
+        return Object.fromEntries(['key', 'str', 'num', 'bool'].map(kind => {
+          const text = light(getComputedStyle(document.querySelector(`.code .${kind}`)).color);
+          return [kind, Math.max(text, behind) / Math.min(text, behind)];
+        }));
+      }, theme);
+      for (const [kind, ratio] of Object.entries(contrast)) expect(ratio, `${kind} in ${theme}`).toBeGreaterThan(4.5);
+    }
+  });
+
   test('a body of megabytes opens without freezing the page, and the browser finds text in it', async ({ page }) => {
     const users = Array.from({ length: 45_000 }, (_, id) => ({ id, name: `user ${id}`, ok: true, note: 'x'.repeat(50) }));
     await show(page, sampleSession({ responseHeaders: { 'content-type': 'application/json' }, responseBody: JSON.stringify(users) }));
