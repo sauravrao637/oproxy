@@ -84,7 +84,6 @@ function downloadBytes(base64, filename) {
   a.click();
   URL.revokeObjectURL(url);
 }
-window.downloadBytes = downloadBytes;
 
 function downloadText(text, filename, type = 'text/plain') {
   const blob = new Blob([text], { type });
@@ -568,18 +567,21 @@ function JwtInspectorPanel({ i }) {
   );
 }
 
+/** What the codes of a gRPC call stand for, in their order. */
 const GRPC_STATUS = [
   'OK', 'CANCELLED', 'UNKNOWN', 'INVALID_ARGUMENT', 'DEADLINE_EXCEEDED', 'NOT_FOUND', 'ALREADY_EXISTS',
   'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'FAILED_PRECONDITION', 'ABORTED', 'OUT_OF_RANGE',
   'UNIMPLEMENTED', 'INTERNAL', 'UNAVAILABLE', 'DATA_LOSS', 'UNAUTHENTICATED',
 ];
 
+const grpcStatusName = status => `${GRPC_STATUS[status] || 'unknown code'} (${status})`;
+
 /** A call can fail with HTTP 200, so its own status is what counts. */
 function grpcResult({ status, statusMessage }) {
   if (status == null) return 'not reported';
   let message = statusMessage || '';
   try { message = decodeURIComponent(message); } catch { /* not percent-encoded */ }
-  return `${GRPC_STATUS[status] || 'unknown code'} (${status})${message && `: ${message}`}`;
+  return `${grpcStatusName(status)}${message && `: ${message}`}`;
 }
 
 window.grpcResult = grpcResult;
@@ -1013,3 +1015,4 @@ function DetailPanel({ session: s, onClose, onCopyAs, onReplay, onOpenInCompose 
 
 window.DetailPanel = DetailPanel;
 window.statusBucket = statusBucket;
+Object.assign(window, { downloadBytes, CodeBlock, grpcStatusName });

@@ -518,6 +518,7 @@ function SettingsSurface() {
     await load();
   };
 
+  const isLatest = upd?.checked && !upd.error && upd.latest?.replace(/^v/, '') === upd.current;
   const value = (v) => v === undefined || v === null || v === '' ? '—' : String(v);
   const exposedBind = cfg?.bind_host && !['127.0.0.1', 'localhost', '::1'].includes(cfg.bind_host);
   const clientProxy = cfg && window.location?.hostname
@@ -557,7 +558,7 @@ function SettingsSurface() {
               <div className="v">
                 {value(upd?.current)}
                 {upd?.update_available && <span className="badge" style={{ marginLeft: 8, color: 'var(--warn, #b26a00)' }}>update available → {upd.latest}</span>}
-                {upd && upd.checked && !upd.update_available && !upd.error && <span style={{ marginLeft: 8, color: 'var(--text-faint)' }}>up to date</span>}
+                {isLatest && <span style={{ marginLeft: 8, color: 'var(--text-faint)' }}>up to date</span>}
               </div>
               <div className="k">Updates</div>
               <div className="v">
@@ -569,7 +570,7 @@ function SettingsSurface() {
                       ? `Last check failed (${upd.error})`
                       : upd.update_available
                         ? <a href={upd.release_url || '#'} target="_blank" rel="noopener">{upd.latest} available</a>
-                        : 'Running the latest release'}
+                        : isLatest ? 'Running the latest release' : `Newer than the latest release, ${upd.latest}`}
               </div>
             </div>
           </div>
@@ -579,12 +580,14 @@ function SettingsSurface() {
           <div className="body">
             <div className="kv" style={{ gridTemplateColumns: '140px 1fr' }}>
               <div className="k">HTTP port</div><div className="v">{value(cfg?.port)}</div>
+              <div className="k">HTTPS port</div><div className="v">{cfg ? cfg.https_port || 'Off' : '—'}</div>
+              <div className="k">HTTP/3 port</div><div className="v">{cfg ? cfg.http3_port || 'Off' : '—'}</div>
               <div className="k">Bind host</div><div className="v">{value(cfg?.bind_host)}</div>
               <div className="k">Client proxy</div><div className="v">{clientProxy}</div>
               <div className="k">SOCKS5</div><div className="v">{socks5 ? (socks5.enabled ? `Enabled on ${socks5.port} · ${socks5.mode || 'tunnel-only'}` : `Disabled · ${socks5.mode || 'tunnel-only'} when enabled`) : '—'}</div>
               <div className="k">Max body bytes</div><div className="v">{cfg?.max_body_bytes?.toLocaleString?.() || value(cfg?.max_body_bytes)}</div>
               <div className="k">Body retention</div><div className="v">{cfg?.max_retained_body_bytes?.toLocaleString?.() || value(cfg?.max_retained_body_bytes)}</div>
-              <div className="k">Timeout</div><div className="v">{cfg?.timeout_secs ? `${cfg.timeout_secs}s` : '—'}</div>
+              <div className="k">Time limit</div><div className="v">{cfg?.timeout_secs ? `${cfg.timeout_secs}s for Compose and replays` : '—'}</div>
             </div>
           </div>
         </div>
@@ -847,7 +850,7 @@ function ProtocolDashboard() {
             <DistBars title="Application" rows={m.application_mix || []} tone={appTone} />
             <DistBars title="Capture source" rows={m.source_mix || []} />
             <DistBars title="Status classes" rows={m.status_classes} tone={statusTone} />
-            {m.grpc_status.length > 0 && <DistBars title="gRPC status" rows={m.grpc_status} />}
+            {m.grpc_status.length > 0 && <DistBars title="gRPC status" rows={m.grpc_status.map(({ label, count }) => ({ label: window.grpcStatusName(label), count }))} />}
           </div>
         </div>
       )}

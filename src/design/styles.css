@@ -148,6 +148,8 @@ body {
   border-radius: 8px;
 }
 
+.ui-dialog > .cmp-input { width: 100%; }
+
 .ui-dialog h3 {
   margin: 0 0 12px;
   font-size: 13px;
@@ -2300,8 +2302,8 @@ body.col-resizing .t tbody tr { background: inherit !important; }
   flex-shrink: 0;
 }
 .comp-response.empty {
-  display: grid;
-  place-items: center;
+  align-items: center;
+  justify-content: center;
   text-align: center;
   gap: 8px;
   padding: 28px;
@@ -2806,15 +2808,8 @@ textarea.cmp-input { height: auto; min-height: 60px; padding: 6px 8px; }
   overflow: auto;
   min-height: 0;
 }
-.cmp-json {
-  margin: 0;
-  padding: 12px 14px;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.55;
-  color: var(--text);
-  white-space: pre;
-}
+.cmp-res-body > .code { margin: 12px 14px; }
+.cmp-res-body > .kv { padding: 12px 14px; }
 
 /* ============================================================
    Keyboard shortcuts modal
@@ -3059,6 +3054,7 @@ kbd {
   border-bottom: 1px solid var(--border);
   background: var(--bg-deep);
 }
+.assistant-provider > .btn { justify-self: start; }
 .assistant-provider {
   display: grid;
   grid-template-columns: minmax(180px, 260px) minmax(120px, 170px) minmax(180px, 240px);

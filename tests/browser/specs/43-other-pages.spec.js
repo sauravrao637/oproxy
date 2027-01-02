@@ -336,3 +336,39 @@ for (const [device, width, height] of /** @type {const} */ ([['tablet', 768, 102
     }
   });
 }
+
+test('Settings name the other ports, what the time limit is for, and a version ahead of the releases', async ({ page, request }) => {
+  const config = await (await request.get('/admin/config')).json();
+  await page.route('**/admin/config', route => route.fulfill({ json: { ...config, https_port: 8443, http3_port: 8444 } }));
+  const version = { current: '0.2.0', latest: 'v0.1.9', checked: true, enabled: true, update_available: false };
+  await page.route('**/admin/update', route => route.fulfill({ json: version }));
+  await gotoRail(page, 'Settings');
+  const listener = page.locator('.insp-card', { has: page.getByRole('heading', { name: 'Listener' }) });
+  await expect(listener).toContainText('HTTPS port8443');
+  await expect(listener).toContainText('HTTP/3 port8444');
+  await expect(listener).toContainText('30s for Compose and replays');
+  const about = page.locator('.insp-card', { has: page.getByRole('heading', { name: 'About' }) });
+  await expect(about).toContainText('Newer than the latest release, v0.1.9');
+  await expect(about).not.toContainText('up to date');
+  await page.locator('.insp-card', { hasText: 'Upstream proxy' }).getByRole('button', { name: 'Edit' }).click();
+  const [dialog, input] = await Promise.all([page.getByRole('dialog'), page.getByRole('textbox', { name: /Upstream proxy URL/ })].map(one => one.boundingBox()));
+  expect(input.width).toBeGreaterThan(dialog.width * 0.85);
+});
+
+test('The dashboard names the results of gRPC calls', async ({ page, request }) => {
+  const metrics = await (await request.get('/api/metrics/protocol')).json();
+  const grpc_status = [{ label: '0', count: 3 }, { label: '14', count: 1 }];
+  await page.route('**/api/metrics/protocol', route => route.fulfill({ json: { ...metrics, grpc_calls: 4, grpc_status } }));
+  await page.goto('/#dashboard');
+  await expect(page.locator('.dist', { hasText: 'gRPC status' }).locator('.dist-key')).toHaveText(['OK (0)', 'UNAVAILABLE (14)']);
+});
+
+test('The setup page looks like the app', async ({ page }) => {
+  await page.goto('/');
+  const look = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  const app = await look();
+  await page.goto('/setup');
+  expect(await look()).toBe(app);
+  expect(await page.locator('header img').evaluate(img => img.naturalWidth)).toBeGreaterThan(0);
+  await expect(page.locator('header')).not.toContainText('Mobile Device Setup');
+});

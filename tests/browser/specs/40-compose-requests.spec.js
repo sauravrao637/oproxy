@@ -35,7 +35,7 @@ test.describe('Compose requests', () => {
   /** Sends the open request and returns what the echo server saw. */
   const send = async (page) => {
     await page.getByRole('button', { name: 'Send', exact: true }).click();
-    return JSON.parse(await reply(page).locator('.cmp-json').innerText());
+    return JSON.parse(await reply(page).locator('.code .src').textContent());
   };
   const paste = async (page, text) => {
     await url(page).focus();
@@ -152,7 +152,7 @@ test.describe('Compose requests', () => {
       await expect(reply(page)).toContainText(`${pixel.length} B`);
       await url(page).fill(`http://127.0.0.1:${port}/latin1`);
       await url(page).press('Enter');
-      await expect(reply(page).locator('.cmp-json')).toHaveText('grün');
+      await expect(reply(page).locator('.code .src')).toHaveText('grün');
       await url(page).fill(`http://127.0.0.1:${port}/empty`);
       await url(page).press('Enter');
       await expect(reply(page)).toContainText('The reply has no body.');
@@ -351,5 +351,29 @@ test.describe('Compose requests', () => {
     await open(page, 'http://a.test/unsaved');
     await page.reload();
     expect(questions).toEqual(['beforeunload']);
+  });
+
+  test('a JSON reply is laid out, and the parameters of the URL are counted', async ({ page }) => {
+    await withServer((_, res) => { res.setHeader('content-type', 'application/json'); res.end('{"id":12345678901234567890,"ok":true}'); }, async port => {
+      await open(page, `http://127.0.0.1:${port}/?a=1&b=2`);
+      await expect(page.locator('.cmp-body-tabs .tab', { hasText: 'Params' })).toHaveText('Params2');
+      await pane(page, 'Params');
+      await expect(page.getByText('The URL has 2 parameters of its own.')).toBeVisible();
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(reply(page).locator('.src')).toHaveText(/^\{\n {2}"id": 12345678901234567890,\n {2}"ok": true\n\}$/);
+      await reply(page).getByRole('button', { name: 'headers' }).click();
+      expect(await reply(page).locator('.kv').evaluate(el => parseFloat(getComputedStyle(el).paddingLeft))).toBeGreaterThan(8);
+    });
+  });
+
+  test('an empty WebSocket message is said to be empty', async ({ page }) => {
+    await page.route('**/admin/forward/websocket', route => route.fulfill({ json: {
+      status: 101, headers: {}, frames: [{ direction: 'server', opcode: 'text', payload: '', payload_len: 0 }, { direction: 'server', opcode: 'text', payload: '0', payload_len: 1 }],
+    } }));
+    await page.getByLabel('New request tab').click();
+    await page.getByRole('button', { name: 'WS', exact: true }).click();
+    await url(page).fill('ws://127.0.0.1:1/');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(reply(page).locator('.kv .v')).toHaveText(['empty', '0']);
   });
 });

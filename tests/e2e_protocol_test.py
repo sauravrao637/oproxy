@@ -297,7 +297,7 @@ def section_health():
     def t_setup_page(name):
         r = api("GET", "/setup")
         assert r.ok, f"status={r.status_code}"
-        assert "Mobile Device Setup" in r.text or "oproxy" in r.text.lower(), "missing setup content"
+        assert "Client Setup Guide" in r.text, "missing setup content"
         record(name, PASS)
 
     def t_ui_root(name):

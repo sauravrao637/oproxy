@@ -508,7 +508,7 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
       <input className="cmp-input" aria-label="Provider base URL" value={config.base_url} onChange={e => updateConfig('base_url', e.target.value)} placeholder="https://api.openai.com/v1" />
       <input className="cmp-input" aria-label="Model" value={config.model} onChange={e => updateConfig('model', e.target.value)} placeholder="model" />
       <input className="cmp-input" aria-label="API key" type="password" value={config.api_key} onChange={e => updateConfig('api_key', e.target.value)} placeholder="API key stays in this tab" />
-      <button className="btn sm ghost" type="button" disabled={compatBusy || !config.model.trim()} onClick={testCompatibility} title="Probe this model for assistant compatibility">
+      <button className="btn" type="button" disabled={compatBusy || !config.model.trim()} onClick={testCompatibility} title="Probe this model for assistant compatibility">
         {compatBusy ? 'Testing…' : 'Test compatibility'}
       </button>
     </div>

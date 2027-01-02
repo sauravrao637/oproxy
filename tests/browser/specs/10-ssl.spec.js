@@ -37,7 +37,7 @@ test.describe('SSL / CA cert', () => {
       const res = await request.get(path);
       expect(res.ok()).toBeTruthy();
       const text = await res.text();
-      expect(text).toContain('Mobile Device Setup');
+      expect(text).toContain('Client Setup Guide');
       expect(text).toContain('/admin/setup/network-info');
       // Node ignores it once it runs.
       expect(text).not.toContain('process.env');

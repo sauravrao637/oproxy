@@ -330,6 +330,9 @@ async fn browsers_sign_in_with_the_token() {
         let reply = browser.get(format!("{}/{public}", app.base)).send().await;
         assert_eq!(reply.unwrap().status(), 200, "{public}");
     }
+    let page = browser.get(format!("{}/login", app.base)).send().await;
+    let page = page.unwrap().text().await.unwrap();
+    assert!(page.contains(r#"<img src="/icons/icon.svg""#), "{page}");
     // Scripts could do nothing with a page.
     assert_eq!(ask("*/*", "").await.unwrap().status(), 401);
 
