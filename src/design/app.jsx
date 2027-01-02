@@ -5,7 +5,7 @@ const {
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
   grpcResult, isFrameCut, isReplayableHeader, curlCommand, websocatCommand, copyText, decodeTextCapture, openInCompose,
-  SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, sendJson, plural, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
+  SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, sendJson, notifyError, notifyOk, callApi, redirectToLogin, plural, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
@@ -492,7 +492,7 @@ async function downloadHar({ ids, name, raw }) {
   if (ids?.length) params.set('ids', ids.join(','));
   if (raw) params.set('raw', 'true');
   const suffix = params.toString() ? `?${params}` : '';
-  const res = await fetch(`/admin/sessions/export/har${suffix}`);
+  const res = await callApi(`/admin/sessions/export/har${suffix}`);
   if (!res.ok) throw new Error(await res.text());
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
@@ -511,7 +511,7 @@ function HarExportButton({ getIds, name, children, ...button }) {
       'Export unredacted data? The file will contain any passwords, tokens and cookies in these sessions.',
       'Export raw', 'warn',
     )) return;
-    downloadHar({ ids: getIds?.(), name, raw }).catch(showDownloadError);
+    downloadHar({ ids: getIds?.(), name, raw }).catch(notifyError);
   };
   const toggle = (event) => {
     const { left, bottom } = event.currentTarget.getBoundingClientRect();
@@ -558,20 +558,6 @@ function clientProxyAddress(cfg) {
   return `127.0.0.1:${cfg.port || 8080}`;
 }
 
-function showDownloadError(err) {
-  const message = err?.message || String(err);
-  if (window.notifyError) window.notifyError(message);
-  else window.alert?.(`Export failed: ${message}`);
-}
-
-function showToast(message, error = false) {
-  const el = document.createElement('div');
-  el.className = 'ui-toast' + (error ? ' error' : '');
-  el.textContent = String(message || '');
-  document.body.appendChild(el);
-  setTimeout(() => el.remove(), 4200);
-}
-
 async function importSessionsFile(file, merge = true) {
   const text = await file.text();
   const parsed = JSON.parse(text);
@@ -588,25 +574,13 @@ async function importSessionsFile(file, merge = true) {
   if (!isHar && !Array.isArray(body.sessions)) {
     throw new Error('expected a HAR file, a JSON session array, or {"sessions": [...]}');
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  return (await sendJson(url, 'POST', body)).json();
 }
 
 async function loadRuntimePart(label, url, parse) {
   try {
-    const res = await fetch(url);
-    if (res.status === 401) {
-      // Admin token is required but not present — redirect to the login page.
-      // Preserve the current URL so the user lands back here after signing in.
-      const next = encodeURIComponent(window.location.pathname + window.location.search);
-      window.location.href = `/login?next=${next}`;
-      return { label, value: null, error: null };
-    }
+    const res = await callApi(url);
+    if (res.status === 401) return { label, value: null, error: null };
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const value = parse ? await parse(res) : await res.json();
     return { label, value, error: null };
@@ -799,8 +773,7 @@ function App() {
     try {
       const res = await fetch('/admin/workspace');
       if (res.status === 401) {
-        const next = encodeURIComponent(window.location.pathname + window.location.search);
-        window.location.href = `/login?next=${next}`;
+        redirectToLogin();
         return;
       }
       if (!res.ok) throw new Error(await res.text());
@@ -1298,7 +1271,7 @@ function App() {
       const res = await sendJson(`/api/sessions/${encodeURIComponent(s.id)}`, 'GET');
       return adaptExchange((await res.json()).exchange, Math.max(0, (s.idx || 1) - 1));
     } catch (error) {
-      showToast(`The request could not be loaded: ${error.message}`, true);
+      notifyError(`The request could not be loaded: ${error.message}`);
       return null;
     }
   };
@@ -1336,7 +1309,7 @@ function App() {
     const failures = [];
     for (const source of sources) await replay(source).catch(error => failures.push(error.message));
     if (failures.length > 0) {
-      showToast(`${failures.length === 1 ? 'Replay failed' : `${failures.length} replays failed`}: ${[...new Set(failures)].join(' ')}`, true);
+      notifyError(`${failures.length === 1 ? 'Replay failed' : `${failures.length} replays failed`}: ${[...new Set(failures)].join(' ')}`);
     }
     await loadSessions();
   };
@@ -1347,7 +1320,7 @@ function App() {
     if (!source) return;
     const request = sessionToComposeRequest(source);
     if (!request) {
-      showToast('Tunnel sessions are metadata-only and cannot be opened in Compose.', true);
+      notifyError('Tunnel sessions are metadata-only and cannot be opened in Compose.');
       return;
     }
     openInCompose(request);
@@ -1391,18 +1364,18 @@ function App() {
     if (format === 'command') {
       text = raw ? buildRawCurlFromSession(source) : buildCurlFromSession(source);
     } else {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}/export?format=${format}&raw=${raw}`);
+      const res = await callApi(`/api/sessions/${encodeURIComponent(s.id)}/export?format=${format}&raw=${raw}`);
       if (res.ok) text = await res.text();
     }
     if (!text) {
-      showToast('This session cannot be copied as code.', true);
+      notifyError('This session cannot be copied as code.');
       return;
     }
     copyText(text);
     if (source.incomplete) {
-      showToast('Copied, but incomplete: oproxy does not have all of the body that was sent.', true);
+      notifyError('Copied, but incomplete: oproxy does not have all of the body that was sent.');
     } else if (source.reqCapture?.body_encoding) {
-      showToast('Copied. This request has a binary body: open Request, switch to Raw and download it as body.bin first.');
+      notifyOk('Copied. This request has a binary body: open Request, switch to Raw and download it as body.bin first.');
     }
   };
 
@@ -1421,7 +1394,7 @@ function App() {
     await loadSessions();
     setActiveRail('sessions');
     setShowSaved(false);
-    showToast(`Loaded “${name}”`);
+    notifyOk(`Loaded “${name}”`);
   };
 
   const handleImportFile = async (file) => {
@@ -1430,9 +1403,9 @@ function App() {
       const result = await importSessionsFile(file, true);
       await loadSessions();
       setActiveRail('sessions');
-      showToast(`Imported ${result.imported || 0} session${result.imported === 1 ? '' : 's'}`);
+      notifyOk(`Imported ${result.imported || 0} session${result.imported === 1 ? '' : 's'}`);
     } catch (err) {
-      showToast(`Import failed: ${err?.message || err}`, true);
+      notifyError(`Import failed: ${err.message}`);
     }
   };
 
@@ -1508,7 +1481,7 @@ function App() {
         onClear={async () => {
           if (!await confirmAction('Clear all captured sessions?', 'Clear', 'danger')) return;
           try { await sendJson('/admin/sessions', 'DELETE'); }
-          catch (e) { notifyError(e.message || e); return; }
+          catch (e) { notifyError(e); return; }
           setSessions([]);
           setDetailById({});
           setSelectedId(null);
@@ -1534,7 +1507,7 @@ function App() {
             Proxy unreachable — reconnecting…
           </div>
         )}
-        <LeftRail active={activeRail} onChange={setActiveRail} />
+        <LeftRail active={activeRail} held={runtime.breakpointHeld} onChange={setActiveRail} />
 
         <div
           ref={mainRef}
@@ -1868,7 +1841,7 @@ function railShortcut(key) {
   return place > 0 && place < 10 ? ` · ${MOD}${place}` : '';
 }
 
-function LeftRail({ active, onChange }) {
+function LeftRail({ active, held, onChange }) {
   return (
     <div className="rail">
       {RAIL_ITEMS.map(it => (
@@ -1879,6 +1852,7 @@ function LeftRail({ active, onChange }) {
                 aria-label={it.label}>
           <Icon name={it.icon} size={18} stroke={1.5} />
           <span className="label">{it.label}</span>
+          {it.key === 'breakpoints' && held > 0 && <span className="held" title={`${plural(held, 'message')} held`}>{held}</span>}
         </button>
       ))}
       <div className="rail-spacer" />

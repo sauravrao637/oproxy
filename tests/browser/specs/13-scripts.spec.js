@@ -126,8 +126,7 @@ test.describe('Scripts (Lua)', () => {
         await held;
         await route.fulfill({ response });
       }, { times: 1 }));
-      await code.fill('-- one');
-      await save.click();
+      // The page asks again every few seconds.
       await asked;
       await code.fill('-- two');
       await save.click();

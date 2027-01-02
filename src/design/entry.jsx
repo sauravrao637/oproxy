@@ -5,6 +5,7 @@ import './styles.css';
 await import('./tweaks-panel.jsx');
 await import('./json.jsx');
 await import('./redaction.jsx');
+await import('./server.jsx');
 await import('./commands.jsx');
 await import('./icons.jsx');
 await import('./context-menu.jsx');

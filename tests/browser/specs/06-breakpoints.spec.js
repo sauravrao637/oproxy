@@ -61,7 +61,7 @@ test.describe('Breakpoints', () => {
 
   test('breakpoints view loads and opens add dialog', async ({ page }) => {
     await gotoRail(page, 'Breakpoints');
-    await expect(page.getByText('No requests are paused.')).toBeVisible();
+    await expect(page.getByText(/Nothing is held/)).toBeVisible();
     await page.getByRole('button', { name: /Add breakpoint/ }).click();
     const dialog = page.locator('.ui-dialog');
     await expect(page.getByRole('heading', { name: 'Add breakpoint' })).toBeVisible();
@@ -230,6 +230,54 @@ test.describe('Breakpoints', () => {
     }, received);
   });
 
+  test('a header that cannot be read keeps the request held, with what was typed', async ({ page, request }) => {
+    const received = [];
+    await withServer(async port => {
+      await request.post('/admin/breakpoints', {
+        data: { id: '', location: location({ path: '/typo' }), bp_type: 'Request', enabled: true },
+      });
+      await gotoRail(page, 'Breakpoints');
+      const reply = request.post('/admin/forward', {
+        data: { method: 'POST', url: `http://127.0.0.1:${port}/typo`, headers: {}, body: 'old' },
+      });
+      await page.locator('.qrow', { hasText: '/typo' }).click();
+      const headers = page.getByPlaceholder('Content-Type: application/json');
+      await headers.fill('X-Good: 1\nno colon here');
+      await page.getByPlaceholder('(empty body)').fill('new');
+      await page.getByRole('button', { name: 'Modify & Resume' }).click();
+      await expect(page.getByText('not "no colon here"')).toBeVisible();
+
+      // Changes outlive a look at another page.
+      await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+      await page.getByRole('button', { name: 'Breakpoints', exact: true }).click();
+      await expect(headers).toHaveValue('X-Good: 1\nno colon here');
+      await headers.fill('X-Good: 1');
+      await page.getByRole('button', { name: 'Modify & Resume' }).click();
+      expect((await reply).ok()).toBe(true);
+      expect(received).toEqual(['new']);
+    }, received);
+  });
+
+  test('the status of a held reply can be changed', async ({ page, request }) => {
+    await withServer(async port => {
+      await request.post('/admin/breakpoints', {
+        data: { id: '', location: location({ path: '/status' }), bp_type: 'Response', enabled: true },
+      });
+      await gotoRail(page, 'Breakpoints');
+      const reply = request.post('/admin/forward', { data: { method: 'GET', url: `http://127.0.0.1:${port}/status`, headers: {} } });
+      await page.locator('.qrow', { hasText: '/status' }).click();
+      const status = page.getByLabel('Status', { exact: true });
+      await expect(status).toHaveValue('200');
+      const resume = page.getByRole('button', { name: 'Modify & Resume' });
+      await status.fill('12');
+      await resume.click();
+      await expect(page.getByText('a number from 100 to 999')).toBeVisible();
+      await status.fill('503');
+      await resume.click();
+      expect(await (await reply).json()).toMatchObject({ status: 503, body: 'ok' });
+    });
+  });
+
   test('Disable all turns off rules and releases held requests', async ({ page, request, baseURL }) => {
     await withServer(async port => {
       await request.post('/admin/breakpoints', {
@@ -252,7 +300,19 @@ test.describe('Breakpoints', () => {
         return pending.length;
       }).toBeGreaterThan(0);
 
-      await page.getByRole('button', { name: 'Disable all' }).click();
+      // Held requests are counted on every page.
+      await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+      const entry = page.getByRole('button', { name: 'Breakpoints', exact: true });
+      await expect(entry.getByTitle('1 message held')).toBeVisible();
+      await entry.click();
+
+      const disable = page.getByRole('button', { name: 'Disable all' });
+      await disable.click();
+      const question = page.getByRole('alertdialog').filter({ hasText: 'sends on 1 held message unchanged' });
+      await question.getByRole('button', { name: 'Cancel' }).click();
+      expect(await (await request.get('/admin/breakpoints/pending')).json()).toHaveLength(1);
+      await disable.click();
+      await question.getByRole('button', { name: 'Disable all' }).click();
       await expect.poll(async () => {
         const pending = await (await request.get('/admin/breakpoints/pending')).json();
         return pending.length;

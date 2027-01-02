@@ -1,5 +1,5 @@
 import React from 'react';
-const { Toggle, Modal, Field, LocationEditor, applyTrafficKind, notifyError, headerEntries, headersFromEntries, formatJson } = window;
+const { Toggle, Modal, Field, LocationEditor, applyTrafficKind, headerEntries, headersFromEntries, headersToText, headersFromText, formatJson } = window;
 /* The dialog that adds or changes a mock: what it matches, and what it sends. */
 
 const EMPTY_MOCK_LOC = {
@@ -16,17 +16,6 @@ const EMPTY_MOCK_LOC = {
 };
 
 // ─── Conversions between a rule and what the fields hold ───────────────
-
-const headersToText = headers => headerEntries(headers).map(([name, value]) => `${name}: ${value}`).join('\n');
-
-function headersFromText(text) {
-  const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
-  return headersFromEntries(lines.map(line => {
-    const colon = line.indexOf(':');
-    if (colon < 1) throw new Error(`Write each header as "Name: value", not "${line}"`);
-    return [line.slice(0, colon).trim(), line.slice(colon + 1).trim()];
-  }));
-}
 
 const isContentType = ([name]) => name.toLowerCase() === 'content-type';
 
@@ -207,13 +196,7 @@ function MockModal({ rule, onClose, onSave }) {
     setType(next);
     setLoc(loc => applyTrafficKind(loc, MOCK_KINDS[next].traffic));
   };
-  const save = async () => {
-    try {
-      await onSave({ name, location: loc, responses: [], ...kind.write(steps, { trailers }) });
-    } catch (error) {
-      notifyError(error.message || error);
-    }
-  };
+  const save = () => onSave({ name, location: loc, responses: [], ...kind.write(steps, { trailers }) });
 
   return (
     <Modal title={rule?.id ? `Edit — ${rule.name}` : 'Add mock'} onClose={onClose} onSave={save}>

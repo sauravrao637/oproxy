@@ -1,6 +1,6 @@
 import React from 'react';
 const {
-  Icon, SurfaceShell, notifyError, confirmAction, Toggle, headerEntries, headerValues, headersFromEntries,
+  Icon, SurfaceShell, notifyError, callApi, sendJson, confirmAction, Toggle, headerEntries, headerValues, headersFromEntries,
   decodeTextCapture, curlCommand, websocatCommand, copyText, downloadBytes, fmtBytes, formatJson,
 } = window;
 /* Compose workspace — Postman-like, multi-tab, collections + variables. */
@@ -333,18 +333,7 @@ function contentTypeFromHeaders(headers) {
   return headerValues(headers, 'content-type')[0] || 'application/json';
 }
 
-async function importCurlCommand(curl) {
-  const res = await fetch('/api/import/curl', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ curl }),
-  });
-  const text = await res.text();
-  let data = {};
-  try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
-  if (!res.ok) throw new Error(data.error || 'Unable to import cURL command.');
-  return data;
-}
+const importCurlCommand = async curl => (await sendJson('/api/import/curl', 'POST', { curl })).json();
 
 function authHeaderValue(tab, resolveVars) {
   if (tab.authType === 'bearer' && tab.authToken) return `Bearer ${resolveVars(tab.authToken)}`;
@@ -372,7 +361,7 @@ async function forward(tab, request, signal) {
         apply_proxy_rules: tab.applyProxyRules !== false,
       };
   const started = performance.now();
-  const res = await fetch(isWs ? '/admin/forward/websocket' : '/admin/forward', {
+  const res = await callApi(isWs ? '/admin/forward/websocket' : '/admin/forward', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -565,7 +554,7 @@ function ComposeSurface() {
     const cancel = new AbortController();
     openTabs.patch(id, { sending: cancel });
     const reply = await forward(active, composedRequest(active, resolveVars), cancel.signal)
-      .catch(err => (cancel.signal.aborted ? response : noReply(String(err), 0)));
+      .catch(err => (cancel.signal.aborted ? response : noReply(err.message, 0)));
     openTabs.patch(id, { sending: null, response: reply });
   };
 
@@ -760,7 +749,7 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
       });
       setBodyTab(parsed.body ? 'body' : 'headers');
     } catch (err) {
-      notifyError(err.message || String(err));
+      notifyError(err);
     }
   };
 

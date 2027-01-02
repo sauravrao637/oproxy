@@ -143,7 +143,7 @@ body {
   width: min(420px, calc(100vw - 32px));
   border: 1px solid var(--border);
   background: var(--surface);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow);
   padding: 16px;
   border-radius: 8px;
 }
@@ -212,22 +212,23 @@ body {
 
 .ui-toast {
   position: fixed;
-  right: 18px;
-  bottom: 18px;
+  left: 50%;
+  bottom: 40px;
+  transform: translateX(-50%);
   z-index: 90;
-  max-width: 420px;
+  max-width: min(560px, calc(100vw - 32px));
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--surface-hi);
   color: var(--text-hi);
-  box-shadow: var(--shadow-lg);
-  padding: 10px 12px;
+  box-shadow: var(--shadow);
+  padding: 10px 14px;
   border-radius: 6px;
   font-size: 12px;
+  text-align: left;
+  overflow-wrap: anywhere;
 }
 
-.ui-toast.error {
-  border-color: color-mix(in oklab, var(--c-5xx) 52%, var(--border));
-}
+.ui-toast.error { border-color: var(--c-5xx); }
 
 .warn-strip {
   border: 1px solid color-mix(in oklab, var(--warn) 45%, var(--border));
@@ -451,6 +452,16 @@ input, select, textarea { font: inherit; color: inherit; }
   color: inherit;
   font-size: 12px;
   font-weight: 500;
+}
+.rail-btn .held {
+  margin-left: auto;
+  min-width: 18px;
+  padding: 1px 5px;
+  border-radius: 9px;
+  background: var(--c-paused);
+  color: var(--bg);
+  font: 600 10.5px/1.5 var(--font-mono);
+  text-align: center;
 }
 .rail-spacer { flex: 1; }
 
@@ -1251,7 +1262,7 @@ body.col-resizing .t tbody tr { background: inherit !important; }
   background: var(--surface-hi);
   border: 1px solid var(--border);
   border-radius: 6px;
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow);
 }
 .context-menu-head {
   padding: 6px 8px 7px;
@@ -1660,6 +1671,27 @@ body.col-resizing .t tbody tr { background: inherit !important; }
   color: var(--text-faint);
   font-size: 12px;
 }
+
+.held-editor { padding: 12px 16px 14px; background: var(--surface-2); }
+.held-editor label { font-size: 11px; color: var(--text-low); }
+.held-editor .status-field { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.held-editor .status-field input { width: 90px; }
+.held-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+.held-fields label { display: grid; gap: 4px; }
+.held-fields textarea { width: 100%; height: auto; padding: 8px; resize: vertical; font: 12px/1.5 var(--font-mono); }
+
+.fixture-text {
+  margin: 0;
+  max-height: 60vh;
+  overflow: auto;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--bg-deep);
+  font: 12px/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fixture-picture { display: block; max-width: 100%; max-height: 60vh; margin: auto; }
 
 /* CA surface — cert card */
 .ca-grid {
@@ -3396,6 +3428,7 @@ kbd {
   .rail { overflow-y: auto; scrollbar-width: none; }
   .rail-btn { flex-shrink: 0; justify-content: center; padding: 0; }
   .rail-btn .label { display: none; }
+  .rail-btn .held { position: absolute; top: 1px; right: 1px; }
   .statusbar { overflow-x: auto; scrollbar-width: none; }
   .surface-head { flex-wrap: wrap; }
   .surface-tabs { overflow-x: auto; scrollbar-width: none; }

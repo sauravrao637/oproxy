@@ -80,9 +80,49 @@ test.describe('DNS Override page', () => {
   });
 });
 
+// Every list, with a field that someone else changes while this page shows the old one.
+for (const [name, heading, url, rule, edited] of [
+  ['Rules', 'Rules', '/admin/rule-sets', { name: 'shared', actions: [{ type: 'set_status', code: 418 }] }, { actions: [{ type: 'set_status', code: 503 }] }],
+  ['Breakpoints', 'Breakpoints', '/admin/breakpoints', { bp_type: 'Request' }, { bp_type: 'Response' }],
+  ['Mock Server', 'Mock Server', '/admin/mock/rules', { name: 'shared', responses: [{ status: 200, headers: {}, body: 'ok' }] }, { name: 'shared, renamed' }],
+  ['Lua Scripts', 'Lua scripts', '/admin/scripts', { name: 'shared', code: '-- old' }, { code: '-- new' }],
+  ['Webhooks', 'Webhooks', '/admin/webhooks', { url: 'http://hooks.test/', events: ['request_captured'] }, { events: ['response_captured'] }],
+]) {
+  test(`${name}: a switch keeps what another tab changed, and shows it`, async ({ page, request }) => {
+    const location = { host: 'shared.test', path: '/shared', mode: 'glob', methods: [] };
+    const created = await (await request.post(url, { data: { id: '', enabled: false, location, ...rule } })).json();
+    const saved = async () => (await (await request.get(url)).json()).find(one => one.id === created.id);
+    try {
+      await gotoRail(page, name, heading);
+      const row = page.locator('.rule-row, .script-item', { hasText: /shared|hooks\.test/ });
+      await expect(row).toBeVisible();
+      await request.put(`${url}/${created.id}`, { data: { ...await saved(), ...edited } });
+      await row.locator('.toggle').click();
+      await expect.poll(saved).toMatchObject({ ...edited, enabled: true });
+
+      await request.delete(`${url}/${created.id}`);
+      await expect(row).toBeHidden();
+    } finally {
+      await request.delete(`${url}/${created.id}`);
+    }
+  });
+}
+
 test.describe('Capture Filter page', () => {
   const filter = (request, data) => request.post('/admin/capture-filter', { data });
   test.afterEach(async ({ request }) => { await filter(request, { mode: 'disabled', hosts: [] }); });
+
+  test('adding a host keeps what another tab added', async ({ page, request }) => {
+    await filter(request, { mode: 'allowlist', hosts: [] });
+    await gotoRail(page, 'Capture Filter');
+    await expect(page.getByText('0 patterns ·')).toBeVisible();
+    await filter(request, { mode: 'denylist', hosts: ['theirs.test'] });
+    const pattern = page.getByLabel('Capture filter host pattern');
+    await pattern.fill('mine.test');
+    await pattern.press('Enter');
+    await expect.poll(async () => (await request.get('/admin/capture-filter')).json())
+      .toMatchObject({ mode: 'denylist', hosts: ['theirs.test', 'mine.test'] });
+  });
 
   test('warns about what an allowlist leaves out, on every page', async ({ page, request }) => {
     await filter(request, { mode: 'disabled', hosts: ['left.over'] });
@@ -163,10 +203,10 @@ test('Settings can allow private addresses when others may sign in', async ({ pa
   await expect(allow).toHaveCount(0);
 
   const config = await (await request.get('/admin/config')).json();
-  await page.route('**/admin/config', route => route.fulfill({
-    json: { ...config, allow_remote_admin: true, allow_private_admin_egress: false },
-  }));
   const changes = [];
+  await page.route('**/admin/config', route => route.fulfill({
+    json: { ...config, allow_remote_admin: true, allow_private_admin_egress: false, ...changes.at(-1) },
+  }));
   await page.route('**/admin/config/reload', route => {
     changes.push(route.request().postDataJSON());
     return route.fulfill({ json: {} });
