@@ -49,7 +49,7 @@ test.describe('Buttons', () => {
     await page.getByLabel('Select all visible sessions').check();
     const selection = page.locator('.bulk-bar');
     await expect(selection).toContainText('2 selected');
-    await selection.getByRole('button', { name: 'Clear' }).click();
+    await selection.getByRole('button', { name: 'Deselect' }).click();
     await expect(selection).toHaveCount(0);
   });
 

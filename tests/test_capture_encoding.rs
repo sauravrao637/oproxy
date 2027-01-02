@@ -162,7 +162,7 @@ async fn mixed_session_storage_uses_decoded_budget_and_rejects_corruption_atomic
     target.load_from_file(&path).await.unwrap();
     assert_eq!(target.get_all_sessions().len(), 2);
     for exchange in target.get_all_sessions() {
-        assert_eq!(exchange.response.unwrap().body.as_ref(), b"abc");
+        assert_eq!(exchange.response.as_ref().unwrap().body.as_ref(), b"abc");
     }
     target.save_to_file(&path).await.unwrap();
     let saved = std::fs::read(&path).unwrap();

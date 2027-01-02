@@ -80,9 +80,49 @@ test.describe('DNS Override page', () => {
   });
 });
 
+// Every list, with a field that someone else changes while this page shows the old one.
+for (const [name, heading, url, rule, edited] of [
+  ['Rules', 'Rules', '/admin/rule-sets', { name: 'shared', actions: [{ type: 'set_status', code: 418 }] }, { actions: [{ type: 'set_status', code: 503 }] }],
+  ['Breakpoints', 'Breakpoints', '/admin/breakpoints', { bp_type: 'Request' }, { bp_type: 'Response' }],
+  ['Mock Server', 'Mock Server', '/admin/mock/rules', { name: 'shared', responses: [{ status: 200, headers: {}, body: 'ok' }] }, { name: 'shared, renamed' }],
+  ['Lua Scripts', 'Lua scripts', '/admin/scripts', { name: 'shared', code: '-- old' }, { code: '-- new' }],
+  ['Webhooks', 'Webhooks', '/admin/webhooks', { url: 'http://hooks.test/', events: ['request_captured'] }, { events: ['response_captured'] }],
+]) {
+  test(`${name}: a switch keeps what another tab changed, and shows it`, async ({ page, request }) => {
+    const location = { host: 'shared.test', path: '/shared', mode: 'glob', methods: [] };
+    const created = await (await request.post(url, { data: { id: '', enabled: false, location, ...rule } })).json();
+    const saved = async () => (await (await request.get(url)).json()).find(one => one.id === created.id);
+    try {
+      await gotoRail(page, name, heading);
+      const row = page.locator('.rule-row, .script-item', { hasText: /shared|hooks\.test/ });
+      await expect(row).toBeVisible();
+      await request.put(`${url}/${created.id}`, { data: { ...await saved(), ...edited } });
+      await row.locator('.toggle').click();
+      await expect.poll(saved).toMatchObject({ ...edited, enabled: true });
+
+      await request.delete(`${url}/${created.id}`);
+      await expect(row).toBeHidden();
+    } finally {
+      await request.delete(`${url}/${created.id}`);
+    }
+  });
+}
+
 test.describe('Capture Filter page', () => {
   const filter = (request, data) => request.post('/admin/capture-filter', { data });
   test.afterEach(async ({ request }) => { await filter(request, { mode: 'disabled', hosts: [] }); });
+
+  test('adding a host keeps what another tab added', async ({ page, request }) => {
+    await filter(request, { mode: 'allowlist', hosts: [] });
+    await gotoRail(page, 'Capture Filter');
+    await expect(page.getByText('0 patterns ·')).toBeVisible();
+    await filter(request, { mode: 'denylist', hosts: ['theirs.test'] });
+    const pattern = page.getByLabel('Capture filter host pattern');
+    await pattern.fill('mine.test');
+    await pattern.press('Enter');
+    await expect.poll(async () => (await request.get('/admin/capture-filter')).json())
+      .toMatchObject({ mode: 'denylist', hosts: ['theirs.test', 'mine.test'] });
+  });
 
   test('warns about what an allowlist leaves out, on every page', async ({ page, request }) => {
     await filter(request, { mode: 'disabled', hosts: ['left.over'] });
@@ -163,10 +203,10 @@ test('Settings can allow private addresses when others may sign in', async ({ pa
   await expect(allow).toHaveCount(0);
 
   const config = await (await request.get('/admin/config')).json();
-  await page.route('**/admin/config', route => route.fulfill({
-    json: { ...config, allow_remote_admin: true, allow_private_admin_egress: false },
-  }));
   const changes = [];
+  await page.route('**/admin/config', route => route.fulfill({
+    json: { ...config, allow_remote_admin: true, allow_private_admin_egress: false, ...changes.at(-1) },
+  }));
   await page.route('**/admin/config/reload', route => {
     changes.push(route.request().postDataJSON());
     return route.fulfill({ json: {} });
@@ -268,6 +308,13 @@ test('an address that oproxy does not have is not found', async ({ request }) =>
   expect(await reply.text()).toContain('serves nothing at /rules');
 });
 
+test('signing in comes back to the page that was open', async ({ page }) => {
+  await page.route('**/admin/workspace', route => route.fulfill({ status: 401 }));
+  await page.route('**/login?*', route => route.fulfill({ body: 'sign in' }));
+  await page.goto('/#rules');
+  await page.waitForURL(url => url.searchParams.get('next') === '/#rules');
+});
+
 test('the theme is remembered', async ({ page }) => {
   await page.goto('/');
   await page.getByLabel('Toggle theme').click();
@@ -296,3 +343,39 @@ for (const [device, width, height] of /** @type {const} */ ([['tablet', 768, 102
     }
   });
 }
+
+test('Settings name the other ports, what the time limit is for, and a version ahead of the releases', async ({ page, request }) => {
+  const config = await (await request.get('/admin/config')).json();
+  await page.route('**/admin/config', route => route.fulfill({ json: { ...config, https_port: 8443, http3_port: 8444 } }));
+  const version = { current: '0.2.0', latest: 'v0.1.9', checked: true, enabled: true, update_available: false };
+  await page.route('**/admin/update', route => route.fulfill({ json: version }));
+  await gotoRail(page, 'Settings');
+  const listener = page.locator('.insp-card', { has: page.getByRole('heading', { name: 'Listener' }) });
+  await expect(listener).toContainText('HTTPS port8443');
+  await expect(listener).toContainText('HTTP/3 port8444');
+  await expect(listener).toContainText('30s for Compose and replays');
+  const about = page.locator('.insp-card', { has: page.getByRole('heading', { name: 'About' }) });
+  await expect(about).toContainText('Newer than the latest release, v0.1.9');
+  await expect(about).not.toContainText('up to date');
+  await page.locator('.insp-card', { hasText: 'Upstream proxy' }).getByRole('button', { name: 'Edit' }).click();
+  const [dialog, input] = await Promise.all([page.getByRole('dialog'), page.getByRole('textbox', { name: /Upstream proxy URL/ })].map(one => one.boundingBox()));
+  expect(input.width).toBeGreaterThan(dialog.width * 0.85);
+});
+
+test('The dashboard names the results of gRPC calls', async ({ page, request }) => {
+  const metrics = await (await request.get('/api/metrics/protocol')).json();
+  const grpc_status = [{ label: '0', count: 3 }, { label: '14', count: 1 }];
+  await page.route('**/api/metrics/protocol', route => route.fulfill({ json: { ...metrics, grpc_calls: 4, grpc_status } }));
+  await page.goto('/#dashboard');
+  await expect(page.locator('.dist', { hasText: 'gRPC status' }).locator('.dist-key')).toHaveText(['OK (0)', 'UNAVAILABLE (14)']);
+});
+
+test('The setup page looks like the app', async ({ page }) => {
+  await page.goto('/');
+  const look = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  const app = await look();
+  await page.goto('/setup');
+  expect(await look()).toBe(app);
+  expect(await page.locator('header img').evaluate(img => img.naturalWidth)).toBeGreaterThan(0);
+  await expect(page.locator('header')).not.toContainText('Mobile Device Setup');
+});

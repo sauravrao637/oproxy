@@ -53,11 +53,11 @@ pub(super) async fn create_webhook(
         hook.id = uuid::Uuid::new_v4().to_string();
     }
     let mut hooks = state.webhooks.write().await;
-    hooks.push(hook);
+    hooks.push(hook.clone());
     if let Err(e) = storage::save_webhooks(&state.storage_path, &hooks).await {
         return storage_error_response(e);
     }
-    axum::Json(serde_json::json!({ "ok": true })).into_response()
+    (axum::http::StatusCode::CREATED, axum::Json(hook)).into_response()
 }
 
 pub(super) async fn update_webhook(

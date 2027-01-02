@@ -31,7 +31,6 @@ use crate::session::{
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 const OMITTED: &str = "Body left out: it cannot be redacted. Use a raw export to include it.";
@@ -684,7 +683,7 @@ fn protocol_name(version: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-pub fn exchanges_to_har(exchanges: &IndexMap<String, Exchange>) -> Har {
+pub fn exchanges_to_har<'a>(exchanges: impl IntoIterator<Item = &'a Exchange>) -> Har {
     Har {
         log: HarLog {
             version: "1.2".to_string(),
@@ -692,13 +691,13 @@ pub fn exchanges_to_har(exchanges: &IndexMap<String, Exchange>) -> Har {
                 name: "oproxy".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
-            entries: exchanges.values().map(exchange_to_har_entry).collect(),
+            entries: exchanges.into_iter().map(exchange_to_har_entry).collect(),
         },
     }
 }
 
-pub fn exchanges_to_har_redacted(exchanges: &IndexMap<String, Exchange>) -> Har {
-    let redacted = exchanges.values().map(redacted_har_entry).collect();
+pub fn exchanges_to_har_redacted<'a>(exchanges: impl IntoIterator<Item = &'a Exchange>) -> Har {
+    let redacted = exchanges.into_iter().map(redacted_har_entry).collect();
 
     Har {
         log: HarLog {
@@ -990,10 +989,8 @@ mod tests {
             "authorization".to_string(),
             "Bearer request-token".to_string(),
         );
-        let mut map = IndexMap::new();
-        map.insert(ex.id.clone(), ex);
 
-        let har = exchanges_to_har_redacted(&map);
+        let har = exchanges_to_har_redacted([&ex]);
         let json = serde_json::to_string(&har).unwrap();
 
         assert!(json.contains(crate::redaction::REDACTED));
@@ -1110,10 +1107,8 @@ mod tests {
         ex.request
             .headers
             .insert("x-custom".to_string(), "yes".to_string());
-        let mut map = IndexMap::new();
-        map.insert(ex.id.clone(), ex);
 
-        let har = exchanges_to_har(&map);
+        let har = exchanges_to_har([&ex]);
         let json = serde_json::to_string(&har).unwrap();
 
         assert!(!json.contains("x-oproxy-admin-token"));
@@ -1130,10 +1125,8 @@ mod tests {
             r#"hello {"token":"secret-value"}"#,
             r#"{"token":"secret-value","name":"dev"}"#,
         );
-        let mut map = IndexMap::new();
-        map.insert(ex.id.clone(), ex);
 
-        let har = exchanges_to_har_redacted(&map);
+        let har = exchanges_to_har_redacted([&ex]);
         let json = serde_json::to_string(&har).unwrap();
 
         assert!(json.contains(crate::redaction::REDACTED));
@@ -1370,8 +1363,7 @@ mod tests {
 
     #[test]
     fn har_entry_version_is_1_2() {
-        let map = indexmap::IndexMap::new();
-        let har = exchanges_to_har(&map);
+        let har = exchanges_to_har([]);
         assert_eq!(har.log.version, "1.2");
         assert_eq!(har.log.creator.name, "oproxy");
     }
@@ -1477,9 +1469,7 @@ mod tests {
     #[test]
     fn har_serialises_and_deserialises() {
         let ex = make_exchange("GET", "https://example.com/", 200, "hello", "");
-        let mut map = indexmap::IndexMap::new();
-        map.insert(ex.id.clone(), ex);
-        let har = exchanges_to_har(&map);
+        let har = exchanges_to_har([&ex]);
         let json = serde_json::to_string(&har).unwrap();
         let har2: Har = serde_json::from_str(&json).unwrap();
         assert_eq!(har2.log.entries.len(), 1);
@@ -1488,13 +1478,9 @@ mod tests {
 
     #[test]
     fn har_full_import_roundtrip() {
-        let mut map = indexmap::IndexMap::new();
-        for i in 0..3 {
-            let mut ex = make_exchange("GET", &format!("https://example.com/{}", i), 200, "ok", "");
-            ex.id = format!("id-{}", i);
-            map.insert(ex.id.clone(), ex);
-        }
-        let har = exchanges_to_har(&map);
+        let exchanges = [0, 1, 2]
+            .map(|i| make_exchange("GET", &format!("https://example.com/{i}"), 200, "ok", ""));
+        let har = exchanges_to_har(&exchanges);
         let imported = har_to_exchanges(&har);
         assert_eq!(imported.len(), 3);
     }

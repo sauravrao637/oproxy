@@ -92,6 +92,7 @@ test.describe('desktop accessibility smoke', () => {
 
     await page.getByRole('button', { name: 'Capture Filter', exact: true }).click();
     await page.getByRole('button', { name: 'Allowlist' }).click();
+    await expect(page.getByText('Nothing is recorded, because the list is empty.')).toBeVisible();
     await expectNoUnnamedInteractive(page, 'Capture filter allowlist');
   });
 });

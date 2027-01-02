@@ -255,7 +255,7 @@ pub(super) async fn replay_sessions(state: &Arc<AppState>) {
         .into_iter()
         .filter(|session| session.source != SessionSource::Playback);
     for session in recorded {
-        let request = session.request;
+        let request = session.request.clone();
         let url = request.uri.clone();
         let kind = if is_grpc(&request.headers) {
             ForwardKind::Grpc

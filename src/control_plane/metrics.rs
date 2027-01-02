@@ -108,7 +108,9 @@ pub(super) fn endpoint_timing_payload(metrics: &SharedEndpointMetrics) -> serde_
         .unwrap_or_else(|_| serde_json::json!({ "error": "endpoint metrics unavailable" }))
 }
 
-pub(super) fn build_metrics_payload(sessions: &[crate::session::Exchange]) -> serde_json::Value {
+pub(super) fn build_metrics_payload(
+    sessions: &[Arc<crate::session::Exchange>],
+) -> serde_json::Value {
     let raw: Vec<_> = sessions.iter().filter_map(|s| s.metrics.as_ref()).collect();
     let latency_samples: Vec<u64> = raw.iter().map(|m| m.latency_ms).collect();
     let captured_session_count = sessions.len();
@@ -244,14 +246,14 @@ mod tests {
 
     #[test]
     fn metrics_payload_splits_session_sources_and_active_requests() {
-        let sessions = vec![
+        let sessions = [
             exchange("proxy-ok", SessionSource::Proxy, Some(200)),
             exchange("proxy-pending", SessionSource::Proxy, None),
             exchange("admin", SessionSource::AdminForward, Some(502)),
             exchange("imported", SessionSource::Imported, Some(201)),
         ];
 
-        let metrics = build_metrics_payload(&sessions);
+        let metrics = build_metrics_payload(&sessions.map(Arc::new));
 
         assert_eq!(metrics["captured_session_count"], 4);
         assert_eq!(metrics["active_requests"], 1);

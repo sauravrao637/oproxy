@@ -58,6 +58,71 @@ test.describe('Rules page', () => {
     await expect(page.getByText('No rule sets')).toBeHidden();
   });
 
+  test('asks before a dialog replaces what someone else saved', async ({ page, request }) => {
+    const url = '/admin/access-rules';
+    await add(request, url, { name: 'Shared', action: 'block', location: { host: 'a.test' } });
+    const saved = async () => (await (await request.get(url)).json()).find(rule => rule.name.startsWith('Shared'));
+    await gotoRail(page, 'Rules');
+    await page.locator('.surface-tabs .tab', { hasText: 'Access' }).click();
+    await page.locator('.rule-row', { hasText: 'Shared' }).getByText('edit').click();
+    const before = await saved();
+    await request.put(`${url}/${before.id}`, { data: { ...before, action: 'allow' } });
+    await page.getByPlaceholder('api.example.com').fill('b.test');
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    await save.click();
+    const question = page.getByRole('alertdialog').filter({ hasText: 'changed elsewhere since you opened it' });
+    await question.getByRole('button', { name: 'Cancel' }).click();
+    expect(await saved()).toMatchObject({ action: 'allow', location: { host: 'a.test' } });
+    await save.click();
+    await question.getByRole('button', { name: 'Replace' }).click();
+    await expect.poll(saved).toMatchObject({ action: 'block', location: { host: 'b.test' } });
+  });
+
+  test('a question mark in a path is explained', async ({ page }) => {
+    await gotoRail(page, 'Rules');
+    await page.getByRole('button', { name: 'Add rule' }).click();
+    await page.getByPlaceholder('/api/*').fill('/items?y=1');
+    await expect(page.getByText(/stands for any one character/)).toBeVisible();
+    await expect(page.getByText(/e\.g\. matches/)).toBeHidden();
+  });
+
+  test('limits that the sliders do not reach are shown as they are', async ({ page, request }) => {
+    await request.post('/admin/throttling', { data: { enabled: true, latency_ms: 2000, bandwidth_limit_kbps: 400 } });
+    await gotoRail(page, 'Rules');
+    await page.locator('.surface-tabs .tab', { hasText: 'Throttling' }).click();
+    await expect(page.getByLabel(/latency/i)).toHaveValue('2000');
+    await page.getByRole('button', { name: '3G slow' }).click();
+    await expect(page.getByRole('button', { name: '3G slow' })).toHaveAttribute('aria-pressed', 'true');
+    await page.getByLabel(/latency/i).fill('300');
+    await expect(page.getByRole('button', { name: '3G slow' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  test('a fixture is previewed as what it is', async ({ page, request }) => {
+    const files = {
+      'dot.png': Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64'),
+      'raw.bin': Buffer.from([0xff, 0xfe, 0x00, 0x01]),
+      'plain.txt': Buffer.from('grüße'),
+    };
+    for (const [name, data] of Object.entries(files)) {
+      await request.post(`/admin/map-local-rules/fixtures/${name}`, { data });
+      created.push(`/admin/map-local-rules/fixtures/${name}`);
+    }
+    await gotoRail(page, 'Rules');
+    await page.locator('.surface-tabs .tab', { hasText: 'Fixtures' }).click();
+    const open = async name => {
+      await page.getByRole('button', { name: `Preview ${name}` }).click();
+      return page.getByRole('dialog', { name: `Preview — ${name}` });
+    };
+    const close = dialog => dialog.getByRole('button', { name: 'Close' }).click();
+    const picture = await open('dot.png');
+    await expect.poll(() => picture.getByAltText('dot.png').evaluate(img => img.naturalWidth)).toBe(1);
+    await close(picture);
+    const binary = await open('raw.bin');
+    await expect(binary).toContainText('raw.bin is not text (4 B)');
+    await close(binary);
+    await expect(await open('plain.txt')).toContainText('grüße');
+  });
+
   test('an invalid pattern is pointed out while it is typed', async ({ page }) => {
     await gotoRail(page, 'Rules');
     await page.getByRole('button', { name: 'Add rule' }).click();

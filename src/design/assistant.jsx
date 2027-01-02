@@ -1,6 +1,6 @@
 import React from 'react';
 
-const { Icon, SurfaceShell } = window;
+const { Icon, SurfaceShell, sendJson } = window;
 
 const STORAGE_KEY = 'oproxy_assistant_config_v1';
 const GREETING = 'Tell me what you want to inspect, change, or see in the UI. I can apply Sessions filters directly, read oproxy state, and I will ask before applying any backend change.';
@@ -404,19 +404,14 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
     setCompatBusy(true);
     setCompat(null);
     try {
-      const res = await fetch('/admin/assistant/compatibility', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: { base_url: config.base_url, model: config.model },
-          api_key: config.api_key,
-        }),
+      const res = await sendJson('/admin/assistant/compatibility', 'POST', {
+        provider: { base_url: config.base_url, model: config.model },
+        api_key: config.api_key,
       });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+      const body = await res.json();
       setCompat(body);
     } catch (err) {
-      setCompat({ compatible: false, summary: `Compatibility check failed: ${err.message || err}`, checks: [] });
+      setCompat({ compatible: false, summary: `Compatibility check failed: ${err.message}`, checks: [] });
     } finally {
       setCompatBusy(false);
     }
@@ -444,23 +439,18 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
       : (uiState || {});
 
     try {
-      const res = await fetch('/admin/assistant/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: { base_url: config.base_url, model: config.model },
-          api_key: config.api_key,
-          messages: nextMessages.filter(m => !m.failed).slice(-12).map(({ role, content }) => ({ role, content })),
-          client_context: {
-            active_surface: activeSurface,
-            ui_state: effectiveUiState,
-            attachment: attachment || null,
-            ignore_selected_session: !!attachment,
-          },
-        }),
+      const res = await sendJson('/admin/assistant/chat', 'POST', {
+        provider: { base_url: config.base_url, model: config.model },
+        api_key: config.api_key,
+        messages: nextMessages.filter(m => !m.failed).slice(-12).map(({ role, content }) => ({ role, content })),
+        client_context: {
+          active_surface: activeSurface,
+          ui_state: effectiveUiState,
+          attachment: attachment || null,
+          ignore_selected_session: !!attachment,
+        },
       });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+      const body = await res.json();
       say(body.message || 'I finished the request.');
       setToolEvents(body.tool_events || []);
       // Merge new proposals with any still-pending ones, deduped by action_id,
@@ -477,7 +467,7 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
         onWorkspaceChanged?.();
       }
     } catch (err) {
-      say(`Assistant request failed. ${err.message || err}`, true);
+      say(`Assistant request failed. ${err.message}`, true);
     } finally {
       setBusy(false);
     }
@@ -486,21 +476,16 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
   const executeAction = async (action) => {
     setBusy(true);
     try {
-      const res = await fetch('/admin/assistant/actions/execute', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action_id: action.action_id,
-          confirmation_token: action.confirmation_token,
-        }),
+      const res = await sendJson('/admin/assistant/actions/execute', 'POST', {
+        action_id: action.action_id,
+        confirmation_token: action.confirmation_token,
       });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+      const body = await res.json();
       setProposedActions(prev => prev.filter(a => a.action_id !== action.action_id));
       say(`Applied: ${action.summary}`);
       onRefresh?.(body.refreshed_resources || []);
     } catch (err) {
-      say(`Apply failed: ${err.message || err}`, true);
+      say(`Apply failed: ${err.message}`, true);
     } finally {
       setBusy(false);
     }
@@ -509,13 +494,9 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
   const dismissAction = async (action) => {
     setProposedActions(prev => prev.filter(a => a.action_id !== action.action_id));
     try {
-      await fetch('/admin/assistant/actions/cancel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action_id: action.action_id,
-          confirmation_token: action.confirmation_token,
-        }),
+      await sendJson('/admin/assistant/actions/cancel', 'POST', {
+        action_id: action.action_id,
+        confirmation_token: action.confirmation_token,
       });
     } catch {
       // The server-side pending action also expires automatically.
@@ -527,7 +508,7 @@ function AssistantSurface({ onRefresh, onWorkspaceChanged, uiState, activeSurfac
       <input className="cmp-input" aria-label="Provider base URL" value={config.base_url} onChange={e => updateConfig('base_url', e.target.value)} placeholder="https://api.openai.com/v1" />
       <input className="cmp-input" aria-label="Model" value={config.model} onChange={e => updateConfig('model', e.target.value)} placeholder="model" />
       <input className="cmp-input" aria-label="API key" type="password" value={config.api_key} onChange={e => updateConfig('api_key', e.target.value)} placeholder="API key stays in this tab" />
-      <button className="btn sm ghost" type="button" disabled={compatBusy || !config.model.trim()} onClick={testCompatibility} title="Probe this model for assistant compatibility">
+      <button className="btn" type="button" disabled={compatBusy || !config.model.trim()} onClick={testCompatibility} title="Probe this model for assistant compatibility">
         {compatBusy ? 'Testing…' : 'Test compatibility'}
       </button>
     </div>

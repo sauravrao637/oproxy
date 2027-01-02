@@ -43,7 +43,7 @@ test.describe('HAR export from the UI', () => {
     await page.reload();
     await page.locator('tbody tr', { hasText: 'logo.png' }).click();
     await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
-    await expect(page.locator('.detail-panel')).toContainText('body not saved with this session (6 B reported)');
+    await expect(page.locator('.detail-panel')).toContainText('This body (6 B) was not saved with the session.');
   });
 
   test('raw export needs confirmation and keeps everything', async ({ page }) => {

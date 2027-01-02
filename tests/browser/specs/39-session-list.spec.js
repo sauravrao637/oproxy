@@ -1,4 +1,6 @@
 // @ts-check
+const http = require('node:http');
+const net = require('node:net');
 const { test, expect } = require('@playwright/test');
 const { importSession, resetWorkspace, sampleSession, withServer } = require('./helpers');
 
@@ -141,6 +143,170 @@ test.describe('Session list', () => {
     await order('CONTENT', [/middle/, /big/, /small/]);
     await page.getByRole('button', { name: 'Show the newest first again' }).click();
     await expect(page.locator('thead th[aria-sort="descending"]')).toContainText('WHEN');
+  });
+
+  test('marks whatever rules did, and keeps the marks in view', async ({ page, request }) => {
+    const tags = { 'map-remote': 'Map Remote', 'map-local': 'Map Local', 'dns-override': 'DNS', lua: 'Lua', edited: 'Edited', 'access-blocked': 'Blocked', mitm: 'MITM' };
+    for (const tag of Object.keys(tags)) {
+      const session = sampleSession({ id: tag, uri: `http://a.test/${tag}?${'long='.repeat(60)}` });
+      await importSession(request, { ...session, tags: [tag] }, true);
+    }
+    await page.goto('/');
+    await expect(rows(page)).toHaveCount(Object.keys(tags).length);
+    for (const [tag, label] of Object.entries(tags)) {
+      const cell = page.locator('.cell-path', { has: page.locator(`.tag-badge.${tag}`) });
+      await expect(cell.locator('.tag-badge')).toHaveText(label);
+      const [outer, badge] = await Promise.all([cell, cell.locator('.tag-badge')].map(one => one.boundingBox()));
+      expect(badge.x + badge.width).toBeLessThanOrEqual(outer.x + outer.width);
+    }
+  });
+
+  test('columns make room when the details are open', async ({ page, request }) => {
+    const metrics = { latency_ms: 1, request_size_bytes: 1, response_size_bytes: 1_047_000, status_code: 200, ttfb_ms: 1, body_ms: 0 };
+    await load(request, [{ id: 'a', uri: 'http://a.test/a', metrics, protocol: 'HTTP/1.1' }]);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await expect(page.locator('.detail-panel')).toHaveCount(0);
+    const width = () => page.locator('tbody .cell-path').evaluate(el => el.clientWidth);
+    expect(await width()).toBeGreaterThan(250);
+    await expect(page.locator('thead')).toContainText('WATERFALL');
+    const fits = () => page.locator('.table-wrap').evaluate(el => el.scrollWidth <= el.clientWidth);
+    expect(await fits()).toBe(true);
+    await rows(page).click();
+    await expect(page.locator('.detail-panel')).toBeVisible();
+    await expect(page.locator('thead')).not.toContainText('WATERFALL');
+    await expect.poll(fits).toBe(true);
+    await expect(page.locator('thead')).toContainText(/SIZE.*TIME/);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.reload();
+    await rows(page).click();
+    await expect(page.locator('.detail-panel')).toBeVisible();
+    await expect.poll(fits).toBe(true);
+    // A longer list has a scroll bar at its side, which tests do not show.
+    const spare = () => page.locator('.table-wrap').evaluate(el => el.clientWidth - parseFloat(el.querySelector('table').style.minWidth));
+    await expect.poll(spare).toBeGreaterThanOrEqual(12);
+    const box = page.locator('tbody .cell-check');
+    expect(await box.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  });
+
+  test('columns are wide enough for what they show, in any font', async ({ page, request }) => {
+    const metrics = { latency_ms: 59_990, request_size_bytes: 1, response_size_bytes: 1_047_000, status_code: 200, ttfb_ms: 1, body_ms: 0 };
+    await load(request, [
+      { id: 'a', uri: 'https://a.test/a', method: 'OPTIONS', metrics, protocol: 'HTTP/1.1' },
+      { id: 'b', uri: 'http://a.test/b', method: 'CONNECT', metrics: { ...metrics, latency_ms: 999 }, protocol: 'SOCKS5' },
+    ]);
+    await page.setViewportSize({ width: 1920, height: 900 });
+    await page.goto('/');
+    // As wide as JetBrains Mono, which few have. What browsers use instead may be narrower.
+    await page.addStyleTag({ content: ':root { --font-mono: "Courier New", monospace !important; }' });
+    await expect(page.locator('thead')).toContainText('SOURCE');
+    await expect(rows(page)).toHaveCount(2);
+    const cut = await page.locator('.t').evaluate(table => [...table.querySelectorAll('tbody td')]
+      .filter(cell => cell.scrollWidth > cell.clientWidth)
+      .map(cell => `${cell.textContent}: ${cell.scrollWidth} > ${cell.clientWidth}`));
+    expect(cut).toEqual([]);
+  });
+
+  test('the focus follows the selection', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/a', timestamp: '2026-01-01T00:00:02Z' }, { id: 'b', uri: 'http://a.test/b', timestamp: '2026-01-01T00:00:01Z' }]);
+    await page.goto('/');
+    await rows(page).first().click();
+    await page.keyboard.press('ArrowDown');
+    await expect(rows(page).nth(1)).toHaveClass(/selected/);
+    await expect(rows(page).nth(1)).toBeFocused();
+  });
+
+  test('a reply that broke off is no success', async ({ page, request, baseURL }) => {
+    const server = net.createServer(socket => {
+      socket.on('error', () => {});
+      socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial'));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const host = `127.0.0.1:${server.address().port}`;
+      const { hostname, port } = new URL(baseURL);
+      const ask = path => new Promise(resolve => http.get({ hostname, port, path: `http://${host}${path}`, headers: { host } },
+        reply => reply.resume().on('error', resolve).on('close', resolve)));
+      await ask('/broken');
+      await page.goto('/');
+      const status = rows(page).locator('.cell-status');
+      await expect(status).toHaveText('200 ✕');
+      await expect(status).toHaveAttribute('data-c', '5');
+      await expect(status).toHaveAttribute('title', /broke off/);
+      await rows(page).click();
+      await expect(page.locator('.detail-panel .kv')).toContainText(/Failure.*broke off/);
+
+      const actions = [{ type: 'set_status', code: 203 }];
+      await request.post('/admin/rule-sets', { data: { id: '', name: 'status', enabled: true, location: { path: '/renamed', mode: 'glob', methods: [] }, actions } });
+      await ask('/renamed');
+      await expect(rows(page).filter({ hasText: '/renamed' }).locator('.cell-status')).toHaveText('203 ✕');
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  test('a full list takes new sessions without loading everything again', async ({ page, request }) => {
+    const { max_sessions: most } = await (await request.get('/admin/config')).json();
+    const sessions = Array.from({ length: most }, (_, i) => sampleSession({ id: `s${i}`, uri: `http://a.test/${i}`, timestamp: new Date(Date.UTC(2026, 0, 1) + i).toISOString() }));
+    expect((await request.post('/admin/sessions/import', { data: { sessions, merge: false } })).ok()).toBeTruthy();
+    await page.goto('/');
+    await expect(total(page)).toHaveText(`${most} / ${most}`, { timeout: 15000 });
+    await page.waitForTimeout(2500);
+    let whole = 0;
+    page.on('request', call => { if (/\/api\/sessions\?(?!.*since=)/.test(call.url())) whole += 1; });
+    await withServer((_, res) => res.end('ok'), async port => {
+      for (const name of ['one', 'two', 'three']) {
+        await request.post('/admin/forward', { data: { method: 'GET', url: `http://127.0.0.1:${port}/${name}`, headers: {} } });
+        await expect(rows(page).first()).toContainText(`/${name}`);
+      }
+    });
+    await expect(total(page)).toHaveText(`${most} / ${most}`);
+    expect(whole).toBe(0);
+    await request.delete('/admin/sessions');
+  });
+
+  test('the details close when their session makes room for newer ones', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/a' }, { id: 'b', uri: 'http://a.test/b' }]);
+    await page.goto('/');
+    await rows(page).filter({ hasText: '/a' }).last().click();
+    await expect(page.locator('.detail-panel')).toContainText('/a');
+    let asked = 0;
+    await page.route('**/api/sessions/a', route => { asked += 1; return route.fulfill({ status: 404 }); });
+    await page.route(/api\/sessions\?.*since=/, async route => {
+      const response = await route.fetch();
+      const list = await response.json();
+      await route.fulfill({ response, json: { ...list, not_matching: ['a'], total: list.total - 1 } });
+    });
+    await request.post('/admin/forward', { data: { method: 'GET', url: 'http://127.0.0.1:9/', headers: {} } });
+    await expect(page.locator('.detail-panel')).toHaveCount(0);
+    await expect(page.locator('.ui-toast')).toContainText('no longer exists');
+    await page.waitForTimeout(3500);
+    expect(asked).toBeLessThanOrEqual(2);
+  });
+
+  test('clearing says what is still running', async ({ page, request, baseURL }) => {
+    const held = [];
+    await withServer((_, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: 1\n\n'); held.push(res); }, async port => {
+      const { hostname, port: proxy } = new URL(baseURL);
+      const call = http.get({ hostname, port: proxy, path: `http://127.0.0.1:${port}/live`, headers: { host: `127.0.0.1:${port}` } }, reply => reply.resume());
+      call.on('error', () => {});
+      await page.goto('/');
+      await expect(rows(page)).toHaveCount(1);
+      await page.getByRole('button', { name: 'Clear all sessions' }).click();
+      await expect(page.getByRole('alertdialog')).toContainText('1 request still running will go on, but no longer show here');
+      call.destroy();
+    });
+  });
+
+  test('a replay says that it ran', async ({ page, request }) => {
+    await withServer((_, res) => res.end('ok'), async port => {
+      await load(request, [{ id: 'a', uri: `http://127.0.0.1:${port}/again`, host: `127.0.0.1:${port}` }]);
+      await page.goto('/');
+      await rows(page).click();
+      await page.getByTitle('Replay this request').click();
+      await expect(page.getByRole('status')).toHaveText('Replayed. The new session is in the list.');
+      await expect(rows(page)).toHaveCount(2);
+    });
   });
 
   test('the structure view works with the keyboard', async ({ page, request }) => {

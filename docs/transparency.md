@@ -23,9 +23,9 @@ and compares what arrives. This page lists all known differences.
 
 - Requests without `Accept` get `accept: */*`, and replies without `Date` get one.
 - Header names become lower case, and their order may change.
-- URLs are normalised: `/a/../b` becomes `/b`, `\` becomes `/`, and characters such as `{`, `}`,
-  `^` and `'` in a query are escaped. URLs that contain a raw `<`, `>` or a byte that is not UTF-8
-  get a `400`, and those over 64 KB a `414`.
+- URLs are normalised: `/a/../b` becomes `/b` and `\` becomes `/`. In a path, characters such as
+  `{`, `}` and `^` are escaped, and in a query `'` is. URLs that contain a raw `<`, `>`, `"` or a
+  byte that is not UTF-8 get a `400`, and those over 64 KB a `414`.
 - The text after a status code is the standard one. `103 Early Hints` is dropped, and a `304`
   loses its `Content-Length`.
 - oproxy answers `Expect: 100-continue` itself.

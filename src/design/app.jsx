@@ -5,7 +5,7 @@ const {
   InspectorsSurface, CertSurface, ComposeSurface, MockSurface, LuaSurface,
   WebhooksSurface, DnsSurface, CaptureFilterSurface, SettingsSurface,
   grpcResult, isFrameCut, isReplayableHeader, curlCommand, websocatCommand, copyText, decodeTextCapture, openInCompose,
-  SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, sendJson, plural, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
+  SORT_COLUMNS, SORT_VALUES, DEFAULT_SORT, isDefaultSort, nextSort, sortSessions, ConnectionsSurface, ProtocolDashboard, AssistantSurface, ShortcutsModal, confirmAction, sendJson, notifyError, notifyOk, callApi, redirectToLogin, plural, ContextMenu, SavedSessionsDialog, CompareDialog, headerEntries, headerValues } = window;
 /* Main app shell — top bar, left rail, master/detail split, status bar, tweaks */
 
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
@@ -287,6 +287,10 @@ function phasesOf(metrics) {
   return { held: Math.max(0, total - firstByte - body), dns, tcp, tls, wait: Math.max(0, firstByte - setup), body };
 }
 
+/** Why a reply ended early after the client had its status. Other failures have a status that tells. */
+const brokeOff = (flow = []) =>
+  flow.find(event => event.type === 'failed' && event.message.startsWith('The upstream response broke off'))?.message;
+
 function adaptExchange(exchange, idx) {
   const req = exchange.request || {};
   const res = exchange.response || null;
@@ -354,6 +358,7 @@ function adaptExchange(exchange, idx) {
     paused,
     pending,
     unfinished: paused || pending || arriving,
+    brokeOff: brokeOff(exchange.flow),
     note: exchange.note || '',
     // Captured WebSocket frames (empty for non-WS exchanges).
     wsFrames,
@@ -492,7 +497,7 @@ async function downloadHar({ ids, name, raw }) {
   if (ids?.length) params.set('ids', ids.join(','));
   if (raw) params.set('raw', 'true');
   const suffix = params.toString() ? `?${params}` : '';
-  const res = await fetch(`/admin/sessions/export/har${suffix}`);
+  const res = await callApi(`/admin/sessions/export/har${suffix}`);
   if (!res.ok) throw new Error(await res.text());
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
@@ -511,7 +516,7 @@ function HarExportButton({ getIds, name, children, ...button }) {
       'Export unredacted data? The file will contain any passwords, tokens and cookies in these sessions.',
       'Export raw', 'warn',
     )) return;
-    downloadHar({ ids: getIds?.(), name, raw }).catch(showDownloadError);
+    downloadHar({ ids: getIds?.(), name, raw }).catch(notifyError);
   };
   const toggle = (event) => {
     const { left, bottom } = event.currentTarget.getBoundingClientRect();
@@ -558,20 +563,6 @@ function clientProxyAddress(cfg) {
   return `127.0.0.1:${cfg.port || 8080}`;
 }
 
-function showDownloadError(err) {
-  const message = err?.message || String(err);
-  if (window.notifyError) window.notifyError(message);
-  else window.alert?.(`Export failed: ${message}`);
-}
-
-function showToast(message, error = false) {
-  const el = document.createElement('div');
-  el.className = 'ui-toast' + (error ? ' error' : '');
-  el.textContent = String(message || '');
-  document.body.appendChild(el);
-  setTimeout(() => el.remove(), 4200);
-}
-
 async function importSessionsFile(file, merge = true) {
   const text = await file.text();
   const parsed = JSON.parse(text);
@@ -588,25 +579,13 @@ async function importSessionsFile(file, merge = true) {
   if (!isHar && !Array.isArray(body.sessions)) {
     throw new Error('expected a HAR file, a JSON session array, or {"sessions": [...]}');
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  return (await sendJson(url, 'POST', body)).json();
 }
 
 async function loadRuntimePart(label, url, parse) {
   try {
-    const res = await fetch(url);
-    if (res.status === 401) {
-      // Admin token is required but not present — redirect to the login page.
-      // Preserve the current URL so the user lands back here after signing in.
-      const next = encodeURIComponent(window.location.pathname + window.location.search);
-      window.location.href = `/login?next=${next}`;
-      return { label, value: null, error: null };
-    }
+    const res = await callApi(url);
+    if (res.status === 401) return { label, value: null, error: null };
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const value = parse ? await parse(res) : await res.json();
     return { label, value, error: null };
@@ -635,6 +614,9 @@ function normalizeWorkspaceSort(sort) {
   const key = sort?.key === 'reqSize' ? 'size' : sort?.key;
   return SORT_VALUES[key] ? { key, dir: sort.dir === 'asc' ? 'asc' : 'desc' } : DEFAULT_SORT;
 }
+
+/** The page that the address names, if any. */
+const pageInAddress = () => [window.location.hash.slice(1)].find(page => WORKSPACE_SURFACES.has(page));
 
 function workspaceViewSnapshot({ activeRail, search, regexMode, methodFilter, statusFilter, wireFilter, appFilter, hostFocus, hostFilter, sort, viewMode, selectedId }) {
   return {
@@ -699,6 +681,9 @@ function changedParts(prev, next) {
   return Object.fromEntries(parts);
 }
 
+/** The details get 560 px, unless the list would be left with too little. */
+const defaultSplit = () => ({ detailW: Math.min(560, Math.round((window.innerWidth - 176) * 0.44)), detailH: 360 });
+
 const NO_SESSIONS = { total: 0, overview: { status_buckets: {}, hosts: {}, bytes: 0 }, queryError: null };
 
 function App() {
@@ -727,6 +712,17 @@ function App() {
   const [proxyDown, setProxyDown] = React.useState(false);
   const [sort, setSort] = React.useState(DEFAULT_SORT);
   const [activeRail, setActiveRail] = React.useState('sessions');
+  const [workspaceHydrated, setWorkspaceHydrated] = React.useState(false);
+  // Pages are in the browser's history, so Back returns to the one before.
+  React.useEffect(() => {
+    if (!workspaceHydrated || pageInAddress() === activeRail) return;
+    window.history[pageInAddress() ? 'pushState' : 'replaceState'](null, '', `#${activeRail}`);
+  }, [workspaceHydrated, activeRail]);
+  React.useEffect(() => {
+    const follow = () => { if (pageInAddress()) setActiveRail(pageInAddress()); };
+    window.addEventListener('popstate', follow);
+    return () => window.removeEventListener('popstate', follow);
+  }, []);
   // The tab of the Rules page to open. A new object asks for it again.
   const [rulesTab, setRulesTab] = React.useState(null);
   React.useEffect(() => { if (activeRail !== 'rules') setRulesTab(null); }, [activeRail]);
@@ -751,9 +747,8 @@ function App() {
   const [sessionMeta, setSessionMeta] = React.useState(NO_SESSIONS);
   const [renderLimit, setRenderLimit] = React.useState(SESSION_RENDER_PAGE_SIZE);
   const [detailById, setDetailById] = React.useState({});
-  const [workspaceHydrated, setWorkspaceHydrated] = React.useState(false);
   const mainRef = React.useRef(null);
-  const [splitSize, setSplitSize] = React.useState({ detailW: 560, detailH: 360 });
+  const [splitSize, setSplitSize] = React.useState(defaultSplit);
   const listTimeRef = React.useRef(null);     // the server's time of the last session list
   const listQueueRef = React.useRef({ last: Promise.resolve(), waiting: {} });
   const sessionsRef = React.useRef([]);        // always-current sessions array (no stale closure)
@@ -770,6 +765,7 @@ function App() {
   const applyWorkspaceState = React.useCallback((workspace) => {
     const snapshot = workspaceSnapshotFromState(workspace);
     const { methods, status_buckets } = snapshot.sessions_view;
+    const firstLoad = !workspaceSnapshotRef.current;
     workspaceSnapshotRef.current = {
       ...snapshot,
       sessions_view: {
@@ -778,7 +774,7 @@ function App() {
         status_buckets: status_buckets.length === 0 ? STATUS_BUCKETS : status_buckets,
       },
     };
-    setActiveRail(snapshot.active_surface);
+    setActiveRail((firstLoad && pageInAddress()) || snapshot.active_surface);
     const rulesTabHint = workspace?.feature_views?.rules?.tab;
     if (rulesTabHint) setRulesTab({ tab: rulesTabHint });
     setSearch(snapshot.sessions_view.query);
@@ -799,8 +795,7 @@ function App() {
     try {
       const res = await fetch('/admin/workspace');
       if (res.status === 401) {
-        const next = encodeURIComponent(window.location.pathname + window.location.search);
-        window.location.href = `/login?next=${next}`;
+        redirectToLogin();
         return;
       }
       if (!res.ok) throw new Error(await res.text());
@@ -864,8 +859,7 @@ function App() {
       const rows = new Map(sessionsRef.current.map(s => [s.id, s]));
       hidden.forEach(id => rows.delete(id));
       for (const ex of updated) rows.set(ex.id, adaptExchange(ex, (rows.get(ex.id)?.idx || rows.size + 1) - 1));
-      // The oldest sessions make room for new ones once oproxy holds enough, and
-      // all are gone after a restart.
+      // Nothing says which sessions are gone after a restart.
       if (rows.size > total) return void loadSessions();
       const changed = [...hidden, ...updated.map(ex => ex.id)];
       if (changed.length === 0) return;
@@ -939,6 +933,12 @@ function App() {
     (async () => {
       try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(selectedId)}`);
+        if (res.status === 404 && !cancelled) {
+          // After a restart, nothing was open yet.
+          if (detailById[selectedId] || sessionsRef.current.some(s => s.id === selectedId)) notifyOk('The session that was open no longer exists.');
+          setSelectedId(null);
+          return;
+        }
         if (!res.ok) throw new Error(await res.text());
         const data = await res.json();
         const summary = sessionsRef.current.find(s => s.id === selectedId);
@@ -1186,9 +1186,12 @@ function App() {
         setTweak('theme', t.theme === 'dark' ? 'light' : 'dark');
         return;
       }
-      if (mod && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) {
+      if (mod && ['k', 'f'].includes(e.key.toLowerCase())) {
+        const filter = document.querySelector('.tb-search input');
+        // In the details and on other pages, the browser's own search is the one that helps.
+        if (!filter || (e.key.toLowerCase() === 'f' && e.target.closest?.('.detail-body'))) return;
         e.preventDefault();
-        document.querySelector('.tb-search input')?.focus();
+        filter.focus();
         return;
       }
       if (mod && e.key.toLowerCase() === 'b') {
@@ -1298,7 +1301,7 @@ function App() {
       const res = await sendJson(`/api/sessions/${encodeURIComponent(s.id)}`, 'GET');
       return adaptExchange((await res.json()).exchange, Math.max(0, (s.idx || 1) - 1));
     } catch (error) {
-      showToast(`The request could not be loaded: ${error.message}`, true);
+      notifyError(`The request could not be loaded: ${error.message}`);
       return null;
     }
   };
@@ -1336,7 +1339,10 @@ function App() {
     const failures = [];
     for (const source of sources) await replay(source).catch(error => failures.push(error.message));
     if (failures.length > 0) {
-      showToast(`${failures.length === 1 ? 'Replay failed' : `${failures.length} replays failed`}: ${[...new Set(failures)].join(' ')}`, true);
+      notifyError(`${failures.length === 1 ? 'Replay failed' : `${failures.length} replays failed`}: ${[...new Set(failures)].join(' ')}`);
+    }
+    if (failures.length === 0) {
+      notifyOk(sources.length === 1 ? 'Replayed. The new session is in the list.' : `Replayed ${sources.length} requests. The new sessions are in the list.`);
     }
     await loadSessions();
   };
@@ -1347,7 +1353,7 @@ function App() {
     if (!source) return;
     const request = sessionToComposeRequest(source);
     if (!request) {
-      showToast('Tunnel sessions are metadata-only and cannot be opened in Compose.', true);
+      notifyError('Tunnel sessions are metadata-only and cannot be opened in Compose.');
       return;
     }
     openInCompose(request);
@@ -1391,18 +1397,18 @@ function App() {
     if (format === 'command') {
       text = raw ? buildRawCurlFromSession(source) : buildCurlFromSession(source);
     } else {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}/export?format=${format}&raw=${raw}`);
+      const res = await callApi(`/api/sessions/${encodeURIComponent(s.id)}/export?format=${format}&raw=${raw}`);
       if (res.ok) text = await res.text();
     }
     if (!text) {
-      showToast('This session cannot be copied as code.', true);
+      notifyError('This session cannot be copied as code.');
       return;
     }
     copyText(text);
     if (source.incomplete) {
-      showToast('Copied, but incomplete: oproxy does not have all of the body that was sent.', true);
+      notifyError('Copied, but incomplete: oproxy does not have all of the body that was sent.');
     } else if (source.reqCapture?.body_encoding) {
-      showToast('Copied. This request has a binary body: open Request, switch to Raw and download it as body.bin first.');
+      notifyOk('Copied. This request has a binary body: open Request, switch to Raw and download it as body.bin first.');
     }
   };
 
@@ -1421,7 +1427,7 @@ function App() {
     await loadSessions();
     setActiveRail('sessions');
     setShowSaved(false);
-    showToast(`Loaded “${name}”`);
+    notifyOk(`Loaded “${name}”`);
   };
 
   const handleImportFile = async (file) => {
@@ -1430,9 +1436,9 @@ function App() {
       const result = await importSessionsFile(file, true);
       await loadSessions();
       setActiveRail('sessions');
-      showToast(`Imported ${result.imported || 0} session${result.imported === 1 ? '' : 's'}`);
+      notifyOk(`Imported ${result.imported || 0} session${result.imported === 1 ? '' : 's'}`);
     } catch (err) {
-      showToast(`Import failed: ${err?.message || err}`, true);
+      notifyError(`Import failed: ${err.message}`);
     }
   };
 
@@ -1506,9 +1512,11 @@ function App() {
         regexMode={regexMode} setRegexMode={setRegexMode}
         theme={t.theme} setTheme={(v) => setTweak('theme', v)}
         onClear={async () => {
-          if (!await confirmAction('Clear all captured sessions?', 'Clear', 'danger')) return;
+          const running = sessions.filter(s => s.unfinished).length;
+          const question = `Clear all captured sessions?${running ? ` ${plural(running, 'request')} still running will go on, but no longer show here.` : ''}`;
+          if (!await confirmAction(question, 'Clear', 'danger')) return;
           try { await sendJson('/admin/sessions', 'DELETE'); }
-          catch (e) { notifyError(e.message || e); return; }
+          catch (e) { notifyError(e); return; }
           setSessions([]);
           setDetailById({});
           setSelectedId(null);
@@ -1522,24 +1530,27 @@ function App() {
         onSaved={() => setShowSaved(true)}
       />
 
-      <div className="body">
+      <div className="notices">
         {tinyViewport && (
-          <div className="warn-strip" style={{ margin: 8, gridColumn: '1 / -1', alignSelf: 'start' }}>
+          <div className="warn-strip">
             Window height is very small. Enlarge the app window and press <code>Ctrl+0</code> to reset zoom.
           </div>
         )}
         {proxyDown && (
-          <div className="proxy-down-banner" style={{ gridColumn: '1 / -1', alignSelf: 'start' }}>
+          <div className="proxy-down-banner">
             <span className="dot" />
             Proxy unreachable — reconnecting…
           </div>
         )}
-        <LeftRail active={activeRail} onChange={setActiveRail} />
+      </div>
+
+      <div className="body">
+        <LeftRail active={activeRail} held={runtime.breakpointHeld} onChange={setActiveRail} />
 
         <div
           ref={mainRef}
           className="main"
-          data-split={split}
+          data-split={activeRail === 'sessions' && !selected ? undefined : split}
           style={{
             '--detail-w': `${splitSize.detailW}px`,
             '--detail-h': `${splitSize.detailH}px`,
@@ -1575,7 +1586,7 @@ function App() {
                     >
                       Compare
                     </button>
-                    <button className="btn sm ghost" onClick={() => setBulkSel(new Set())}>Clear</button>
+                    <button className="btn sm ghost" onClick={() => setBulkSel(new Set())}>Deselect</button>
                   </div>
                 )}
                 {viewMode === 'sequence' ? (
@@ -1615,21 +1626,23 @@ function App() {
                   </div>
                 )}
               </div>
-              <div
-                className="divider"
-                role="separator"
-                aria-orientation={split === 'vertical' ? 'vertical' : 'horizontal'}
-                title="Drag to resize request details"
-                onPointerDown={startSplitResize}
-                onDoubleClick={() => setSplitSize({ detailW: 560, detailH: 360 })}
-              />
-              <DetailPanel
-                session={selected}
-                onClose={() => setSelectedId(null)}
-                onCopyAs={copySessionAs}
-                onReplay={replaySession}
-                onOpenInCompose={openSessionInCompose}
-              />
+              {selected && <>
+                <div
+                  className="divider"
+                  role="separator"
+                  aria-orientation={split === 'vertical' ? 'vertical' : 'horizontal'}
+                  title="Drag to resize request details"
+                  onPointerDown={startSplitResize}
+                  onDoubleClick={() => setSplitSize(defaultSplit())}
+                />
+                <DetailPanel
+                  session={selected}
+                  onClose={() => setSelectedId(null)}
+                  onCopyAs={copySessionAs}
+                  onReplay={replaySession}
+                  onOpenInCompose={openSessionInCompose}
+                />
+              </>}
             </>
           )}
           {activeRail === 'dashboard' && <ProtocolDashboard />}
@@ -1805,7 +1818,7 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, searchError, r
           <span className="ico-left"><Icon name="search" size={14} stroke={1.6} /></span>
           <input
             aria-label={regexMode ? 'Regex filter requests' : 'Filter requests'}
-            placeholder={regexMode ? 'Regex filter' : 'Filter requests by method, host, path, status, or tag'}
+            placeholder={regexMode ? 'Regex filter' : 'Filter requests by address, status, headers, or body'}
             value={search}
             aria-invalid={!!searchError}
             title={searchError || 'Words that must all appear. Try host:api, method:post, status:4xx or tag:mock'}
@@ -1868,7 +1881,7 @@ function railShortcut(key) {
   return place > 0 && place < 10 ? ` · ${MOD}${place}` : '';
 }
 
-function LeftRail({ active, onChange }) {
+function LeftRail({ active, held, onChange }) {
   return (
     <div className="rail">
       {RAIL_ITEMS.map(it => (
@@ -1879,6 +1892,7 @@ function LeftRail({ active, onChange }) {
                 aria-label={it.label}>
           <Icon name={it.icon} size={18} stroke={1.5} />
           <span className="label">{it.label}</span>
+          {it.key === 'breakpoints' && held > 0 && <span className="held" title={`${plural(held, 'message')} held`}>{held}</span>}
         </button>
       ))}
       <div className="rail-spacer" />

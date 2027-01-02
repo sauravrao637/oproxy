@@ -1,7 +1,7 @@
 import React from 'react';
 const {
-  Icon, SurfaceShell, notifyError, confirmAction, Toggle, headerEntries, headerValues, headersFromEntries,
-  decodeTextCapture, curlCommand, websocatCommand, copyText, downloadBytes, fmtBytes, formatJson,
+  Icon, SurfaceShell, notifyError, callApi, sendJson, confirmAction, Toggle, headerEntries, headerValues, headersFromEntries,
+  CodeBlock, plural, decodeTextCapture, curlCommand, websocatCommand, copyText, downloadBytes, fmtBytes, formatJson,
 } = window;
 /* Compose workspace — Postman-like, multi-tab, collections + variables. */
 
@@ -333,18 +333,7 @@ function contentTypeFromHeaders(headers) {
   return headerValues(headers, 'content-type')[0] || 'application/json';
 }
 
-async function importCurlCommand(curl) {
-  const res = await fetch('/api/import/curl', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ curl }),
-  });
-  const text = await res.text();
-  let data = {};
-  try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
-  if (!res.ok) throw new Error(data.error || 'Unable to import cURL command.');
-  return data;
-}
+const importCurlCommand = async curl => (await sendJson('/api/import/curl', 'POST', { curl })).json();
 
 function authHeaderValue(tab, resolveVars) {
   if (tab.authType === 'bearer' && tab.authToken) return `Bearer ${resolveVars(tab.authToken)}`;
@@ -372,7 +361,7 @@ async function forward(tab, request, signal) {
         apply_proxy_rules: tab.applyProxyRules !== false,
       };
   const started = performance.now();
-  const res = await fetch(isWs ? '/admin/forward/websocket' : '/admin/forward', {
+  const res = await callApi(isWs ? '/admin/forward/websocket' : '/admin/forward', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -565,7 +554,7 @@ function ComposeSurface() {
     const cancel = new AbortController();
     openTabs.patch(id, { sending: cancel });
     const reply = await forward(active, composedRequest(active, resolveVars), cancel.signal)
-      .catch(err => (cancel.signal.aborted ? response : noReply(String(err), 0)));
+      .catch(err => (cancel.signal.aborted ? response : noReply(err.message, 0)));
     openTabs.patch(id, { sending: null, response: reply });
   };
 
@@ -716,6 +705,7 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
   const request = composedRequest(tab, resolveVars);
   const showResolved = tab.url.includes('{{');
   const validationError = validateComposeTargetForKind(tab.kind, request.url);
+  const inUrl = (/\?([^#]*)/.exec(tab.url)?.[1] || '').split('&').filter(Boolean).length;
   const unknown = unknownVariables([
     ...request.headers.flat(), ...(request.bodyEncoding ? [] : [request.body || '']),
     ...(tab.kind === 'websocket' ? request.frames.map(f => f.payload) : []),
@@ -760,7 +750,7 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
       });
       setBodyTab(parsed.body ? 'body' : 'headers');
     } catch (err) {
-      notifyError(err.message || String(err));
+      notifyError(err);
     }
   };
 
@@ -909,7 +899,7 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
                   onClick={() => setBodyTab(k)}>
             {k.charAt(0).toUpperCase() + k.slice(1)}
             {k === 'headers' && <span className="count">{tab.headers.filter(h => h.on).length}</span>}
-            {k === 'params' && <span className="count">{tab.params.filter(p => p.on).length}</span>}
+            {k === 'params' && <span className="count">{tab.params.filter(p => p.on).length + inUrl}</span>}
             {k === 'auth' && tab.authType !== 'none' && <span className="count">1</span>}
             {(k === 'body' || k === 'message') && request.body && <span className="count">1</span>}
             {k === 'frames' && <span className="count">{enabledWsFrames(tab.wsFrames).length}</span>}
@@ -921,6 +911,9 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
         {bodyTab === 'headers' && (
           <KvEditor items={tab.headers} onChange={(headers) => updateActive({ headers })}
                     addLabel="+ Header" placeholderK="Header" placeholderV="Value" />
+        )}
+        {bodyTab === 'params' && inUrl > 0 && (
+          <p className="body-notice">The URL has {plural(inUrl, 'parameter')} of its own. Those below are added to {inUrl === 1 ? 'it' : 'them'}.</p>
         )}
         {bodyTab === 'params' && (
           <KvEditor items={tab.params} onChange={(params) => updateActive({ params })}
@@ -1003,7 +996,7 @@ function ComposeEditor({ tab, updateActive, send, save, openSaveBar, resolveVars
         )}
       </div>
 
-      {tab.sending && <div className="cmp-sending" role="status">Waiting for the reply…</div>}
+      {tab.sending && <div className="cmp-sending" role="status">Waiting for the whole reply… Sessions shows a live stream while it runs.</div>}
       {tab.response && !tab.sending && (
         <ResponsePane key={tab.response.when} response={tab.response} onClose={() => openTabs.patch(tab.id, { response: null })} />
       )}
@@ -1052,12 +1045,14 @@ function ResponsePane({ response, onClose }) {
   );
 }
 
+const indented = text => { try { return formatJson(text); } catch { return text; } };
+
 function ResponseBody({ response }) {
   const contentType = headerValues(response.headers, 'content-type')[0] || '';
   const text = decodeTextCapture(response, contentType);
-  if (text) return <pre className="cmp-json">{text}</pre>;
-  if (response.size === 0) return <div className="empty">The reply has no body.</div>;
   const mime = contentType.split(';')[0].trim();
+  if (text) return <CodeBlock title="Reply" lang={mime} content={mime.endsWith('json') ? indented(text) : text} />;
+  if (response.size === 0) return <div className="empty">The reply has no body.</div>;
   return (
     <div className="cmp-binary">
       {mime.startsWith('image/') && <img src={`data:${mime};base64,${response.body}`} alt="The image in the reply" />}
@@ -1105,7 +1100,7 @@ function FrameList({ frames }) {
       {frames.map((f, idx) => (
         <React.Fragment key={idx}>
           <div className="k">{f.direction} · {f.opcode}</div>
-          <div className="v" title={f.payload || ''}>{f.payload || fmtBytes(f.payload_len || 0)}</div>
+          <div className="v" title={f.payload || ''}>{f.payload || (f.payload_len ? fmtBytes(f.payload_len) : 'empty')}</div>
         </React.Fragment>
       ))}
     </div>

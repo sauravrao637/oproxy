@@ -1,7 +1,7 @@
 import React from 'react';
 /* Dialogs that work on whole sessions: saved files and side-by-side comparison. */
 
-const { Modal, confirmAction, sendJson, notifyError, fmtBytes, fmtMs, fmtTime, statusBucket } = window;
+const { Modal, confirmAction, sendJson, callApi, notifyError, fmtBytes, fmtMs, fmtTime, statusBucket } = window;
 
 const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
@@ -19,14 +19,14 @@ function SavedSessionsDialog({ count, onLoaded, onClose }) {
   const [busy, setBusy] = React.useState(false);
 
   const refresh = React.useCallback(async () => {
-    const res = await fetch('/admin/sessions/saved');
+    const res = await callApi('/admin/sessions/saved');
     if (!res.ok) throw new Error(await res.text());
     setFiles(await res.json());
   }, []);
 
   const run = async (action) => {
     setBusy(true);
-    try { await action(); } catch (e) { notifyError(e.message || e); } finally { setBusy(false); }
+    try { await action(); } catch (e) { notifyError(e); } finally { setBusy(false); }
   };
 
   React.useEffect(() => { run(refresh); }, [refresh]);
@@ -143,7 +143,7 @@ function CompareDialog({ sessions, onClose }) {
   React.useEffect(() => {
     let current = true;
     const params = new URLSearchParams({ a: a.id, b: b.id, raw: String(raw) });
-    fetch(`/api/sessions/diff?${params}`)
+    callApi(`/api/sessions/diff?${params}`)
       .then(async res => {
         if (!res.ok) throw new Error(await res.text());
         return res.json();

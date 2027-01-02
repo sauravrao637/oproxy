@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, plural, statusTone, fmtBytes, fmtMs, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues, copyText, highlightJson } = window;
+const { Icon, plural, statusTone, fmtBytes, fmtMs, fmtTime, fmtDateTime, statusBucket, REDACTED, redactText, redactBodyText, redactJsonValue, headerEntries, headerValues, copyText, highlightJson } = window;
 /* Detail panel — tabs: Overview, Headers, Request, Response, Timing, Inspector, Cookies */
 
 const STATUS_TEXT = {
@@ -31,13 +31,22 @@ const statusText = s => (s.pending ? 'Pending' : STATUS_TEXT[s.status]);
 
 // Browsers paint nothing of a line that is a few million characters long.
 const LONGEST_LINE = 1_000_000;
+// Each coloured part is an element, and millions of them freeze the page.
+const MOST_COLOURED = 300_000;
+// The browser skips the layout of whole blocks of lines that are out of view.
+const BLOCK_LINES = 500;
+const isJson = type => /(^|[/+])json$/i.test(type || '');
 
 function CodeBlock({ title, lang, content }) {
   const text = content || '';
   const lines = text.split('\n');
   const wraps = lines.some(line => line.length > LONGEST_LINE);
+  const coloured = isJson(lang) && text.length <= MOST_COLOURED;
+  const blocks = Array.from({ length: Math.ceil(lines.length / BLOCK_LINES) }, (_, i) => lines.slice(i * BLOCK_LINES, (i + 1) * BLOCK_LINES));
+  const digits = String(lines.length).length;
   const copy = () => copyText(text);
-  const download = () => downloadText(text, `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'body'}.txt`, lang || 'text/plain');
+  const name = title.toLowerCase().match(/[a-z0-9]+/g)?.join('-') || 'body';
+  const download = () => downloadText(text, `${name}.${isJson(lang) ? 'json' : 'txt'}`, lang || 'text/plain');
   return (
     <div className="code">
       <div className="code-head">
@@ -52,14 +61,14 @@ function CodeBlock({ title, lang, content }) {
         </div>
       </div>
       <div className={wraps ? 'code-body wraps' : 'code-body'}>
-        {!wraps && (
-          <div className="ln">
-            {lines.map((_, i) => <div key={i}>{i + 1}</div>)}
+        {blocks.map((block, i) => (
+          <div key={i} className="lines" style={{ containIntrinsicHeight: `auto ${block.length * 1.55}em` }}>
+            {!wraps && (
+              <div className="ln" style={{ minWidth: `${digits}ch` }}>{block.map((_, n) => i * BLOCK_LINES + n + 1).join('\n')}</div>
+            )}
+            <div className="src">{coloured ? highlightJson(block.join('\n')) : block.join('\n')}</div>
           </div>
-        )}
-        <div className="src">
-          {lang === 'json' ? highlightJson(text) : text}
-        </div>
+        ))}
       </div>
     </div>
   );
@@ -75,7 +84,6 @@ function downloadBytes(base64, filename) {
   a.click();
   URL.revokeObjectURL(url);
 }
-window.downloadBytes = downloadBytes;
 
 function downloadText(text, filename, type = 'text/plain') {
   const blob = new Blob([text], { type });
@@ -257,7 +265,7 @@ function RequestFlow({ flow, raw }) {
   );
 }
 
-const shownGrpcFailure = (s, raw) => (raw ? s.grpcFailure : redactText(s.grpcFailure));
+const shownFailure = (failure, raw) => (raw || !failure ? failure : redactText(failure));
 
 function OverviewTab({ s, raw }) {
   const m = (label, value, tone, unit) => (
@@ -266,7 +274,7 @@ function OverviewTab({ s, raw }) {
       <div className="value">{value}{unit && <span className="unit">{unit}</span>}</div>
     </div>
   );
-  const tone = s.status >= 500 || s.grpcFailure ? 'bad' : s.status >= 400 ? 'warn' : s.status >= 200 ? 'ok' : '';
+  const tone = s.status >= 500 || s.grpcFailure || s.brokeOff ? 'bad' : s.status >= 400 ? 'warn' : s.status >= 200 ? 'ok' : '';
   return (
     <>
       <div className="overview-grid">
@@ -289,10 +297,11 @@ function OverviewTab({ s, raw }) {
             <div className="k">Wire Protocol</div><div className="v">{s.wireProtocol || '—'}</div>
             <div className="k">Capture Source</div><div className="v">{s.sourceLabel || 'Proxy'}</div>
             <div className="k">Status Code</div><div className="v"><span className="cell-status" data-c={statusTone(s)}>{s.status || '—'}</span> {statusText(s)}</div>
-            {s.grpcFailure && <><div className="k">gRPC Result</div><div className="v grpc-failed">{shownGrpcFailure(s, raw)}</div></>}
+            {s.brokeOff && <><div className="k">Failure</div><div className="v failed">{shownFailure(s.brokeOff, raw)}</div></>}
+            {s.grpcFailure && <><div className="k">gRPC Result</div><div className="v failed">{shownFailure(s.grpcFailure, raw)}</div></>}
             {s.encoding && <><div className="k">Compression</div><div className="v">{s.encoding}, {fmtBytes(s.encodedSize)} for {fmtBytes(s.resSize)}</div></>}
             {s.remote && <><div className="k">Client Address</div><div className="v">{s.remote}</div></>}
-            <div className="k">Started</div><div className="v">{new Date(s.ts).toISOString()}</div>
+            <div className="k">Started</div><div className="v" title={new Date(s.ts).toISOString()}>{fmtDateTime(s.ts)}</div>
             {s.note && <><div className="k">Note</div><div className="v" style={{ color: 'var(--c-paused)' }}>{s.note}</div></>}
             {s.rewriteApplied && <><div className="k">Rewrite</div><div className="v" style={{ color: 'var(--c-4xx)' }}>{s.rewriteApplied}</div></>}
           </div>
@@ -324,7 +333,10 @@ function HeadersTab({ s, raw, view }) {
       </div>
       <div className="section">
         <h4>Response Headers <span className="meta">{plural(headerEntries(resHeaders).length, 'entry', 'entries')}{view && ` · ${view}`}</span></h4>
-        <div className="sec-body"><HeaderList obj={resHeaders} /></div>
+        <div className="sec-body">
+          <HeaderList obj={resHeaders} />
+          {s.encoding && <p className="body-notice">The server also sent <code>content-encoding: {s.encoding}</code>. It is left out here, because the body is shown decompressed.</p>}
+        </div>
       </div>
       {headerEntries(resTrailers).length > 0 && (
         <div className="section">
@@ -343,11 +355,11 @@ function BodyNotice({ s, side }) {
   const size = side === 'request' ? s.reqSize : s.resSize;
   if (!cut && !skipped) return null;
   return (
-    <div className="mute" style={{ padding: '6px 14px 0' }}>
-      {cut && <div>only the beginning is shown: all {fmtBytes(size)} were passed on, but max_body_bytes limits what is kept</div>}
+    <div className="body-notice">
+      {cut && <div>Only the beginning is shown: all {fmtBytes(size)} were passed on, but max_body_bytes limits what is kept.</div>}
       {skipped && (
         <div style={{ color: 'var(--c-4xx)' }}>
-          rules, scripts and breakpoints could not change this body: it is a live stream, larger than max_body_bytes, or broke off
+          Rules, scripts and breakpoints could not change this body: it is a live stream, larger than max_body_bytes, or broke off.
         </div>
       )}
     </div>
@@ -357,7 +369,7 @@ function BodyNotice({ s, side }) {
 function NoBody({ s, size, children }) {
   const missing = s.tags.includes('bodies-dropped')
     ? `This body (${fmtBytes(size)}) made room for newer ones, because max_retained_body_bytes limits what all sessions keep.`
-    : `body not saved with this session (${fmtBytes(size)} reported)`;
+    : `This body (${fmtBytes(size)}) was not saved with the session.`;
   return <span className="mute">{size ? missing : children}</span>;
 }
 
@@ -555,18 +567,21 @@ function JwtInspectorPanel({ i }) {
   );
 }
 
+/** What the codes of a gRPC call stand for, in their order. */
 const GRPC_STATUS = [
   'OK', 'CANCELLED', 'UNKNOWN', 'INVALID_ARGUMENT', 'DEADLINE_EXCEEDED', 'NOT_FOUND', 'ALREADY_EXISTS',
   'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'FAILED_PRECONDITION', 'ABORTED', 'OUT_OF_RANGE',
   'UNIMPLEMENTED', 'INTERNAL', 'UNAVAILABLE', 'DATA_LOSS', 'UNAUTHENTICATED',
 ];
 
+const grpcStatusName = status => `${GRPC_STATUS[status] || 'unknown code'} (${status})`;
+
 /** A call can fail with HTTP 200, so its own status is what counts. */
 function grpcResult({ status, statusMessage }) {
   if (status == null) return 'not reported';
   let message = statusMessage || '';
   try { message = decodeURIComponent(message); } catch { /* not percent-encoded */ }
-  return `${GRPC_STATUS[status] || 'unknown code'} (${status})${message && `: ${message}`}`;
+  return `${grpcStatusName(status)}${message && `: ${message}`}`;
 }
 
 window.grpcResult = grpcResult;
@@ -634,7 +649,7 @@ function InspectorTab({ s, raw }) {
               <div className="k">Messages</div>
               <div className="v">{i.reqCount} sent ↑ · {i.resCount} received ↓</div>
               <div className="k">Result</div>
-              <div className={'v' + (i.status && i.status !== '0' ? ' grpc-failed' : '')}>{grpcResult(i)}</div>
+              <div className={'v' + (i.status && i.status !== '0' ? ' failed' : '')}>{grpcResult(i)}</div>
             </div>
           </div>
         </div>
@@ -872,20 +887,6 @@ function DetailPanel({ session: s, onClose, onCopyAs, onReplay, onOpenInCompose 
   // Showing the secrets of one session is no permission to show those of the next.
   React.useEffect(() => { setTab('overview'); setRawView(false); }, [s?.id]);
 
-  if (!s) {
-    return (
-      <div className="detail-panel">
-        <div className="empty">
-          Select a session to inspect headers, body, timing, and decoded payloads.
-          <br /><br />
-          <span className="mute">
-            Keys: <span className="key">↑↓</span> navigate · <span className="key">{window.MOD}F</span> / <span className="key">{window.MOD}K</span> search
-          </span>
-        </div>
-      </div>
-    );
-  }
-
   const address = rawView
     ? { url: s.url, path: s.path, query: s.query }
     : { url: s.shownUrl, path: s.shownPath, query: s.shownQuery };
@@ -920,8 +921,8 @@ function DetailPanel({ session: s, onClose, onCopyAs, onReplay, onOpenInCompose 
           <span className="cell-method" data-m={s.method} style={{ fontSize: 12, padding: '3px 7px', border: '1px solid currentColor', borderRadius: 4 }}>
             {s.method}
           </span>
-          <span className="cell-status" data-c={statusTone(s)} title={s.grpcFailure && shownGrpcFailure(s, rawView)} style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
-            {s.paused ? 'PAUSED' : s.pending ? '···' : (s.status || '—')} {statusText(s) && <span className="dim">{statusText(s)}</span>}
+          <span className="cell-status" data-c={statusTone(s)} title={shownFailure(s.brokeOff || s.grpcFailure, rawView)} style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
+            {s.paused ? 'PAUSED' : s.pending ? '···' : (s.status || '—')} {s.brokeOff ? 'broke off' : statusText(s) && <span className="dim">{statusText(s)}</span>}
           </span>
           <span className="url" title={address.url}>
             <span className="scheme">{s.scheme}://</span>
@@ -997,7 +998,8 @@ function DetailPanel({ session: s, onClose, onCopyAs, onReplay, onOpenInCompose 
         </div>
       )}
 
-      <div className="detail-body">
+      {/* With the focus in here, the browser's own search finds text in it. */}
+      <div className="detail-body" tabIndex={0}>
         {tab === 'overview'  && <OverviewTab s={s} raw={rawView} />}
         {tab === 'headers'   && <HeadersTab s={s} raw={rawView} view={view} />}
         {tab === 'request'   && <RequestTab s={s} raw={rawView} view={view} />}
@@ -1013,3 +1015,4 @@ function DetailPanel({ session: s, onClose, onCopyAs, onReplay, onOpenInCompose 
 
 window.DetailPanel = DetailPanel;
 window.statusBucket = statusBucket;
+Object.assign(window, { downloadBytes, CodeBlock, grpcStatusName });

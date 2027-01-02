@@ -82,6 +82,21 @@ function headersFromEntries(entries) {
   return headers;
 }
 
+/** Headers as people edit them: one `Name: value` on each line. */
+const headersToText = headers => headerEntries(headers).map(([name, value]) => `${name}: ${value}`).join('\n');
+
+const HEADER_LINE = /^([!#$%&'*+.^_`|~\w-]+)\s*:\s*(.*)$/;
+
+/** Reads what `headersToText` wrote. Throws if a line is not a header. */
+function headersFromText(text) {
+  const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
+  return headersFromEntries(lines.map(line => {
+    const [, name, value] = HEADER_LINE.exec(line) || [];
+    if (!name) throw new Error(`Write each header as "Name: value", not "${line}"`);
+    return [name, value];
+  }));
+}
+
 function headerValues(headers, name) {
   return headerEntries(headers).filter(([key]) => key.toLowerCase() === name).map(([, value]) => value);
 }
@@ -143,6 +158,8 @@ Object.assign(window, {
   headerValues,
   decodeTextCapture,
   headersFromEntries,
+  headersToText,
+  headersFromText,
   isSensitiveKey,
   redactHeaders,
   redactBodyText,

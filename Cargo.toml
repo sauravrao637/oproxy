@@ -43,7 +43,7 @@ rcgen = "0.14.10"
 rustls = "0.23.46"
 rustls-platform-verifier = "0.7.0"
 tokio-rustls = "0.26.5"
-serde = { version = "1.0.230", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_yaml = "0.9.34+deprecated"
 tower = { version = "0.5.3", features = ["full"] }

@@ -6,18 +6,24 @@ use crate::middleware::{
 use crate::security::ADMIN_TOKEN_HEADER;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::sync::{broadcast, mpsc, oneshot};
+
+use exchanges::{Exchanges, Position};
 
 /// Bound on the in-flight session write queue. Generous enough that normal
 /// operation never blocks or drops; only pathological overload (writer task
 /// starved) hits the limit, where dropping a record is preferable to unbounded
 /// memory growth.
 const WRITE_QUEUE_CAPACITY: usize = 8192;
+
+/// How many changes a listener may be behind. One that misses some has to load the
+/// whole list again, which is slow while there is a lot of traffic.
+const CHANGE_QUEUE_CAPACITY: usize = 4096;
 
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| {
@@ -258,6 +264,40 @@ pub enum RequestFlowEvent {
     },
 }
 
+/// What a breakpoint did if somebody edited what it held.
+pub(crate) const EDITED: &str = "modified request and continued";
+
+impl RequestFlowEvent {
+    /// Marks the session in lists, so that nobody takes what a rule did for what the
+    /// client or the server sent. Other rules tag their sessions themselves.
+    pub(crate) fn tag(&self) -> Option<&'static str> {
+        use FlowRuleKind::{Breakpoint, Lua};
+        match self {
+            Self::TargetSelected { source, .. } => match source {
+                FlowTargetSource::MapRemote => Some("map-remote"),
+                FlowTargetSource::DnsOverride => Some("dns-override"),
+                _ => None,
+            },
+            Self::RuleApplied { rule_kind: Lua, .. }
+            | Self::ResponseModified { rule_kind: Lua, .. }
+            | Self::ShortCircuited {
+                reason: FlowShortCircuitReason::LuaAbort,
+                ..
+            } => Some("lua"),
+            Self::RuleApplied {
+                rule_kind: Breakpoint,
+                summary,
+                ..
+            } if summary == EDITED => Some("edited"),
+            Self::ResponseModified {
+                rule_kind: Breakpoint,
+                ..
+            } => Some("edited"),
+            _ => None,
+        }
+    }
+}
+
 impl SessionEvent {
     fn retained_body_size(&self) -> usize {
         match self {
@@ -387,6 +427,16 @@ impl Exchange {
         self.metrics.is_some()
     }
 
+    /// Adds to the flow, and to the tags if a rule changed something.
+    fn extend_flow(&mut self, events: Vec<RequestFlowEvent>) {
+        for event in events {
+            if let Some(tag) = event.tag() {
+                self.add_tag(tag);
+            }
+            self.flow.push(event);
+        }
+    }
+
     fn add_tag(&mut self, tag: &str) {
         if !self.tags.iter().any(|known| known == tag) {
             self.tags.push(tag.to_string());
@@ -509,7 +559,7 @@ enum WriteOp {
     },
     /// Replace the entire store with a pre-parsed map (used by load_from_file).
     LoadData {
-        map: IndexMap<String, Exchange>,
+        map: Exchanges,
         reply: oneshot::Sender<()>,
     },
     /// Drain all preceding ops; reply signals completion.
@@ -520,7 +570,7 @@ enum WriteOp {
 
 pub struct SessionManager {
     /// Shared with the writer task; only the writer task acquires write locks.
-    exchanges: Arc<RwLock<IndexMap<String, Exchange>>>,
+    exchanges: Arc<RwLock<Exchanges>>,
     change_tx: broadcast::Sender<SessionChange>,
     write_tx: mpsc::Sender<WriteOp>,
     dropped_writes: Arc<AtomicU64>,
@@ -533,8 +583,8 @@ impl SessionManager {
     }
 
     pub fn with_body_budget(max_sessions: usize, max_retained_body_bytes: usize) -> Self {
-        let (change_tx, _) = broadcast::channel(64);
-        let exchanges = Arc::new(RwLock::new(IndexMap::new()));
+        let (change_tx, _) = broadcast::channel(CHANGE_QUEUE_CAPACITY);
+        let exchanges = Arc::new(RwLock::default());
         let (write_tx, write_rx) = mpsc::channel(WRITE_QUEUE_CAPACITY);
 
         tokio::spawn(writer_task(
@@ -772,7 +822,7 @@ impl SessionManager {
 
     pub async fn load_from_file(&self, path: &Path) -> Result<(), std::io::Error> {
         let data = tokio::fs::read(path).await?;
-        let map: IndexMap<String, Exchange> = serde_json::from_slice(&data)
+        let map: Exchanges = serde_json::from_slice(&data)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -785,14 +835,19 @@ impl SessionManager {
 
     // ── Read operations (acquire read lock directly) ───────────────────────────
 
-    pub fn get_all_sessions(&self) -> Vec<Exchange> {
+    pub fn get_all_sessions(&self) -> Vec<Arc<Exchange>> {
         let exchanges = read_lock(&self.exchanges);
-        exchanges.values().cloned().collect()
+        exchanges.iter().map(|(_, ex)| ex.clone()).collect()
+    }
+
+    /// The ids of sessions that made room for newer ones after `since`.
+    pub fn dropped_since(&self, since: DateTime<Utc>) -> Vec<String> {
+        read_lock(&self.exchanges).dropped_since(since)
     }
 
     pub fn get_session(&self, id: &str) -> Option<Exchange> {
         let exchanges = read_lock(&self.exchanges);
-        exchanges.get(id).cloned()
+        exchanges.get(id).map(|exchange| Exchange::clone(exchange))
     }
 
     fn exchange_body_size(exchange: &Exchange) -> usize {
@@ -890,7 +945,8 @@ pub trait ExchangeRecorder: Send + Sync {
     async fn annotate(&self, id: &str, note: Option<String>, tags: Option<Vec<String>>) -> bool;
     async fn save_to_file(&self, path: &Path) -> Result<(), std::io::Error>;
     async fn load_from_file(&self, path: &Path) -> Result<(), std::io::Error>;
-    fn get_all_sessions(&self) -> Vec<Exchange>;
+    fn get_all_sessions(&self) -> Vec<Arc<Exchange>>;
+    fn dropped_since(&self, since: DateTime<Utc>) -> Vec<String>;
     fn get_session(&self, id: &str) -> Option<Exchange>;
 
     /// Look up a session whose request was already handed to the recorder.
@@ -1031,8 +1087,11 @@ impl ExchangeRecorder for SessionManager {
     async fn load_from_file(&self, path: &Path) -> Result<(), std::io::Error> {
         self.load_from_file(path).await
     }
-    fn get_all_sessions(&self) -> Vec<Exchange> {
+    fn get_all_sessions(&self) -> Vec<Arc<Exchange>> {
         self.get_all_sessions()
+    }
+    fn dropped_since(&self, since: DateTime<Utc>) -> Vec<String> {
+        self.dropped_since(since)
     }
     fn get_session(&self, id: &str) -> Option<Exchange> {
         self.get_session(id)
@@ -1045,7 +1104,7 @@ pub type SharedSessionManager = Arc<dyn ExchangeRecorder>;
 
 async fn writer_task(
     mut rx: mpsc::Receiver<WriteOp>,
-    exchanges: Arc<RwLock<IndexMap<String, Exchange>>>,
+    exchanges: Arc<RwLock<Exchanges>>,
     max_sessions: usize,
     max_retained_body_bytes: usize,
     change_tx: broadcast::Sender<SessionChange>,
@@ -1055,6 +1114,7 @@ async fn writer_task(
         max_sessions,
         max_retained_body_bytes,
         body_bytes: 0,
+        with_bodies: BTreeSet::new(),
     };
     while let Some(op) = rx.recv().await {
         process_write_op(op, &mut store, &change_tx);
@@ -1062,58 +1122,67 @@ async fn writer_task(
 }
 
 struct SessionStore<'a> {
-    exchanges: &'a RwLock<IndexMap<String, Exchange>>,
+    exchanges: &'a RwLock<Exchanges>,
     max_sessions: usize,
     max_retained_body_bytes: usize,
     body_bytes: usize,
-}
-
-/// A session that is about to change. Lists ask for what changed since they last did.
-fn changed<'a>(
-    exchanges: &'a mut IndexMap<String, Exchange>,
-    id: &str,
-) -> Option<&'a mut Exchange> {
-    let exchange = exchanges.get_mut(id)?;
-    exchange.updated_at = Some(Utc::now());
-    Some(exchange)
+    /// Which exchanges may hold bodies. The budget would otherwise walk past all the
+    /// emptied ones on every request.
+    with_bodies: BTreeSet<Position>,
 }
 
 impl SessionStore<'_> {
+    /// A session that is about to change. Lists ask for what changed since they last did.
+    fn changed<'a>(&mut self, exchanges: &'a mut Exchanges, id: &str) -> Option<&'a mut Exchange> {
+        let position = exchanges.position(id)?;
+        self.with_bodies.insert(position);
+        let exchange = exchanges.at_mut(position)?;
+        exchange.updated_at = Some(Utc::now());
+        Some(exchange)
+    }
+
+    fn insert(&mut self, exchanges: &mut Exchanges, exchange: Exchange) {
+        self.evict_session_if_full(exchanges, &exchange.id);
+        self.body_bytes += SessionManager::exchange_body_size(&exchange);
+        let (position, replaced) = exchanges.insert(Arc::new(exchange));
+        self.with_bodies.insert(position);
+        if let Some(replaced) = replaced {
+            self.body_bytes -= SessionManager::exchange_body_size(&replaced);
+        }
+    }
+
     fn record_request(&mut self, id: String, request: Box<RequestContext>, source: SessionSource) {
         let mut exchanges = write_lock(self.exchanges);
-        self.evict_session_if_full(&mut exchanges, &id);
-        self.body_bytes += request.body.len();
         let flow = request.flow.clone();
         let tags = request.tags.clone();
-        exchanges.insert(
-            id.clone(),
-            Exchange {
-                id,
-                timestamp: request.received_at.unwrap_or_else(Utc::now),
-                updated_at: None,
-                connection_id: request.connection_id.clone(),
-                stream_id: request.stream_id,
-                downstream_protocol: request.downstream_protocol.clone(),
-                protocol_context: request.protocol_context.clone(),
-                request: *request,
-                response: None,
-                metrics: None,
-                source,
-                ws_frames: Vec::new(),
-                events: Vec::new(),
-                flow,
-                note: None,
-                tags,
-                inspector_data: None,
-                paused_at: None,
-            },
-        );
+        let mut exchange = Exchange {
+            id,
+            timestamp: request.received_at.unwrap_or_else(Utc::now),
+            updated_at: None,
+            connection_id: request.connection_id.clone(),
+            stream_id: request.stream_id,
+            downstream_protocol: request.downstream_protocol.clone(),
+            protocol_context: request.protocol_context.clone(),
+            request: *request,
+            response: None,
+            metrics: None,
+            source,
+            ws_frames: Vec::new(),
+            events: Vec::new(),
+            flow: Vec::new(),
+            note: None,
+            tags,
+            inspector_data: None,
+            paused_at: None,
+        };
+        exchange.extend_flow(flow);
+        self.insert(&mut exchanges, exchange);
         self.enforce_body_budget(&mut exchanges);
     }
 
     fn begin_response(&mut self, id: &str, response: ResponseContext) {
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = changed(&mut exchanges, id)
+        if let Some(exchange) = self.changed(&mut exchanges, id)
             && exchange.response.is_none()
         {
             exchange.response = Some(ResponseContext {
@@ -1125,7 +1194,7 @@ impl SessionStore<'_> {
 
     fn append_response_body(&mut self, id: &str, chunk: &[u8]) {
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = changed(&mut exchanges, id)
+        if let Some(exchange) = self.changed(&mut exchanges, id)
             && !exchange.is_finished()
             // The rest of a body would look like all of it.
             && !exchange.tags.iter().any(|tag| tag == BODIES_DROPPED)
@@ -1147,7 +1216,7 @@ impl SessionStore<'_> {
         mut metrics: InspectionMetrics,
     ) {
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = changed(&mut exchanges, id) {
+        if let Some(exchange) = self.changed(&mut exchanges, id) {
             if exchange.is_finished() {
                 return;
             }
@@ -1157,7 +1226,7 @@ impl SessionStore<'_> {
             for tag in std::mem::take(&mut response.tags) {
                 exchange.add_tag(&tag);
             }
-            exchange.flow.extend(response.flow.clone());
+            exchange.extend_flow(response.flow.clone());
             if let Some(size) = exchange.request.full_size {
                 metrics.request_size_bytes = size;
             }
@@ -1189,7 +1258,7 @@ impl SessionStore<'_> {
             + frame.payload_hex.as_ref().map_or(0, String::len))
         .saturating_mul(2);
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = changed(&mut exchanges, id) {
+        if let Some(exchange) = self.changed(&mut exchanges, id) {
             exchange.events.push(SessionEvent::WsFrame {
                 frame: frame.clone(),
             });
@@ -1199,9 +1268,10 @@ impl SessionStore<'_> {
         self.enforce_body_budget(&mut exchanges);
     }
 
-    fn with_grpc(&self, id: &str, update: impl FnOnce(&mut GrpcInfo)) -> bool {
+    fn with_grpc(&mut self, id: &str, update: impl FnOnce(&mut GrpcInfo)) -> bool {
         let mut exchanges = write_lock(self.exchanges);
-        let grpc = changed(&mut exchanges, id)
+        let grpc = self
+            .changed(&mut exchanges, id)
             .and_then(|exchange| exchange.inspector_data.as_mut()?.grpc.as_mut());
         grpc.map(update).is_some()
     }
@@ -1215,7 +1285,7 @@ impl SessionStore<'_> {
 
     fn record_request_body(&mut self, id: &str, body: bytes::Bytes, size: usize) {
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = changed(&mut exchanges, id) {
+        if let Some(exchange) = self.changed(&mut exchanges, id) {
             self.body_bytes += body.len();
             self.body_bytes -= exchange.request.body.len();
             if let Some(metrics) = &mut exchange.metrics {
@@ -1235,7 +1305,7 @@ impl SessionStore<'_> {
 
     fn record_arrived_size(&mut self, id: &str, size: usize, is_cut: bool) {
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = changed(&mut exchanges, id)
+        if let Some(exchange) = self.changed(&mut exchanges, id)
             && let Some(metrics) = &mut exchange.metrics
         {
             metrics.response_size_bytes = size;
@@ -1246,7 +1316,7 @@ impl SessionStore<'_> {
     }
 
     fn record_changed_request(&mut self, id: &str, request: RequestContext) {
-        if let Some(exchange) = changed(&mut write_lock(self.exchanges), id) {
+        if let Some(exchange) = self.changed(&mut write_lock(self.exchanges), id) {
             exchange.request.method = request.method;
             exchange.request.uri = request.uri;
             exchange.request.host = request.host;
@@ -1259,16 +1329,16 @@ impl SessionStore<'_> {
     fn append_event(&mut self, id: &str, event: SessionEvent) {
         let added = event.retained_body_size();
         let mut exchanges = write_lock(self.exchanges);
-        if let Some(exchange) = changed(&mut exchanges, id) {
+        if let Some(exchange) = self.changed(&mut exchanges, id) {
             exchange.events.push(event);
             self.body_bytes += added;
         }
         self.enforce_body_budget(&mut exchanges);
     }
 
-    fn annotate(&self, id: &str, note: Option<String>, tags: Option<Vec<String>>) -> bool {
+    fn annotate(&mut self, id: &str, note: Option<String>, tags: Option<Vec<String>>) -> bool {
         let mut exchanges = write_lock(self.exchanges);
-        let Some(exchange) = changed(&mut exchanges, id) else {
+        let Some(exchange) = self.changed(&mut exchanges, id) else {
             return false;
         };
         if let Some(note) = note {
@@ -1288,61 +1358,62 @@ impl SessionStore<'_> {
     fn import(&mut self, new_exchanges: Vec<Exchange>) {
         let mut exchanges = write_lock(self.exchanges);
         for exchange in new_exchanges {
-            self.evict_session_if_full(&mut exchanges, &exchange.id);
-            self.body_bytes += SessionManager::exchange_body_size(&exchange);
-            exchanges.insert(exchange.id.clone(), exchange);
+            self.insert(&mut exchanges, exchange);
         }
         self.enforce_body_budget(&mut exchanges);
     }
 
     fn clear(&mut self) {
-        write_lock(self.exchanges).clear();
-        self.body_bytes = 0;
+        self.replace(Exchanges::default());
     }
 
-    fn update_inspector_data(&self, id: &str, data: InspectorData) {
-        if let Some(exchange) = changed(&mut write_lock(self.exchanges), id) {
+    fn update_inspector_data(&mut self, id: &str, data: InspectorData) {
+        if let Some(exchange) = self.changed(&mut write_lock(self.exchanges), id) {
             exchange.inspector_data = Some(data);
         }
     }
 
-    fn set_paused(&self, id: &str, paused: bool) {
-        if let Some(exchange) = changed(&mut write_lock(self.exchanges), id) {
+    fn set_paused(&mut self, id: &str, paused: bool) {
+        if let Some(exchange) = self.changed(&mut write_lock(self.exchanges), id) {
             exchange.paused_at = paused.then(Utc::now);
         }
     }
 
-    fn replace(&mut self, map: IndexMap<String, Exchange>) {
-        self.body_bytes = map.values().map(SessionManager::exchange_body_size).sum();
+    fn replace(&mut self, map: Exchanges) {
+        let sizes = map
+            .iter()
+            .map(|(_, ex)| SessionManager::exchange_body_size(ex));
+        self.body_bytes = sizes.sum();
+        self.with_bodies = map.iter().map(|(position, _)| position).collect();
         let mut exchanges = write_lock(self.exchanges);
         *exchanges = map;
         self.enforce_body_budget(&mut exchanges);
     }
 
-    fn evict_session_if_full(
-        &mut self,
-        exchanges: &mut IndexMap<String, Exchange>,
-        incoming_id: &str,
-    ) {
+    fn evict_session_if_full(&mut self, exchanges: &mut Exchanges, incoming_id: &str) {
         if exchanges.len() >= self.max_sessions
-            && !exchanges.contains_key(incoming_id)
-            && let Some((_, evicted)) = exchanges.shift_remove_index(0)
+            && exchanges.position(incoming_id).is_none()
+            && let Some((position, evicted)) = exchanges.pop_oldest()
         {
+            self.with_bodies.remove(&position);
             self.body_bytes = self
                 .body_bytes
                 .saturating_sub(SessionManager::exchange_body_size(&evicted));
         }
     }
 
-    fn enforce_body_budget(&mut self, exchanges: &mut IndexMap<String, Exchange>) {
-        if self.max_retained_body_bytes != usize::MAX
-            && self.body_bytes > self.max_retained_body_bytes
+    /// Drops the oldest bodies until the rest fits the budget.
+    fn enforce_body_budget(&mut self, exchanges: &mut Exchanges) {
+        while self.body_bytes > self.max_retained_body_bytes
+            && let Some(position) = self.with_bodies.pop_first()
         {
-            enforce_budget(
-                exchanges,
-                self.max_retained_body_bytes,
-                &mut self.body_bytes,
-            );
+            if let Some(exchange) = exchanges.at_mut(position) {
+                let freed = SessionManager::exchange_body_size(exchange);
+                if freed > 0 {
+                    SessionManager::drop_exchange_bodies(exchange);
+                    self.body_bytes = self.body_bytes.saturating_sub(freed);
+                }
+            }
         }
     }
 }
@@ -1491,26 +1562,6 @@ fn publish_change(
     let _ = change_tx.send(SessionChange { session_id, kind });
 }
 
-/// Evict body content from the oldest exchanges until the budget is satisfied.
-/// Called with the write lock already held by the writer task.
-fn enforce_budget(
-    store: &mut IndexMap<String, Exchange>,
-    max_retained_body_bytes: usize,
-    body_bytes: &mut usize,
-) {
-    for ex in store.values_mut() {
-        if *body_bytes <= max_retained_body_bytes {
-            break;
-        }
-        let freed = SessionManager::exchange_body_size(ex);
-        if freed == 0 {
-            continue;
-        }
-        SessionManager::drop_exchange_bodies(ex);
-        *body_bytes = body_bytes.saturating_sub(freed);
-    }
-}
-
 impl Exchange {
     /// WebSockets open with a GET, and are shown as one.
     pub fn shown_method(&self) -> &str {
@@ -1618,6 +1669,7 @@ fn media_label(content_type: &str) -> String {
 }
 
 // ── Search ────────────────────────────────────────────────────────────────────
+mod exchanges;
 pub mod search;
 pub use search::Search;
 
@@ -1936,10 +1988,156 @@ mod tests {
         sm.flush().await;
         let all = sm.get_all_sessions();
         assert_eq!(all.len(), cap, "must not grow past cap");
+        let ids: Vec<_> = all.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["id-1", "id-2", "id-3", "id-4", "id-new"]);
+        assert!(sm.get_session("id-0").is_none());
+    }
+
+    /// Without a tag, what a rule did looks like what the client or the server sent.
+    #[tokio::test]
+    async fn rules_that_changed_something_are_in_the_tags() {
+        let target = |source| RequestFlowEvent::TargetSelected {
+            source,
+            target: "http://b.test".into(),
+            rule_id: None,
+            rule_name: None,
+        };
+        let applied = |rule_kind, summary: &str| RequestFlowEvent::RuleApplied {
+            rule_kind,
+            rule_id: "1".into(),
+            rule_name: "a".into(),
+            summary: summary.into(),
+        };
+        let modified = |rule_kind| RequestFlowEvent::ResponseModified {
+            rule_kind,
+            rule_id: "1".into(),
+            rule_name: "a".into(),
+            summary: "changed".into(),
+        };
+        let aborted = RequestFlowEvent::ShortCircuited {
+            reason: FlowShortCircuitReason::LuaAbort,
+            status: 418,
+            rule_id: None,
+            rule_name: None,
+        };
+        for (events, tags) in [
+            (
+                vec![target(FlowTargetSource::MapRemote)],
+                vec!["map-remote"],
+            ),
+            (
+                vec![target(FlowTargetSource::DnsOverride)],
+                vec!["dns-override"],
+            ),
+            (vec![applied(FlowRuleKind::Lua, "ran")], vec!["lua"]),
+            (vec![modified(FlowRuleKind::Lua), aborted], vec!["lua"]),
+            (
+                vec![applied(FlowRuleKind::Breakpoint, EDITED)],
+                vec!["edited"],
+            ),
+            (vec![modified(FlowRuleKind::Breakpoint)], vec!["edited"]),
+            (
+                vec![
+                    applied(FlowRuleKind::Breakpoint, "continued request"),
+                    target(FlowTargetSource::OriginalHost),
+                ],
+                vec![],
+            ),
+        ] {
+            let sm = SessionManager::new(10);
+            let mut request = req("/");
+            request.flow = events.clone();
+            sm.record_request("asked".into(), request);
+            sm.record_request("answered".into(), req("/"));
+            let reply = ResponseContext {
+                flow: events.clone(),
+                ..res("/", 200)
+            };
+            sm.record_response("answered".into(), reply, InspectionMetrics::default());
+            sm.flush().await;
+            for id in ["asked", "answered"] {
+                let session = sm.get_session(id).unwrap();
+                assert_eq!(session.tags, tags, "{id}: {events:?}");
+                assert!(session.flow.ends_with(&events), "{id}: {events:?}");
+            }
+        }
+    }
+
+    /// Every request would otherwise wait longer once the list is full.
+    #[tokio::test]
+    async fn recording_is_as_fast_with_a_full_list() {
+        const CAP: usize = 20_000;
+        const BATCH: usize = 1_000;
+        // Everything is over the budget, so that the emptied ones must be skipped as well.
+        let sm = SessionManager::with_body_budget(CAP, 1);
+        let record = async |from: usize| {
+            let started = std::time::Instant::now();
+            for i in from..from + BATCH {
+                sm.record_request(i.to_string(), req("/"));
+            }
+            sm.flush().await;
+            started.elapsed()
+        };
+        let mut batches = Vec::new();
+        for from in (0..CAP + 5 * BATCH).step_by(BATCH) {
+            batches.push(record(from).await);
+        }
+
+        let (filling, full) = batches.split_at(CAP / BATCH);
+        let (empty, full) = (filling[..5].iter().min(), full.iter().min());
         assert!(
-            all.iter().any(|e| e.id == "id-new"),
-            "new session must be present"
+            full.unwrap() < &(*empty.unwrap() * 5),
+            "{empty:?} at first, {full:?} when full"
         );
+    }
+
+    /// Copying the whole list holds up everything that is being recorded.
+    #[tokio::test]
+    async fn readers_share_sessions_and_keep_what_they_read() {
+        let sm = SessionManager::new(10);
+        sm.record_request("id".to_string(), req("/a"));
+        sm.flush().await;
+        let (first, second) = (sm.get_all_sessions(), sm.get_all_sessions());
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+
+        assert!(sm.annotate("id", Some("later".into()), None).await);
+
+        assert_eq!(first[0].note, None);
+        assert_eq!(sm.get_all_sessions()[0].note.as_deref(), Some("later"));
+    }
+
+    #[tokio::test]
+    async fn the_body_budget_follows_evictions_replacements_and_late_bodies() {
+        let sm = SessionManager::with_body_budget(3, 10);
+        let record = |id: &str, body: &'static [u8]| {
+            let body = bytes::Bytes::from_static(body);
+            sm.record_request(id.to_string(), RequestContext { body, ..req("/") });
+        };
+        let kept = async || {
+            sm.flush().await;
+            let all = sm.get_all_sessions();
+            let size = |e: &Arc<Exchange>| (e.id.clone(), e.request.body.len());
+            all.iter().map(size).collect::<Vec<_>>()
+        };
+        for id in ["a", "b", "c", "d"] {
+            record(id, b"1234");
+        }
+        let expect = |sizes: [(&str, usize); 3]| sizes.map(|(id, n)| (id.to_string(), n));
+        assert_eq!(kept().await, expect([("b", 0), ("c", 4), ("d", 4)]));
+
+        // One that was emptied gets a body again, and is then the oldest with one.
+        sm.record_request_body("b", bytes::Bytes::from_static(b"12"), 2);
+        assert_eq!(kept().await, expect([("b", 2), ("c", 4), ("d", 4)]));
+        sm.record_request_body("d", bytes::Bytes::from_static(b"12345"), 5);
+        assert_eq!(kept().await, expect([("b", 0), ("c", 4), ("d", 5)]));
+
+        // Replacing one frees what it held.
+        record("c", b"12345");
+        assert_eq!(kept().await, expect([("b", 0), ("c", 5), ("d", 5)]));
+        record("e", b"");
+        record("f", b"");
+        record("g", b"1234567890");
+        assert_eq!(kept().await, expect([("e", 0), ("f", 0), ("g", 10)]));
     }
 
     #[tokio::test]

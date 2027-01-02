@@ -1,7 +1,7 @@
 //! WebSockets through the proxy: rules, relaying, and what sessions keep of them.
 
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -351,10 +351,10 @@ async fn run_ws_mock_script(
         );
         let is_close = msg.is_close();
         if client.send(msg).await.is_err() || is_close {
-            return;
+            break;
         }
     }
-    let _ = client.close(None).await;
+    end(client).await;
 }
 
 fn ws_action_to_message(action: &WsFrameAction) -> Message {
@@ -444,15 +444,20 @@ async fn relay_ws(
             }
         }
     }
-    end(client).await;
-    end(upstream).await;
+    tokio::join!(end(client), end(upstream));
 }
 
-/// Closes a WebSocket, or answers its peer, which may have closed it first.
+/// How long a peer may take to answer that a WebSocket closes.
+const GOODBYE: Duration = Duration::from_secs(2);
+
+/// Closes a WebSocket, or answers its peer, which may have closed it first. Peers report
+/// a failure if the connection ends before they could answer.
 async fn end<S: AsyncRead + AsyncWrite + Unpin>(mut socket: WebSocketStream<S>) {
     if socket.close(None).await.is_err() {
         let _ = socket.flush().await;
     }
+    let answer = async { while let Some(Ok(_)) = socket.next().await {} };
+    let _ = tokio::time::timeout(GOODBYE, answer).await;
 }
 
 async fn maybe_pause_frame(

@@ -6,10 +6,11 @@
   <title>oproxy — Client Setup</title>
   <style>
     :root {
-      --bg: #0f1117; --surface: #1a1d27; --surface2: #22263a; --surface3: #1e2235;
-      --border: #2e3347; --text: #e2e8f0; --muted: #8892a4; --faint: #4b5568;
-      --accent: #6366f1; --success: #10b981; --warn: #f59e0b; --danger: #ef4444;
-      --radius: 10px; --font: 'Inter', system-ui, sans-serif; --mono: 'JetBrains Mono', 'Fira Code', monospace;
+      color-scheme: dark;
+      --bg: oklch(0.165 0.008 250); --surface: oklch(0.205 0.008 250); --surface2: oklch(0.235 0.008 250); --surface3: oklch(0.275 0.008 250);
+      --border: oklch(0.295 0.008 250); --text: oklch(0.86 0.005 250); --muted: oklch(0.72 0.008 250); --faint: oklch(0.65 0.008 250);
+      --accent: oklch(0.78 0.13 215); --success: oklch(0.78 0.15 148); --warn: oklch(0.82 0.15 78); --string: oklch(0.82 0.14 78); --keyword: oklch(0.78 0.16 305);
+      --radius: 8px; --font: Geist, ui-sans-serif, system-ui, -apple-system, sans-serif; --mono: 'JetBrains Mono', ui-monospace, Menlo, monospace;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: var(--bg); color: var(--text); font-family: var(--font);
@@ -18,8 +19,6 @@
 
     header { text-align: center; padding-bottom: 28px; border-bottom: 1px solid var(--border); margin-bottom: 24px; }
     .logo { display: inline-flex; align-items: center; gap: 10px; margin-bottom: 10px; }
-    .logo-mark { width: 32px; height: 32px; border-radius: 8px; background: var(--accent);
-      display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 16px; color: #fff; }
     header h1 { font-size: 20px; font-weight: 700; color: var(--text); }
     header p { color: var(--muted); margin-top: 6px; font-size: 13px; }
 
@@ -28,7 +27,7 @@
     .step-header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
     .step-num { display: inline-flex; align-items: center; justify-content: center;
       width: 26px; height: 26px; border-radius: 50%; background: var(--accent);
-      color: #fff; font-size: 12px; font-weight: 700; flex-shrink: 0; }
+      color: var(--bg); font-size: 12px; font-weight: 700; flex-shrink: 0; }
     .step-title { font-weight: 600; font-size: 14.5px; }
     .step-sub { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: 6px; }
 
@@ -38,12 +37,12 @@
     .addr-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 6px; }
     .addr-value { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--text); word-break: break-all; }
     .addr-sub { font-size: 11px; color: var(--faint); margin-top: 4px; }
-    .addr-card.primary { border-color: rgba(99,102,241,0.4); }
+    .addr-card.primary { border-color: oklch(0.78 0.13 215 / 0.4); }
     .badge { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 4px;
       font-size: 10px; font-weight: 600; letter-spacing: 0.03em; }
-    .badge-on  { background: rgba(16,185,129,0.12); color: var(--success); border: 1px solid rgba(16,185,129,0.3); }
-    .badge-off { background: rgba(75,85,104,0.2); color: var(--faint); border: 1px solid var(--border); }
-    .badge-warn { background: rgba(245,158,11,0.12); color: var(--warn); border: 1px solid rgba(245,158,11,0.3); }
+    .badge-on  { background: oklch(0.78 0.15 148 / 0.12); color: var(--success); border: 1px solid oklch(0.78 0.15 148 / 0.3); }
+    .badge-off { background: var(--surface3); color: var(--faint); border: 1px solid var(--border); }
+    .badge-warn { background: oklch(0.82 0.15 78 / 0.12); color: var(--warn); border: 1px solid oklch(0.82 0.15 78 / 0.3); }
 
     .config-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
     .pill { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 20px;
@@ -54,11 +53,11 @@
     .dot-warn { background: var(--warn); }
 
     /* ── Notes ── */
-    .note { background: rgba(99,102,241,0.07); border: 1px solid rgba(99,102,241,0.2);
+    .note { background: oklch(0.78 0.13 215 / 0.07); border: 1px solid oklch(0.78 0.13 215 / 0.2);
       border-radius: 8px; padding: 10px 14px; font-size: 12.5px; color: var(--muted); margin-top: 10px; line-height: 1.6; }
-    .warn-note { background: rgba(245,158,11,0.07); border: 1px solid rgba(245,158,11,0.25);
+    .warn-note { background: oklch(0.82 0.15 78 / 0.07); border: 1px solid oklch(0.82 0.15 78 / 0.25);
       border-radius: 8px; padding: 10px 14px; font-size: 12.5px; color: var(--muted); margin-top: 10px; line-height: 1.6; }
-    .info-note { background: rgba(99,102,241,0.05); border: 1px solid var(--border);
+    .info-note { background: oklch(0.78 0.13 215 / 0.05); border: 1px solid var(--border);
       border-radius: 8px; padding: 10px 14px; font-size: 12.5px; color: var(--muted); margin-top: 10px; line-height: 1.6; }
 
     /* ── URL box ── */
@@ -69,7 +68,7 @@
       color: var(--muted); font-size: 11px; cursor: pointer; padding: 4px 10px; white-space: nowrap; font-family: var(--font); }
     .copy-btn:hover { color: var(--text); border-color: var(--accent); }
     .ca-btn { display: block; width: 100%; padding: 11px; background: var(--accent);
-      color: #fff; border: none; border-radius: 8px; font-size: 13.5px; font-weight: 600;
+      color: var(--bg); border: none; border-radius: 8px; font-size: 13.5px; font-weight: 600;
       cursor: pointer; text-align: center; text-decoration: none; margin-top: 12px; transition: opacity 0.15s; }
     .ca-btn:hover { opacity: 0.85; }
 
@@ -77,7 +76,7 @@
     .tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
     .tab { padding: 6px 14px; border-radius: 20px; border: 1px solid var(--border);
       background: transparent; color: var(--muted); font-size: 12.5px; cursor: pointer; transition: all 0.15s; }
-    .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    .tab.active { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
     .platform { display: none; }
     .platform.active { display: block; }
 
@@ -89,11 +88,10 @@
       font-family: var(--mono); font-size: 12px; color: var(--warn); }
     pre { background: var(--surface2); border: 1px solid var(--border); border-radius: 8px;
       padding: 12px 14px; margin: 8px 0; overflow-x: auto; }
-    pre code { background: transparent; padding: 0; color: #a5b4fc; font-size: 12px; line-height: 1.7; }
+    pre code { background: transparent; padding: 0; color: var(--text); font-size: 12px; line-height: 1.7; }
     pre .cm { color: var(--faint); }
-    pre .kw { color: #f472b6; }
-    pre .str { color: #86efac; }
-    pre .var { color: var(--warn); }
+    pre .kw { color: var(--keyword); }
+    pre .str { color: var(--string); }
     strong { color: var(--text); }
     .loader { text-align: center; padding: 16px; color: var(--muted); font-size: 13px; }
 
@@ -105,11 +103,10 @@
 <div class="container">
   <header>
     <div class="logo">
-      <div class="logo-mark">o</div>
+      <img src="/icons/icon.svg" alt="" width="32" height="32">
       <h1>oproxy — Client Setup Guide</h1>
     </div>
-    <p>Point any device or tool at oproxy to capture and inspect its traffic</p>
-    <p style="margin-top:8px;color:var(--muted);font-size:12.5px">Mobile Device Setup</p>
+    <p>Point any phone, computer or tool at oproxy to capture and inspect its traffic</p>
   </header>
 
   <!-- Step 1: Proxy address -->
@@ -152,7 +149,7 @@
         🔒 MITM interception is <strong>enabled</strong> — HTTPS traffic is decrypted and inspected. Install the CA certificate (Step 2) on each client to avoid TLS errors.
       </div>
       <div id="mitm-off-note" class="info-note" style="display:none">
-        ℹ️ MITM is <strong>disabled</strong> — HTTPS connections are tunnelled opaquely (CONNECT). Only HTTP traffic is inspected. Enable MITM in settings to decrypt HTTPS.
+        ℹ️ MITM is <strong>disabled</strong> — HTTPS connections are tunnelled opaquely (CONNECT). Only HTTP traffic is inspected. Start oproxy with <code>OPROXY_MITM_ENABLED=true</code> to decrypt HTTPS.
       </div>
     </div>
   </div>

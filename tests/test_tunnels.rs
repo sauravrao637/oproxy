@@ -160,7 +160,10 @@ async fn access_rules_apply_to_every_tunnel() {
         for via in [Via::Connect, Via::Socks5] {
             let stream = proxy.tunnel(via, port).await.unwrap();
             assert_eq!(converse(stream, b"\x01raw").await, "\x01raw", "{via:?}");
-            assert_eq!(proxy.session().await["response"]["status"], 200);
+            let session = proxy.session().await;
+            assert_eq!(session["response"]["status"], 200);
+            // As for requests to the server, which would look like another one otherwise.
+            assert_eq!(session["request"]["host"], format!("127.0.0.1:{port}"));
             proxy.forget().await;
         }
         proxy.block("127.0.0.1").await;
@@ -356,6 +359,26 @@ async fn both_sides_of_a_websocket_see_it_close() {
     socket.send("close, please".into()).await.unwrap();
     assert_eq!(socket.next().await.unwrap().unwrap(), close(4002));
     assert_eq!(answer.recv().await.unwrap().unwrap().unwrap(), close(4002));
+}
+
+#[tokio::test]
+async fn mocked_websockets_end_with_a_goodbye() {
+    let proxy = Proxy::start(true).await;
+    let mock = json!({
+        "name": "script", "enabled": true, "location": {"host": "127.0.0.1"}, "responses": [],
+        "behavior": {"type": "web_socket_script", "frames": [{"opcode": 1, "payload": "hi"}]},
+    });
+    proxy.admin(Method::POST, "/admin/mock/rules", mock).await;
+    let (_closed, port) = application::closed_port();
+    let stream = proxy.tunnel(Via::Connect, port).await.unwrap();
+    let url = format!("ws://127.0.0.1:{port}/");
+    let (mut socket, _) = tokio_tungstenite::client_async(&url, stream).await.unwrap();
+    assert_eq!(socket.next().await.unwrap().unwrap(), "hi".into());
+    assert!(socket.next().await.unwrap().unwrap().is_close());
+    // Slower than oproxy, as clients on other machines are.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let answer = socket.next().await;
+    assert!(answer.is_none(), "{answer:?}");
 }
 
 /// Larger than the WebSocket library takes by default.

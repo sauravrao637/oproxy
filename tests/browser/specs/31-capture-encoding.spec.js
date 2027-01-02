@@ -26,12 +26,12 @@ test.describe('Encoded response captures', () => {
       expect(json.response.body).toBe(encoded);
       expect(json.response.headers).toEqual(session.response.headers);
       await page.goto('/');
-      await expect(page.locator('tbody .tag-badge.cut')).toHaveAttribute('title', /at most the beginning/);
+      await expect(page.locator('tbody .tag-badge.response-cut')).toHaveAttribute('title', /at most the beginning/);
       await page.locator('tbody tr').first().click();
       await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
       const panel = page.locator('.detail-panel');
       await expect(panel).toContainText('Encoded capture withheld');
-      await expect(panel).toContainText('only the beginning is shown');
+      await expect(panel).toContainText('Only the beginning is shown');
       await expect(panel).not.toContainText(encoded);
       await expect(panel).not.toContainText('private-capture-secret');
       await expect(panel.locator('.code')).toHaveCount(0);

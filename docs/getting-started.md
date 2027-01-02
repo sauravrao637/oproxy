@@ -62,6 +62,8 @@ Use it with curl:
 curl --cacert oproxy-ca.crt -x http://127.0.0.1:8080 https://example.com
 ```
 
+On Windows, `curl.exe` also needs `--ssl-revoke-best-effort`. [Why](troubleshooting.md)
+
 For browsers, configure a manual HTTP and HTTPS proxy at `127.0.0.1:8080`, then import the CA from `/admin/ca` into the browser or OS trust store.
 
 ## Find Sessions
@@ -77,6 +79,19 @@ trailers, bodies, tags or messages. These look in one place only:
 | `tag:mock` | tags that contain `mock`; also protocols and what the inspectors found, such as `tag:jwt` |
 
 With `.*` beside the box turned on, it takes one regular expression instead.
+
+Badges beside the path show what happened to a request. Each is a tag, so you can search for it:
+
+| Tag | Meaning |
+| --- | --- |
+| `rewrite`, `lua`, `edited` | changed by a rule, by a script, or by hand at a breakpoint |
+| `map-remote`, `dns-override` | sent to another server or address |
+| `mock`, `map-local`, `access-blocked` | answered by oproxy |
+| `mitm`, `socks5` | read from a decrypted connection, or came through the SOCKS5 port |
+| `replay` | sent by you, again |
+| `request-cut`, `response-cut`, `bodies-dropped` | oproxy kept only a part of a body, or none |
+
+A status such as `200 ✕` means that the reply began well and then broke off.
 
 ## Export and Share
 

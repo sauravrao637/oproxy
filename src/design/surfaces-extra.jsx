@@ -1,5 +1,5 @@
 import React from 'react';
-const { Icon, inOrder, onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64, plural, protoShort } = window;
+const { Icon, inOrder, onSessionChanges, callApi, useRefresh, useServer, useRules, readNow, mayReplace, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, oneAtATime, ask, formDialog, confirmAction, nonEmpty, MockModal, EMPTY_MOCK_LOC, mockType, textFromBase64, plural, protoShort } = window;
 /* Additional surfaces: Mock / Lua / Webhooks / Settings / DNS / Capture / Shortcuts modal */
 
 function mockSummary(rule) {
@@ -12,47 +12,23 @@ function mockSummary(rule) {
 }
 
 // ─── Mock Server ───────────────────────────────────────────────────────
-const INITIAL_MOCK_RULES = [];
 const MOCK_COLUMNS = { gridTemplateColumns: '36px minmax(120px, 2fr) 80px minmax(70px, 2fr) minmax(90px, 1fr) 70px 120px' };
 
 function MockSurface({ createFrom }) {
-  const [rules, setRules] = React.useState(INITIAL_MOCK_RULES);
+  const { rules, reload, change, save, remove } = useRules('/admin/mock/rules');
   const [expanded, setExpanded] = React.useState(null);
   const [mockEdit, setMockEdit] = React.useState(undefined); // undefined=closed, null=new, obj=editing
-  const load = React.useMemo(() => inOrder(() => fetchJson('/admin/mock/rules', []), setRules), []);
-  React.useEffect(() => {
-    load();
-    // Requests count as calls.
-    return onSessionChanges(load);
-  }, [load]);
+  // Requests count as calls.
+  React.useEffect(() => onSessionChanges(reload), [reload]);
   // Pre-fill from create-from-session action
   React.useEffect(() => { if (createFrom) setMockEdit(createFrom); }, [createFrom]);
-  const toggle = async (id) => {
-    const rule = rules.find(r => r.id === id);
-    if (!rule) return;
-    await sendJson(`/admin/mock/rules/${encodeURIComponent(id)}`, 'PUT', { ...rule, enabled: !rule.enabled }).catch(e => notifyError(e.message || e));
-    await load();
-  };
   const saveMock = async (changes) => {
-    const id = mockEdit?.id;
     const name = changes.name || mockEdit?.name || `Mock ${changes.location.path || '*'}`;
-    await sendJson(id ? `/admin/mock/rules/${encodeURIComponent(id)}` : '/admin/mock/rules', id ? 'PUT' : 'POST', {
-      enabled: mockEdit?.enabled ?? true,
-      ...changes,
-      id: id || '',
-      name,
-    });
-    setMockEdit(undefined);
-    await load();
-  };
-  const deleteMock = async (rule) => {
-    if (!await confirmAction('Delete this mock rule?', 'Delete', 'danger')) return;
-    await sendJson(`/admin/mock/rules/${encodeURIComponent(rule.id)}`, 'DELETE').catch(e => notifyError(e.message || e));
-    await load();
+    if (await save(mockEdit, { ...changes, name })) setMockEdit(undefined);
   };
   const resetMock = async (rule) => {
-    await sendJson(`/admin/mock/rules/${encodeURIComponent(rule.id)}/reset`, 'POST').catch(e => notifyError(e.message || e));
-    await load();
+    await sendJson(`/admin/mock/rules/${encodeURIComponent(rule.id)}/reset`, 'POST').catch(notifyError);
+    await reload();
   };
   const totalCalls = rules.reduce((a, r) => a + (r.call_count || 0), 0);
   const maxCalls = Math.max(1, ...rules.map(r => r.call_count || 0));
@@ -73,7 +49,7 @@ function MockSurface({ createFrom }) {
         return (
         <React.Fragment key={r.id}>
           <div className={'rule-row' + (r.enabled ? '' : ' off')} style={MOCK_COLUMNS}>
-            <div className="col-toggle"><Toggle label={`Toggle mock rule ${r.name}`} on={r.enabled} onChange={() => toggle(r.id)} /></div>
+            <div className="col-toggle"><Toggle label={`Toggle mock rule ${r.name}`} on={r.enabled} onChange={enabled => change(r.id, { enabled })} /></div>
             <div className="col-match">
               <div style={{ color: 'var(--text-hi)', fontFamily: 'var(--font-sans)', fontSize: 12, fontWeight: 500 }}>{r.name}</div>
               <div className="dim" style={{ fontSize: 11 }}>{loc.host || 'any host'}</div>
@@ -97,7 +73,7 @@ function MockSurface({ createFrom }) {
                 {expanded === r.id ? 'hide' : 'show'}
               </button>
               <button className="copy-btn" onClick={() => setMockEdit(r)} aria-label={`Edit mock rule ${r.name}`}>edit</button>
-              <button className="copy-btn" onClick={() => deleteMock(r)} aria-label={`Delete mock rule ${r.name}`}>×</button>
+              <button className="copy-btn" onClick={() => remove(r.id, 'Delete this mock rule?')} aria-label={`Delete mock rule ${r.name}`}>×</button>
             </div>
           </div>
           {expanded === r.id && (
@@ -176,55 +152,36 @@ function ScriptOutput({ id }) {
   );
 }
 
-// Code that is not saved yet, by script. It outlives a visit to another page.
+/** Code that is not saved yet, and what it was `basedOn`, by script. It outlives a visit to another page. */
 let scriptDrafts = {};
 
 function LuaSurface() {
-  const [scripts, setScripts] = React.useState([]);
+  const { rules: scripts, change, save, remove } = useRules('/admin/scripts');
   const [activeId, setActiveId] = React.useState(null);
   const [drafts, setDrafts] = React.useState(scriptDrafts);
   React.useEffect(() => { scriptDrafts = drafts; }, [drafts]);
   const active = scripts.find(s => s.id === activeId) || scripts[0];
-  const isChanged = script => script.id in drafts && drafts[script.id] !== script.code;
-  const newestLoad = React.useRef(0);
-  const load = React.useCallback(async () => {
-    const turn = ++newestLoad.current;
-    const next = await fetchJson('/admin/scripts', []);
-    // A slow answer may be older than what is shown.
-    if (turn === newestLoad.current) setScripts(next);
-    return next;
-  }, []);
-  const send = async (path, method, body) => {
-    try { await sendJson(`/admin/scripts${path}`, method, body); return true; }
-    catch (e) { notifyError(e.message || e); return false; }
-  };
+  const isChanged = script => script.id in drafts && drafts[script.id].code !== script.code;
 
-  React.useEffect(() => { load(); }, [load]);
-
-  const change = async (script, part) => {
-    const saved = await send(`/${encodeURIComponent(script.id)}`, 'PUT', { ...script, ...part });
-    if (saved) await load();
-    return saved;
-  };
-  const saveCode = async () => {
+  const edit = code => setDrafts(all => ({ ...all, [active.id]: { basedOn: active.code, ...all[active.id], code } }));
+  const [saveOnce] = React.useState(() => oneAtATime(save => save()));
+  const saveCode = () => saveOnce(async () => {
     const { id } = active;
-    const code = drafts[id];
-    if (!await change(active, { code })) return;
-    setDrafts(({ [id]: draft, ...others }) => (draft === undefined || draft === code ? others : { ...others, [id]: draft }));
-  };
+    const { code, basedOn } = drafts[id];
+    // Its name and its switch are not what is edited here.
+    if (!await save({ ...active, code: basedOn }, { code }).catch(notifyError)) return;
+    setDrafts(({ [id]: draft, ...others }) => (draft === undefined || draft.code === code ? others : { ...others, [id]: { ...draft, basedOn: code } }));
+  });
   const newScript = async () => {
-    const name = await ask('Script name', `Script ${scripts.length + 1}`);
+    const before = new Set(scripts.map(script => script.id));
+    const name = await ask('Script name', `Script ${scripts.length + 1}`,
+      name => nonEmpty(name) && save(null, { name, enabled: false, code: NEW_SCRIPT }));
     if (!nonEmpty(name)) return;
-    if (!await send('', 'POST', { id: '', name, enabled: false, code: NEW_SCRIPT })) return;
-    setActiveId((await load()).at(-1)?.id);
+    setActiveId((await readNow('/admin/scripts')).findLast(script => !before.has(script.id))?.id);
   };
   const renameScript = async () => {
     const name = await ask('Rename script', active.name);
-    if (nonEmpty(name) && name !== active.name) await change(active, { name });
-  };
-  const deleteScript = async () => {
-    if (!await confirmAction('Delete this Lua script?', 'Delete', 'danger')) return;
-    if (await send(`/${encodeURIComponent(active.id)}`, 'DELETE')) await load();
+    if (nonEmpty(name) && name !== active.name) await change(active.id, { name });
   };
 
   return (
@@ -238,7 +195,7 @@ function LuaSurface() {
             const lines = s.code.split('\n').length;
             return (
               <div key={s.id} className={'script-item' + (active?.id === s.id ? ' on' : '')}>
-                <Toggle on={s.enabled} onChange={enabled => change(s, { enabled })} label={`Toggle Lua script ${s.name}`} />
+                <Toggle on={s.enabled} onChange={enabled => change(s.id, { enabled })} label={`Toggle Lua script ${s.name}`} />
                 <button onClick={() => setActiveId(s.id)} aria-current={active?.id === s.id}>
                   <span style={{ color: s.enabled ? 'var(--text-hi)' : 'var(--text-low)' }}>{s.name}{isChanged(s) && ' •'}</span>
                   <small>{lines} {lines === 1 ? 'line' : 'lines'}{isChanged(s) && ' · not saved'}</small>
@@ -260,15 +217,15 @@ function LuaSurface() {
               <span className="mute" style={{ fontSize: 11 }}>· Lua 5.4 · sandboxed</span>
               <div className="spacer" />
               <button className="btn sm ghost" onClick={renameScript} aria-label={`Rename Lua script ${active.name}`}>Rename</button>
-              <button className="btn sm ghost" onClick={deleteScript} aria-label={`Delete Lua script ${active.name}`}>Delete</button>
+              <button className="btn sm ghost" onClick={() => remove(active.id, 'Delete this Lua script?')} aria-label={`Delete Lua script ${active.name}`}>Delete</button>
               <button className="btn sm" disabled={!isChanged(active)} onClick={saveCode} aria-label={`Save Lua script ${active.name}`}>Save</button>
             </div>
             <div style={{ flex: 1, overflow: 'auto', background: 'var(--bg-deep)', padding: '12px 4px 12px 0' }}>
               <textarea
                 className="cmp-textarea"
                 aria-label="Lua script code"
-                value={drafts[active.id] ?? active.code}
-                onChange={e => setDrafts(all => ({ ...all, [active.id]: e.target.value }))}
+                value={drafts[active.id]?.code ?? active.code}
+                onChange={e => edit(e.target.value)}
                 spellCheck="false"
                 style={{ width: '100%', minHeight: '100%', border: 0, background: 'transparent', color: 'var(--text)', fontFamily: 'var(--font-mono)', fontSize: 12, lineHeight: 1.55, resize: 'none', outline: 'none', padding: '0 12px' }}
               />
@@ -300,40 +257,18 @@ function DeliveryResult({ delivery }) {
 }
 
 function WebhooksSurface() {
-  const [hooks, setHooks] = React.useState([]);
-  const load = React.useCallback(() => fetchJson('/admin/webhooks', []).then(setHooks), []);
-  React.useEffect(() => {
-    load();
-    const timer = setInterval(load, 3000);
-    return () => clearInterval(timer);
-  }, [load]);
-  const hookDialog = async (title, hook, save) => {
-    const saved = await formDialog(title, [
-      { name: 'name', label: 'Name', value: hook.name, placeholder: 'optional' },
-      { name: 'url', label: 'Webhook URL', value: hook.url, placeholder: 'https://example.com/hook' },
-      { name: 'events', label: 'Events', type: 'checkboxGroup', value: hook.events, options: WEBHOOK_EVENTS },
-      { name: 'secret', label: 'Secret', type: 'password', value: hook.secret, placeholder: 'optional' },
-    ], ({ name, url, events, secret }) => {
-      if (!url) throw new Error('Enter the address to call');
-      if (!events.length) throw new Error('Select at least one event');
-      return save({ ...hook, name: name || null, url, events, secret: secret || null });
-    });
-    if (saved) await load();
-  };
-  const addWebhook = () => hookDialog('Add webhook',
-    { id: '', enabled: true, events: WEBHOOK_EVENTS.map(event => event.value) },
-    hook => sendJson('/admin/webhooks', 'POST', hook));
-  const editHook = (h) => hookDialog('Edit webhook', h,
-    hook => sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'PUT', hook));
-  const toggleHook = async (h) => {
-    await sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'PUT', { ...h, enabled: !h.enabled }).catch(e => notifyError(e.message || e));
-    await load();
-  };
-  const deleteHook = async (h) => {
-    if (!await confirmAction('Delete this webhook?', 'Delete', 'danger')) return;
-    await sendJson(`/admin/webhooks/${encodeURIComponent(h.id)}`, 'DELETE').catch(e => notifyError(e.message || e));
-    await load();
-  };
+  const { rules: hooks, change, save, remove } = useRules('/admin/webhooks');
+  const hookDialog = (title, hook) => formDialog(title, [
+    { name: 'name', label: 'Name', value: hook.name, placeholder: 'optional' },
+    { name: 'url', label: 'Webhook URL', value: hook.url, placeholder: 'https://example.com/hook' },
+    { name: 'events', label: 'Events', type: 'checkboxGroup', value: hook.events, options: WEBHOOK_EVENTS },
+    { name: 'secret', label: 'Secret', type: 'password', value: hook.secret, placeholder: 'optional' },
+  ], ({ name, url, events, secret }) => {
+    if (!url) throw new Error('Enter the address to call');
+    if (!events.length) throw new Error('Select at least one event');
+    return save(hook, { name: name || null, url, events, secret: secret || null });
+  });
+  const addWebhook = () => hookDialog('Add webhook', { events: WEBHOOK_EVENTS.map(event => event.value) });
   return (
     <SurfaceShell title="Webhooks"
                   sub="send an HTTP POST when a request or its reply is recorded"
@@ -344,7 +279,7 @@ function WebhooksSurface() {
       {hooks.length === 0 && <div className="empty">No webhooks are configured.</div>}
       {hooks.map(h => (
         <div key={h.id} className={'rule-row' + (h.enabled ? '' : ' off')} style={{ gridTemplateColumns: '36px 1.2fr 2fr 1fr 0.8fr 100px' }}>
-          <div className="col-toggle"><Toggle label={`Toggle webhook ${h.url}`} on={h.enabled} onChange={() => toggleHook(h)} /></div>
+          <div className="col-toggle"><Toggle label={`Toggle webhook ${h.url}`} on={h.enabled} onChange={enabled => change(h.id, { enabled })} /></div>
           <div className="col-match" style={{ fontFamily: 'var(--font-sans)', color: 'var(--text-hi)', fontSize: 12, fontWeight: 500 }}>{h.name || <span className="mute" style={{ fontSize: 11 }}>{h.id}</span>}</div>
           <div className="col-match" style={{ color: 'var(--text-mid)' }}>{h.url}</div>
           <div className="col-meta">
@@ -354,8 +289,8 @@ function WebhooksSurface() {
             <DeliveryResult delivery={h.last_delivery} />
           </div>
           <div className="col-act">
-            <button className="copy-btn" onClick={() => editHook(h)} aria-label={`Edit webhook ${h.url}`}>edit</button>
-            <button className="copy-btn" onClick={() => deleteHook(h)} aria-label={`Delete webhook ${h.url}`}>×</button>
+            <button className="copy-btn" onClick={() => hookDialog('Edit webhook', h)} aria-label={`Edit webhook ${h.url}`}>edit</button>
+            <button className="copy-btn" onClick={() => remove(h.id, 'Delete this webhook?')} aria-label={`Delete webhook ${h.url}`}>×</button>
           </div>
         </div>
       ))}
@@ -364,22 +299,23 @@ function WebhooksSurface() {
 }
 
 // ─── DNS Override ──────────────────────────────────────────────────────
+const DNS_URL = '/admin/dns';
+
+/** oproxy writes an override that is on as just its address. */
+const dnsEntry = entry => (typeof entry === 'string' ? { ip: entry, enabled: true } : { ip: entry.ip, enabled: entry.enabled !== false });
+
 function DnsSurface() {
-  const [entries, setEntries] = React.useState([]);
-  const load = React.useCallback(async () => {
-    const data = await fetchJson('/admin/dns', {});
-    setEntries(Object.entries(data || {}).map(([host, val]) => {
-      // Support both legacy string format and new DnsEntry object format
-      const ip = typeof val === 'string' ? val : val?.ip || '';
-      const on = typeof val === 'string' ? true : (val?.enabled !== false);
-      return { id: host, host, ip, on };
-    }));
-  }, []);
-  React.useEffect(() => { load(); }, [load]);
-  const put = (host, ip, enabled) => sendJson(`/admin/dns/${encodeURIComponent(host)}`, 'PUT', { ip, enabled });
-  const remove = (host) => sendJson(`/admin/dns/${encodeURIComponent(host)}`, 'DELETE');
-  const toggleDns = async (d) => {
-    await put(d.host, d.ip, !d.on).catch(e => notifyError(e.message || e));
+  const [overrides, load] = useServer(DNS_URL, {});
+  const entries = Object.entries(overrides).map(([host, entry]) => ({ id: host, host, ...dnsEntry(entry) }));
+  const put = (host, entry) => sendJson(`${DNS_URL}/${encodeURIComponent(host)}`, 'PUT', entry);
+  const remove = (host) => sendJson(`${DNS_URL}/${encodeURIComponent(host)}`, 'DELETE')
+    .catch(error => { if (error.status !== 404) throw error; });
+  const toggleDns = async ({ host }, enabled) => {
+    try {
+      const known = await readNow(DNS_URL);
+      if (!Object.hasOwn(known, host)) throw new Error('This was deleted elsewhere');
+      await put(host, { ...dnsEntry(known[host]), enabled });
+    } catch (error) { notifyError(error); }
     await load();
   };
   const dnsDialog = async (title, old) => {
@@ -390,18 +326,21 @@ function DnsSurface() {
     ], async ({ host, ip }) => {
       if (!host || !ip) throw new Error('Enter a hostname and the address to use for it');
       const name = host.toLowerCase();
-      const known = await (await fetch('/admin/dns')).json();
+      const known = await readNow(DNS_URL);
       if (name !== old?.host && name !== added && Object.hasOwn(known, name)) throw new Error(`${name} already has an override`);
-      await put(name, ip, old?.on ?? true);
+      const now = old && Object.hasOwn(known, old.host) ? dnsEntry(known[old.host]) : null;
+      if (now && !added && !await mayReplace({ ip: old.ip, enabled: old.enabled }, now)) return false;
+      await put(name, { ip, enabled: now?.enabled ?? true });
       // An earlier attempt may have added a name and then failed to remove the old one.
       const replaced = [old?.host, added].filter(host => host && host !== name && Object.hasOwn(known, host));
       added = name;
       for (const host of replaced) await remove(host);
+      return true;
     });
     await load();
   };
   const deleteDns = async (d) => {
-    await remove(d.host).catch(e => notifyError(e.message || e));
+    await remove(d.host).catch(notifyError);
     await load();
   };
   return (
@@ -413,8 +352,8 @@ function DnsSurface() {
       </div>
       {entries.length === 0 && <div className="empty">No DNS overrides are configured.</div>}
       {entries.map(d => (
-        <div key={d.id} className={'rule-row' + (d.on ? '' : ' off')} style={{ gridTemplateColumns: '36px 1fr 160px 100px' }}>
-          <div className="col-toggle"><Toggle label={`Toggle DNS override ${d.host}`} on={d.on} onChange={() => toggleDns(d)} /></div>
+        <div key={d.id} className={'rule-row' + (d.enabled ? '' : ' off')} style={{ gridTemplateColumns: '36px 1fr 160px 100px' }}>
+          <div className="col-toggle"><Toggle label={`Toggle DNS override ${d.host}`} on={d.enabled} onChange={enabled => toggleDns(d, enabled)} /></div>
           <div className="col-match">{d.host}</div>
           <div className="col-match" style={{ color: 'var(--c-3xx)' }}>{d.ip}</div>
           <div className="col-act">
@@ -428,31 +367,36 @@ function DnsSurface() {
 }
 
 // ─── Capture Filter ────────────────────────────────────────────────────
+const FILTER_URL = '/admin/capture-filter';
+
 function CaptureFilterSurface() {
-  // Saving sends the whole filter, so it has to be known first.
-  const [mode, setMode] = React.useState(null);
-  const [hosts, setHosts] = React.useState([]);
+  const [filter, load] = useServer(FILTER_URL, null);
+  const { mode = null, hosts = [] } = filter || {};
   const [input, setInput] = React.useState('');
-  const load = React.useCallback(async () => {
-    const cfg = await fetchJson('/admin/capture-filter', null);
-    if (!cfg) return;
-    setMode(cfg.mode || 'disabled');
-    setHosts(cfg.hosts || []);
-  }, []);
-  React.useEffect(() => { load(); }, [load]);
-  const save = async (nextMode = mode, nextHosts = hosts) => {
-    await sendJson('/admin/capture-filter', 'POST', { mode: nextMode, hosts: nextHosts });
-    setMode(nextMode);
-    setHosts(nextHosts);
+  /** Saving sends the whole filter, so `next` changes what oproxy has by now. */
+  const save = async (next) => {
+    try {
+      const now = await readNow(FILTER_URL);
+      await sendJson(FILTER_URL, 'POST', { ...now, ...next(now) });
+      return true;
+    } catch (error) {
+      notifyError(error);
+      return false;
+    } finally {
+      await load();
+    }
   };
-  const setRemoteMode = (nextMode) => save(nextMode, hosts).catch(e => notifyError(e.message || e));
-  const addHost = () => {
+  const setRemoteMode = mode => save(() => ({ mode }));
+  const addHost = async () => {
     const value = input.trim();
     if (!value) return;
-    if (hosts.some(host => host.toLowerCase() === value.toLowerCase())) return notifyError(`${value} is in the list already`);
-    save(mode, [...hosts, value]).then(() => setInput('')).catch(e => notifyError(e.message || e));
+    const added = await save(({ hosts }) => {
+      if (hosts.some(host => host.toLowerCase() === value.toLowerCase())) throw new Error(`${value} is in the list already`);
+      return { hosts: [...hosts, value] };
+    });
+    if (added) setInput('');
   };
-  const removeHost = (i) => save(mode, hosts.filter((_, idx) => idx !== i)).catch(e => notifyError(e.message || e));
+  const removeHost = host => save(({ hosts }) => ({ hosts: hosts.filter(one => one !== host) }));
 
   return (
     <SurfaceShell title="Capture Filter"
@@ -504,7 +448,7 @@ function CaptureFilterSurface() {
               {hosts.map((h, i) => (
                 <span key={i} className="pat" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   {h}
-                  <button onClick={() => removeHost(i)}
+                  <button onClick={() => removeHost(h)}
                           aria-label={`Remove capture filter host ${h}`}
                           style={{ background: 'transparent', border: 0, color: 'var(--text-low)', cursor: 'pointer', padding: 0, lineHeight: 1 }}>×</button>
                 </span>
@@ -533,25 +477,22 @@ function SettingsSurface() {
   const [upd, setUpd] = React.useState(null);
   const [errors, setErrors] = React.useState({});
 
-  React.useEffect(() => {
-    let cancelled = false;
-    const load = async (label, url) => {
+  const load = React.useMemo(() => {
+    const part = async (label, url) => {
       try {
-        const res = await fetch(url);
+        const res = await callApi(url);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return { label, value: await res.json(), error: null };
-      } catch (err) {
-        return { label, value: null, error: err?.message || 'unavailable' };
+        return { label, value: await res.json() };
+      } catch (error) {
+        return { label, value: null, error: error.message };
       }
     };
-    (async () => {
-      const [config, upstreamProxy, socksStatus, update] = await Promise.all([
-        load('config', '/admin/config'),
-        load('upstream proxy', '/admin/upstream-proxy'),
-        load('socks5', '/admin/socks5/status'),
-        load('update', '/admin/update'),
-      ]);
-      if (cancelled) return;
+    return inOrder(() => Promise.all([
+      part('config', '/admin/config'),
+      part('upstream proxy', '/admin/upstream-proxy'),
+      part('socks5', '/admin/socks5/status'),
+      part('update', '/admin/update'),
+    ]), ([config, upstreamProxy, socksStatus, update]) => {
       setCfg(config.value);
       setUpstream(upstreamProxy.value);
       setSocks5(socksStatus.value);
@@ -561,27 +502,23 @@ function SettingsSurface() {
           .filter(part => part.error)
           .map(part => [part.label, part.error]),
       ));
-    })();
-    return () => { cancelled = true; };
+    });
   }, []);
+  useRefresh(load);
 
   const editUpstream = async () => {
     const current = upstream?.upstream_proxy || '';
     const next = await ask('Upstream proxy URL, empty to disable', hidePassword(current), url =>
       sendJson('/admin/upstream-proxy', 'POST', { upstream_proxy: keepPassword(url, current) || null }));
-    if (next == null) return;
-    fetch('/admin/upstream-proxy').then(r => r.ok ? r.json() : null).then(setUpstream).catch(() => setUpstream(null));
+    if (next != null) await load();
   };
 
   const allowPrivateTargets = async (allow) => {
-    try {
-      await sendJson('/admin/config/reload', 'POST', { allow_private_admin_egress: allow });
-      setCfg(prev => ({ ...prev, allow_private_admin_egress: allow }));
-    } catch (error) {
-      notifyError(error.message || error);
-    }
+    await sendJson('/admin/config/reload', 'POST', { allow_private_admin_egress: allow }).catch(notifyError);
+    await load();
   };
 
+  const isLatest = upd?.checked && !upd.error && upd.latest?.replace(/^v/, '') === upd.current;
   const value = (v) => v === undefined || v === null || v === '' ? '—' : String(v);
   const exposedBind = cfg?.bind_host && !['127.0.0.1', 'localhost', '::1'].includes(cfg.bind_host);
   const clientProxy = cfg && window.location?.hostname
@@ -621,7 +558,7 @@ function SettingsSurface() {
               <div className="v">
                 {value(upd?.current)}
                 {upd?.update_available && <span className="badge" style={{ marginLeft: 8, color: 'var(--warn, #b26a00)' }}>update available → {upd.latest}</span>}
-                {upd && upd.checked && !upd.update_available && !upd.error && <span style={{ marginLeft: 8, color: 'var(--text-faint)' }}>up to date</span>}
+                {isLatest && <span style={{ marginLeft: 8, color: 'var(--text-faint)' }}>up to date</span>}
               </div>
               <div className="k">Updates</div>
               <div className="v">
@@ -633,7 +570,7 @@ function SettingsSurface() {
                       ? `Last check failed (${upd.error})`
                       : upd.update_available
                         ? <a href={upd.release_url || '#'} target="_blank" rel="noopener">{upd.latest} available</a>
-                        : 'Running the latest release'}
+                        : isLatest ? 'Running the latest release' : `Newer than the latest release, ${upd.latest}`}
               </div>
             </div>
           </div>
@@ -643,12 +580,14 @@ function SettingsSurface() {
           <div className="body">
             <div className="kv" style={{ gridTemplateColumns: '140px 1fr' }}>
               <div className="k">HTTP port</div><div className="v">{value(cfg?.port)}</div>
+              <div className="k">HTTPS port</div><div className="v">{cfg ? cfg.https_port || 'Off' : '—'}</div>
+              <div className="k">HTTP/3 port</div><div className="v">{cfg ? cfg.http3_port || 'Off' : '—'}</div>
               <div className="k">Bind host</div><div className="v">{value(cfg?.bind_host)}</div>
               <div className="k">Client proxy</div><div className="v">{clientProxy}</div>
               <div className="k">SOCKS5</div><div className="v">{socks5 ? (socks5.enabled ? `Enabled on ${socks5.port} · ${socks5.mode || 'tunnel-only'}` : `Disabled · ${socks5.mode || 'tunnel-only'} when enabled`) : '—'}</div>
               <div className="k">Max body bytes</div><div className="v">{cfg?.max_body_bytes?.toLocaleString?.() || value(cfg?.max_body_bytes)}</div>
               <div className="k">Body retention</div><div className="v">{cfg?.max_retained_body_bytes?.toLocaleString?.() || value(cfg?.max_retained_body_bytes)}</div>
-              <div className="k">Timeout</div><div className="v">{cfg?.timeout_secs ? `${cfg.timeout_secs}s` : '—'}</div>
+              <div className="k">Time limit</div><div className="v">{cfg?.timeout_secs ? `${cfg.timeout_secs}s for Compose and replays` : '—'}</div>
             </div>
           </div>
         </div>
@@ -911,7 +850,7 @@ function ProtocolDashboard() {
             <DistBars title="Application" rows={m.application_mix || []} tone={appTone} />
             <DistBars title="Capture source" rows={m.source_mix || []} />
             <DistBars title="Status classes" rows={m.status_classes} tone={statusTone} />
-            {m.grpc_status.length > 0 && <DistBars title="gRPC status" rows={m.grpc_status} />}
+            {m.grpc_status.length > 0 && <DistBars title="gRPC status" rows={m.grpc_status.map(({ label, count }) => ({ label: window.grpcStatusName(label), count }))} />}
           </div>
         </div>
       )}

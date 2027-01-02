@@ -1,118 +1,15 @@
 import React from 'react';
-const { Icon, headerEntries, headersFromEntries } = window;
+const {
+  Icon, headersToText, headersFromText, fetchJson, sendJson, sendFile, callApi, checked, readNow, notifyError, notifyOk,
+  startPage, useUnanswered, onSessionChanges, useRefresh, useServer, useRules, inOrder, decodeTextCapture,
+} = window;
 /* Surfaces — Rules / Breakpoints / Inspectors / Root CA
    Activated via the left rail; each renders inside <main> instead of the
    sessions list/detail split. */
 
 // ─── small primitives ──────────────────────────────────────────────────
-/** Returns a function that shows what `load` answers, unless a later call already did. */
-function inOrder(load, show) {
-  let started = 0;
-  let shown = 0;
-  return async () => {
-    const call = started += 1;
-    const answer = await load();
-    if (call < shown) return;
-    shown = call;
-    show(answer);
-  };
-}
-
-/** Calls `refresh` soon after sessions change. Returns what ends that. */
-function onSessionChanges(refresh) {
-  let es, refreshTimer, reconnectTimer;
-  const refreshSoon = () => {
-    refreshTimer ??= setTimeout(() => { refreshTimer = null; refresh(); }, 120);
-  };
-  const connect = () => {
-    es = new EventSource('/api/sessions/stream');
-    // Something may have changed between the first load and the stream opening.
-    es.onopen = refreshSoon;
-    es.onmessage = refreshSoon;
-    es.onerror = () => { es.close(); clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 3000); };
-  };
-  connect();
-  return () => { clearTimeout(refreshTimer); clearTimeout(reconnectTimer); es.close(); };
-}
-
 function Toggle({ on, onChange, label = 'Toggle' }) {
   return <button className={'toggle' + (on ? ' on' : '')} onClick={() => onChange && onChange(!on)} aria-pressed={on} aria-label={label} />;
-}
-
-// Redirect to the login page, preserving the current URL as the post-login destination.
-function redirectToLogin() {
-  const next = encodeURIComponent(window.location.pathname + window.location.search);
-  window.location.href = `/login?next=${next}`;
-}
-
-/** Why oproxy did not answer the last requests for these addresses. */
-const unanswered = new Map();
-const unansweredListeners = new Set();
-let unansweredReason = null;
-
-/** Counts the pages that were opened, to tell late answers to an earlier one. */
-let openedPages = 0;
-
-function noteAnswer(url, error) {
-  if (error) unanswered.set(url, error);
-  else unanswered.delete(url);
-  unansweredReason = [...unanswered.values()][0] || null;
-  unansweredListeners.forEach(notify => notify());
-}
-
-const useUnanswered = () => React.useSyncExternalStore(
-  notify => { unansweredListeners.add(notify); return () => unansweredListeners.delete(notify); },
-  () => unansweredReason,
-);
-
-async function fetchJson(url, fallback) {
-  const page = openedPages;
-  try {
-    // no-store: admin JSON has no Cache-Control, so without this the browser may
-    // serve a stale cached response on the refetch right after a save/delete.
-    const res = await fetch(url, { cache: 'no-store' });
-    if (res.status === 401) { redirectToLogin(); return fallback; }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    noteAnswer(url);
-    return data;
-  } catch (error) {
-    if (page === openedPages) noteAnswer(url, error.message || String(error));
-    return fallback;
-  }
-}
-
-async function sendJson(url, method, body) {
-  const res = await fetch(url, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: body == null ? undefined : JSON.stringify(body),
-  });
-  if (res.status === 401) { redirectToLogin(); return res; }
-  if (!res.ok) throw new Error(await errorText(res));
-  return res;
-}
-
-/** Most endpoints answer `{"error": "…"}`, some plain text. */
-async function errorText(res) {
-  const text = await res.text().catch(() => '');
-  try { return JSON.parse(text).error || text; } catch { return text || `HTTP ${res.status}`; }
-}
-
-function notifyError(message) {
-  const el = document.createElement('div');
-  el.className = 'ui-toast error';
-  el.textContent = String(message || 'Action failed');
-  document.body.appendChild(el);
-  setTimeout(() => el.remove(), 4500);
-}
-
-function notifyOk(message) {
-  const el = document.createElement('div');
-  el.className = 'ui-toast';
-  el.textContent = String(message || 'Done');
-  document.body.appendChild(el);
-  setTimeout(() => el.remove(), 3000);
 }
 
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -142,7 +39,7 @@ function oneAtATime(action) {
 /**
  * Shows a form over the page. Resolves to `read(form)` once submitted, or to
  * `dismissed`. `fields` is HTML, so callers escape what they put in it. The form
- * stays open when `save` fails.
+ * stays open when `save` fails or returns `false`.
  */
 function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role = 'dialog', className = '', dismissed = null, read, save }) {
   return new Promise(resolve => {
@@ -167,9 +64,8 @@ function showForm({ title, fields = '', submit = 'Save', tone = 'primary', role 
     const submitForm = oneAtATime(async () => {
       const result = read(form);
       try {
-        await save?.(result);
-        close(result);
-      } catch (error) { notifyError(error.message || error); }
+        if (await save?.(result) !== false) close(result);
+      } catch (error) { notifyError(error); }
     });
     form.addEventListener('submit', e => { e.preventDefault(); submitForm(); });
     overlay.querySelector('[data-cancel]').addEventListener('click', () => close(dismissed));
@@ -243,7 +139,7 @@ function confirmAction(message, confirmLabel = 'Confirm', tone = 'primary') {
   });
 }
 
-Object.assign(window, { inOrder, onSessionChanges, Toggle, SurfaceShell, fetchJson, sendJson, notifyError, ask, formDialog, confirmAction, nonEmpty, Modal, Field, LocationEditor, applyTrafficKind });
+Object.assign(window, { Toggle, SurfaceShell, oneAtATime, ask, formDialog, confirmAction, nonEmpty, Modal, Field, LocationEditor, applyTrafficKind });
 
 function nonEmpty(v) {
   return v != null && String(v).trim() !== '';
@@ -251,12 +147,8 @@ function nonEmpty(v) {
 
 function SurfaceShell({ title, sub, tabs, activeTab, onTab, actions, children }) {
   const problem = useUnanswered();
-  // Another page may have left a failure behind. This comes before any request of
-  // this page, which effects make.
-  React.useLayoutEffect(() => {
-    openedPages += 1;
-    [...unanswered.keys()].forEach(url => noteAnswer(url));
-  }, []);
+  // This comes before any request of this page, which effects make.
+  React.useLayoutEffect(startPage, []);
   return (
     <div className={'surface' + (problem ? ' unanswered' : '')}>
       <div className="surface-head">
@@ -306,9 +198,7 @@ function RuleTable({ rows, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) 
       {rows.map((r, i) => (
         <div key={i} className={'rule-row rule-row-rich' + (r.on ? '' : ' off')} style={{ gridTemplateColumns: columns }}>
           <div className="col-toggle">
-            {r.toggle === false
-              ? <span className="mute" style={{ fontSize: 13 }}>●</span>
-              : <Toggle label={`Toggle rule ${r.name || i + 1}`} on={r.on} onChange={v => onToggle && onToggle(i, v)} />}
+            <Toggle label={`Toggle rule ${r.name || i + 1}`} on={r.on} onChange={enabled => onToggle(r, enabled)} />
           </div>
           <div className="col-match-rich col-match">
             {r.match
@@ -321,8 +211,8 @@ function RuleTable({ rows, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) 
             {r.meta && <span className="meta">{r.meta}</span>}
           </div>
           <div className="col-act">
-            {onEdit && <button className="copy-btn" onClick={() => onEdit(i, r)} aria-label={`Edit rule ${r.name || i + 1}`}>edit</button>}
-            {onDelete && <button className="copy-btn" onClick={() => onDelete(i, r)} aria-label={`Delete rule ${r.name || i + 1}`}>×</button>}
+            {onEdit && <button className="copy-btn" onClick={() => onEdit(r)} aria-label={`Edit rule ${r.name || i + 1}`}>edit</button>}
+            {onDelete && <button className="copy-btn" onClick={() => onDelete(r)} aria-label={`Delete rule ${r.name || i + 1}`}>×</button>}
           </div>
         </div>
       ))}
@@ -364,7 +254,9 @@ function summarizeLocation(loc) {
 
 /** Without `onSave` the dialog only shows things, so its one button closes it. */
 function Modal({ title, onClose, onSave, saveLabel = 'Save', width = 660, children }) {
-  const [saveOnce] = React.useState(() => oneAtATime(save => save()));
+  const [saveOnce] = React.useState(() => oneAtATime(async save => {
+    try { await save(); } catch (error) { notifyError(error); }
+  }));
   const ref = React.useRef(null);
   // Read before `autoFocus` moves it.
   const opener = React.useRef(document.activeElement);
@@ -505,7 +397,8 @@ function patternExample(path, mode) {
       const re = new RegExp(`^${escaped}$`);
       const samples = ['/api/users', '/api/v2/users', path.replace(/\*/g, 'foo')];
       const matches = [...new Set(samples)].filter(s => re.test(s));
-      return matches.length ? `e.g. matches: ${matches.join(', ')}` : null;
+      const example = matches.length ? `e.g. matches: ${matches.join(', ')}` : null;
+      return path.includes('?') ? 'Here ? stands for any one character. To match the query, use Query under Advanced filters.' : example;
     }
   } catch (error) { return error.message; }
 }
@@ -806,15 +699,7 @@ function RuleSetModal({ rule, onClose, onSave }) {
     if (!name.trim()) { notifyError('Name is required'); return; }
     const actionError = validateActions(actions);
     if (actionError) { notifyError(actionError); return; }
-    const body = { id: rule?.id || '', name: name.trim(), enabled, applies_to: appliesTo, location: loc, actions };
-    try {
-      if (isNew) {
-        await sendJson('/admin/rule-sets', 'POST', body);
-      } else {
-        await sendJson(`/admin/rule-sets/${rule.id}`, 'PUT', body);
-      }
-      onSave();
-    } catch (e) { notifyError(e.message || e); }
+    await onSave({ name: name.trim(), enabled, applies_to: appliesTo, location: loc, actions });
   };
 
   return (
@@ -842,6 +727,9 @@ function RuleSetModal({ rule, onClose, onSave }) {
 // Uploaded/pasted fixtures are stored server-side in storage/map-local/ and
 // referenced by name — no restart needed, served on the next matching request.
 
+const FIXTURES_URL = '/admin/map-local-rules/fixtures';
+const fixtureUrl = name => `${FIXTURES_URL}/${encodeURIComponent(name)}`;
+
 function MapLocalPathField({ value, onChange, onInline, inlineBody, hint, placeholder }) {
   const fileRef = React.useRef(null);
   const [busy, setBusy] = React.useState(false);
@@ -853,15 +741,10 @@ function MapLocalPathField({ value, onChange, onInline, inlineBody, hint, placeh
     if (!f) { return; }
     setBusy(true);
     try {
-      const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(f.name)}`, { method: 'POST', body: f });
-      if (!res.ok) {
-        const j = await res.json().catch(() => ({}));
-        throw new Error(j.error || `Upload failed (${res.status})`);
-      }
-      const j = await res.json();
-      onChange(j.name);
-      notifyOk(`Uploaded "${j.name}" — referenced by this rule.`);
-    } catch (err) { notifyError(err.message || err); }
+      const { name } = await sendFile(fixtureUrl(f.name), f);
+      onChange(name);
+      notifyOk(`Uploaded "${name}" — referenced by this rule.`);
+    } catch (err) { notifyError(err); }
     finally { setBusy(false); e.target.value = ''; }
   };
 
@@ -880,13 +763,12 @@ function MapLocalPathField({ value, onChange, onInline, inlineBody, hint, placeh
     }
     setBusy(true);
     try {
-      const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`, { cache: 'no-store' });
+      const res = await callApi(fixtureUrl(name));
       if (res.status === 404) { onInline(''); return; }
-      if (!res.ok) throw new Error(await errorText(res));
-      const content = await res.arrayBuffer();
+      const content = await (await checked(res)).arrayBuffer();
       try { onInline(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(content)); }
       catch { notifyError(`${name} is not text, so it can only be replaced by an upload`); }
-    } catch (err) { notifyError(err.message || err); }
+    } catch (err) { notifyError(err); }
     finally { setBusy(false); }
   };
 
@@ -930,9 +812,7 @@ function SimpleRuleModal({ title, rule, extraFields, onClose, onSave }) {
 
   const save = async () => {
     if (!name.trim()) { setNameTouched(true); notifyError('Name is required'); return; }
-    try {
-      await onSave({ name: name.trim(), enabled, location: loc, ...extra });
-    } catch (e) { notifyError(e.message || e); }
+    await onSave({ name: name.trim(), enabled, location: loc, ...extra });
   };
 
   return (
@@ -979,7 +859,8 @@ function SimpleRuleModal({ title, rule, extraFields, onClose, onSave }) {
 
 // ── Generic rule list ───────────────────────────────────────────────────
 
-function GenericRuleList({ rules, showDisabled, renderExtra, onToggle, onEdit, onDelete, emptyTitle, emptyDesc }) {
+function GenericRuleList({ store, showDisabled, renderExtra, onEdit, emptyTitle, emptyDesc }) {
+  const { rules, change, remove } = store;
   const visible = showDisabled ? rules : rules.filter(r => r.enabled);
   return (
     <div className="rule-list">
@@ -996,7 +877,7 @@ function GenericRuleList({ rules, showDisabled, renderExtra, onToggle, onEdit, o
         return (
           <div key={r.id || i} className={'rule-row rule-row-rich' + (r.enabled ? '' : ' off')}>
             <div className="col-toggle">
-              <Toggle label={`Toggle ${r.name || i + 1}`} on={!!r.enabled} onChange={v => onToggle(r, v)} />
+              <Toggle label={`Toggle ${r.name || i + 1}`} on={!!r.enabled} onChange={enabled => change(r.id, { enabled })} />
             </div>
             <div className="col-name" title={r.name}>{r.name || <span className="mute">—</span>}</div>
             <div className="col-match-rich col-match">
@@ -1009,7 +890,7 @@ function GenericRuleList({ rules, showDisabled, renderExtra, onToggle, onEdit, o
             </div>
             <div className="col-act">
               <button className="copy-btn" onClick={() => onEdit(r)}>edit</button>
-              <button className="copy-btn" onClick={() => onDelete(r)}>×</button>
+              <button className="copy-btn" onClick={() => remove(r.id, `Delete "${r.name}"?`)} aria-label={`Delete ${r.name}`}>×</button>
             </div>
           </div>
         );
@@ -1022,19 +903,10 @@ const APPLIES_TO_LABEL = { request: '↑ Req', response: '↓ Resp', both: '↕ 
 
 // ── Rules tab (RewriteRuleSet) ──────────────────────────────────────────
 
-function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDisabled }) {
+function RuleSetTab({ store, editTarget, setEditTarget, showDisabled }) {
+  const { rules, reload, change, save, remove } = store;
   const dragIdx = React.useRef(null);
   const [dragOver, setDragOver] = React.useState(null);
-
-  const toggle = async (r, v) => {
-    try { await sendJson(`/admin/rule-sets/${r.id}`, 'PUT', { ...r, enabled: v }); await onReload(); }
-    catch (e) { notifyError(e.message || e); }
-  };
-  const del = async (r) => {
-    if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await sendJson(`/admin/rule-sets/${r.id}`, 'DELETE'); await onReload(); }
-    catch (e) { notifyError(e.message || e); }
-  };
 
   const onDragStart = (i) => { dragIdx.current = i; };
   const onDragOver = (e, i) => {
@@ -1048,8 +920,8 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
     const [moved] = next.splice(dragIdx.current, 1);
     next.splice(i, 0, moved);
     dragIdx.current = null;
-    try { await sendJson('/admin/rule-sets/reorder', 'PATCH', { ids: next.map(r => r.id) }); await onReload(); }
-    catch (e) { notifyError(e.message || e); }
+    try { await sendJson('/admin/rule-sets/reorder', 'PATCH', { ids: next.map(r => r.id) }); await reload(); }
+    catch (e) { notifyError(e); }
   };
 
   const visible = showDisabled ? rules : rules.filter(r => r.enabled);
@@ -1081,7 +953,7 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
               style={{ cursor: 'default' }}>
               <div className="col-toggle" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                 <span style={{ color: 'var(--text-faint)', cursor: 'grab', fontSize: 14, userSelect: 'none', lineHeight: 1 }} title="Drag to reorder">⠿</span>
-                <Toggle label={`Toggle ${r.name}`} on={!!r.enabled} onChange={v => toggle(r, v)} />
+                <Toggle label={`Toggle ${r.name}`} on={!!r.enabled} onChange={enabled => change(r.id, { enabled })} />
               </div>
               <div className="col-name" title={r.name}>{r.name || <span className="mute">—</span>}</div>
               <div className="col-match-rich col-match">
@@ -1095,7 +967,7 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
               </div>
               <div className="col-act">
                 <button className="copy-btn" onClick={() => setEditTarget(r)}>edit</button>
-                <button className="copy-btn" onClick={() => del(r)}>×</button>
+                <button className="copy-btn" onClick={() => remove(r.id, `Delete "${r.name}"?`)} aria-label={`Delete ${r.name}`}>×</button>
               </div>
             </div>
           );
@@ -1105,7 +977,7 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
         <RuleSetModal
           rule={editTarget}
           onClose={() => setEditTarget(undefined)}
-          onSave={async () => { setEditTarget(undefined); await onReload(); }}
+          onSave={async rule => { if (await save(editTarget, rule)) setEditTarget(undefined); }}
         />
       )}
     </>
@@ -1114,27 +986,9 @@ function RuleSetTab({ rules, onReload, onAdd, editTarget, setEditTarget, showDis
 
 // ── Map Remote tab ──────────────────────────────────────────────────────
 
-function MapRemoteTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
+function MapRemoteTab({ store, editTarget, setEditTarget, showDisabled }) {
   const [testResults, setTestResults] = React.useState({}); // id -> {loading, ok, status, error}
 
-  const toggle = async (r, v) => {
-    try { await sendJson(`/admin/map-remote-rules/${r.id}`, 'PUT', { ...r, enabled: v }); await onReload(); }
-    catch (e) { notifyError(e.message || e); }
-  };
-  const del = async (r) => {
-    if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await sendJson(`/admin/map-remote-rules/${r.id}`, 'DELETE'); await onReload(); }
-    catch (e) { notifyError(e.message || e); }
-  };
-  const saveRule = async (data) => {
-    if (editTarget && editTarget.id) {
-      await sendJson(`/admin/map-remote-rules/${editTarget.id}`, 'PUT', { id: editTarget.id, ...data });
-    } else {
-      await sendJson('/admin/map-remote-rules', 'POST', { id: '', ...data });
-    }
-    setEditTarget(undefined);
-    await onReload();
-  };
   const testConnection = async (r) => {
     setTestResults(prev => ({ ...prev, [r.id]: { loading: true } }));
     try {
@@ -1152,7 +1006,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget, showDisabled
   return (
     <>
       <GenericRuleList
-        rules={rules} showDisabled={showDisabled}
+        store={store} showDisabled={showDisabled}
         renderExtra={r => {
           const tr = testResults[r.id];
           return (
@@ -1169,7 +1023,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget, showDisabled
             </div>
           );
         }}
-        onToggle={toggle} onEdit={setEditTarget} onDelete={del}
+        onEdit={setEditTarget}
         emptyTitle="No Map Remote rules"
         emptyDesc="Map Remote routes matching requests to a different upstream origin. The path and query string are preserved — only the origin changes." />
       {editTarget !== undefined && (
@@ -1178,7 +1032,7 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget, showDisabled
           rule={editTarget || null}
           extraFields={fields}
           onClose={() => setEditTarget(undefined)}
-          onSave={saveRule}
+          onSave={async rule => { if (await store.save(editTarget, rule)) setEditTarget(undefined); }}
         />
       )}
     </>
@@ -1187,55 +1041,26 @@ function MapRemoteTab({ rules, onReload, editTarget, setEditTarget, showDisabled
 
 // ── Map Local tab ───────────────────────────────────────────────────────
 
-function MapLocalTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
-  const [preview, setPreview] = React.useState(null); // {name, content}
-
-  const toggle = async (r, v) => {
-    try { await sendJson(`/admin/map-local-rules/${r.id}`, 'PUT', { ...r, enabled: v }); await onReload(); }
-    catch (e) { notifyError(e.message || e); }
-  };
-  const del = async (r) => {
-    if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await sendJson(`/admin/map-local-rules/${r.id}`, 'DELETE'); await onReload(); }
-    catch (e) { notifyError(e.message || e); }
-  };
-  const saveRule = async (data) => {
-    if (editTarget && editTarget.id) {
-      await sendJson(`/admin/map-local-rules/${editTarget.id}`, 'PUT', { id: editTarget.id, ...data });
-    } else {
-      await sendJson('/admin/map-local-rules', 'POST', { id: '', ...data });
-    }
-    setEditTarget(undefined);
-    await onReload();
-  };
-
-  const previewFixture = async (filePath) => {
-    const name = filePath.split('/').pop();
-    try {
-      const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`);
-      if (!res.ok) { notifyError(`Cannot preview: ${res.status} ${res.statusText}`); return; }
-      const text = await res.text();
-      setPreview({ name, content: text });
-    } catch (e) { notifyError(e.message || e); }
-  };
+function MapLocalTab({ store, editTarget, setEditTarget, showDisabled }) {
+  const [preview, setPreview] = React.useState(null);
 
   const fields = [{ key: 'file_path', label: 'Local path', type: 'file', placeholder: 'users.json or /absolute/path/or/dir', hint: 'Upload or paste to store a fixture in storage/map-local/, or type any path. A file is returned for every matching request; a directory maps the whole request path to a file inside it, and answers 502 if there is none.' }];
 
   return (
     <>
       <GenericRuleList
-        rules={rules} showDisabled={showDisabled}
+        store={store} showDisabled={showDisabled}
         renderExtra={r => (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <code className="rule-pattern" style={{ fontSize: 11, wordBreak: 'break-all' }}>{r.file_path}</code>
             {r.file_path && !r.file_path.endsWith('/') && (
-              <button className="copy-btn" style={{ flexShrink: 0 }} onClick={e => { e.stopPropagation(); previewFixture(r.file_path); }} title="Preview fixture content">
+              <button className="copy-btn" style={{ flexShrink: 0 }} onClick={() => setPreview(r.file_path.split(/[\\/]/).pop())} title="Preview fixture content">
                 Preview
               </button>
             )}
           </div>
         )}
-        onToggle={toggle} onEdit={setEditTarget} onDelete={del}
+        onEdit={setEditTarget}
         emptyTitle="No Map Local rules"
         emptyDesc="Map Local serves a local file (or directory) as the response for matching requests, bypassing the upstream entirely. Great for mocking API endpoints from fixture files." />
       {editTarget !== undefined && (
@@ -1244,48 +1069,59 @@ function MapLocalTab({ rules, onReload, editTarget, setEditTarget, showDisabled 
           rule={editTarget || null}
           extraFields={fields}
           onClose={() => setEditTarget(undefined)}
-          onSave={saveRule}
+          onSave={async rule => { if (await store.save(editTarget, rule)) setEditTarget(undefined); }}
         />
       )}
-      {preview && (
-        <Modal title={`Preview — ${preview.name}`} onClose={() => setPreview(null)}>
-          <pre style={{ fontFamily: 'var(--font-mono)', fontSize: 12, whiteSpace: 'pre-wrap', wordBreak: 'break-all', maxHeight: 400, overflow: 'auto', background: 'var(--bg-deep)', padding: 12, borderRadius: 6, margin: 0 }}>
-            {preview.content}
-          </pre>
-        </Modal>
-      )}
+      {preview && <FixturePreview name={preview} onClose={() => setPreview(null)} />}
     </>
   );
 }
 
 // ── Fixtures browser tab ────────────────────────────────────────────────
 
-function FixturesTab({ onReload }) {
-  const [fixtures, setFixtures] = React.useState([]);
-  const [preview, setPreview] = React.useState(null); // {name, content}
+/** Shows a fixture: pictures as pictures, text as text, and of anything else that it is neither. */
+function FixturePreview({ name, onClose }) {
+  const [shown, setShown] = React.useState(<p className="dialog-note">Loading…</p>);
+  React.useEffect(() => {
+    let picture = null;
+    let open = true;
+    const load = async () => {
+      const file = await (await checked(await callApi(fixtureUrl(name)))).blob();
+      const bytes = await file.arrayBuffer();
+      if (!open) return;
+      const type = pictureType(name);
+      if (type) {
+        picture = URL.createObjectURL(new Blob([bytes], { type }));
+        setShown(<img className="fixture-picture" src={picture} alt={name} />);
+        return;
+      }
+      try {
+        setShown(<pre className="fixture-text">{new TextDecoder('utf-8', { fatal: true }).decode(bytes) || '(empty file)'}</pre>);
+      } catch {
+        setShown(<p className="dialog-note">{name} is not text ({window.fmtBytes(file.size)}), so there is nothing to show here. Clients get it as it is.</p>);
+      }
+    };
+    load().catch(error => { if (open) { notifyError(error); onClose(); } });
+    return () => { open = false; URL.revokeObjectURL(picture); };
+  }, [name]);
+  return <Modal title={`Preview — ${name}`} onClose={onClose}>{shown}</Modal>;
+}
+
+const PICTURES = { svg: 'svg+xml', jpg: 'jpeg', ico: 'x-icon' };
+const pictureType = name => {
+  const [, kind] = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/i.exec(name) || [];
+  return kind && `image/${PICTURES[kind.toLowerCase()] || kind.toLowerCase()}`;
+};
+
+function FixturesTab() {
+  const [fixtures, load] = useServer(FIXTURES_URL, []);
+  const [preview, setPreview] = React.useState(null);
   const [uploading, setUploading] = React.useState(false);
-
-  const load = React.useCallback(() => {
-    fetchJson('/admin/map-local-rules/fixtures', []).then(data => setFixtures(data || []));
-  }, []);
-
-  React.useEffect(() => { load(); }, [load]);
-
-  const previewFixture = async (name) => {
-    try {
-      const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`);
-      if (!res.ok) { notifyError(`Cannot preview: ${res.statusText}`); return; }
-      setPreview({ name, content: await res.text() });
-    } catch (e) { notifyError(e.message || e); }
-  };
 
   const deleteFixture = async (name) => {
     if (!await confirmAction(`Delete fixture "${name}"?`, 'Delete', 'danger')) return;
-    try {
-      await sendJson(`/admin/map-local-rules/fixtures/${encodeURIComponent(name)}`, 'DELETE');
-      load();
-      if (onReload) onReload();
-    } catch (e) { notifyError(e.message || e); }
+    await sendJson(fixtureUrl(name), 'DELETE').catch(e => { if (e.status !== 404) notifyError(e); });
+    await load();
   };
 
   const uploadFixture = async () => {
@@ -1304,13 +1140,9 @@ function FixturesTab({ onReload }) {
             }
           }
         }
-        const res = await fetch(`/admin/map-local-rules/fixtures/${encodeURIComponent(file.name)}`, {
-          method: 'POST',
-          body: file,
-        });
-        if (!res.ok) throw new Error(await errorText(res));
-        load();
-      } catch (err) { notifyError(err.message || err); }
+        await sendFile(fixtureUrl(file.name), file);
+        await load();
+      } catch (err) { notifyError(err); }
       setUploading(false);
     };
     input.click();
@@ -1337,42 +1169,18 @@ function FixturesTab({ onReload }) {
           <span style={{ fontSize: 11, color: 'var(--text-faint)', whiteSpace: 'nowrap' }}>
             {f.size != null ? (f.size < 1024 ? `${f.size} B` : `${(f.size / 1024).toFixed(1)} KB`) : ''}
           </span>
-          <button className="copy-btn" onClick={() => previewFixture(f.name)}>Preview</button>
+          <button className="copy-btn" onClick={() => setPreview(f.name)} aria-label={`Preview ${f.name}`}>Preview</button>
           <button className="copy-btn" onClick={() => deleteFixture(f.name)} style={{ color: 'var(--c-5xx)' }}>Delete</button>
         </div>
       ))}
-      {preview && (
-        <Modal title={`Preview — ${preview.name}`} onClose={() => setPreview(null)}>
-          <pre style={{ fontFamily: 'var(--font-mono)', fontSize: 12, whiteSpace: 'pre-wrap', wordBreak: 'break-all', maxHeight: 400, overflow: 'auto', background: 'var(--bg-deep)', padding: 12, borderRadius: 6, margin: 0 }}>
-            {preview.content}
-          </pre>
-        </Modal>
-      )}
+      {preview && <FixturePreview name={preview} onClose={() => setPreview(null)} />}
     </div>
   );
 }
 
 // ── Access tab ──────────────────────────────────────────────────────────
 
-function AccessTab({ rules, onReload, editTarget, setEditTarget, showDisabled }) {
-  const toggle = async (r, v) => {
-    try { await sendJson(`/admin/access-rules/${r.id}`, 'PUT', { ...r, enabled: v }); await onReload(); }
-    catch (e) { notifyError(e.message || e); }
-  };
-  const del = async (r) => {
-    if (!await confirmAction(`Delete "${r.name}"?`, 'Delete', 'danger')) return;
-    try { await sendJson(`/admin/access-rules/${r.id}`, 'DELETE'); await onReload(); }
-    catch (e) { notifyError(e.message || e); }
-  };
-  const saveRule = async (data) => {
-    if (editTarget && editTarget.id) {
-      await sendJson(`/admin/access-rules/${editTarget.id}`, 'PUT', { id: editTarget.id, ...data });
-    } else {
-      await sendJson('/admin/access-rules', 'POST', { id: '', ...data });
-    }
-    setEditTarget(undefined);
-    await onReload();
-  };
+function AccessTab({ store, editTarget, setEditTarget, showDisabled }) {
 
   const fields = [{
     key: 'action', label: 'Action', type: 'select', default: 'block',
@@ -1392,9 +1200,9 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget, showDisabled })
         <strong>Block</strong> rules 403 matching requests. <strong>Allow</strong> rules create an allowlist — if any exist, only matching requests pass. Block takes priority over Allow.
       </div>
       <GenericRuleList
-        rules={rules} showDisabled={showDisabled}
+        store={store} showDisabled={showDisabled}
         renderExtra={accessBadge}
-        onToggle={toggle} onEdit={setEditTarget} onDelete={del}
+        onEdit={setEditTarget}
         emptyTitle="No access rules"
         emptyDesc="Block specific hosts or paths, or build an allowlist to restrict which requests the proxy forwards." />
       {editTarget !== undefined && (
@@ -1403,7 +1211,7 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget, showDisabled })
           rule={editTarget || null}
           extraFields={fields}
           onClose={() => setEditTarget(undefined)}
-          onSave={saveRule}
+          onSave={async rule => { if (await store.save(editTarget, rule)) setEditTarget(undefined); }}
         />
       )}
     </>
@@ -1411,6 +1219,13 @@ function AccessTab({ rules, onReload, editTarget, setEditTarget, showDisabled })
 }
 
 // ── Main RulesSurface ───────────────────────────────────────────────────
+
+const ENDPOINTS = {
+  rules: '/admin/rule-sets',
+  mapremote: '/admin/map-remote-rules',
+  maplocal: '/admin/map-local-rules',
+  access: '/admin/access-rules',
+};
 
 /** Throttling that was chosen but not applied. It outlives a visit to another page. */
 let keptThrottle = null;
@@ -1422,11 +1237,15 @@ function RulesSurface({ createFrom, target, onThrottled }) {
   React.useEffect(() => {
     if (target) setTab(target.tab);
   }, [target]);
-  const [ruleSets, setRuleSets] = React.useState([]);
-  const [mapRemote, setMapRemote] = React.useState([]);
-  const [mapLocal, setMapLocal] = React.useState([]);
-  const [access, setAccess] = React.useState([]);
-  const [throttle, setThrottle] = React.useState({ enabled: false, preset: 'off', latency: 0, downKbps: 0 });
+  const stores = {
+    rules: useRules(ENDPOINTS.rules),
+    mapremote: useRules(ENDPOINTS.mapremote),
+    maplocal: useRules(ENDPOINTS.maplocal),
+    access: useRules(ENDPOINTS.access),
+  };
+  const store = stores[tab];
+  const [{ enabled = false, latency_ms: latency = 0, bandwidth_limit_kbps: downKbps }, loadThrottle] = useServer('/admin/throttling', {});
+  const throttle = { enabled, latency, downKbps: downKbps || 0 };
   const [throttleDraft, setThrottleDraft] = React.useState(keptThrottle);
   const draftThrottle = (cfg) => { keptThrottle = cfg; setThrottleDraft(cfg); };
   const [showDisabled, setShowDisabled] = React.useState(true);
@@ -1435,28 +1254,6 @@ function RulesSurface({ createFrom, target, onThrottled }) {
   const [mrEdit, setMrEdit] = React.useState(undefined);
   const [mlEdit, setMlEdit] = React.useState(undefined);
   const [acEdit, setAcEdit] = React.useState(undefined);
-
-  const load = React.useCallback(async () => {
-    const [rs, mr, ml, ac, th] = await Promise.all([
-      fetchJson('/admin/rule-sets', []),
-      fetchJson('/admin/map-remote-rules', []),
-      fetchJson('/admin/map-local-rules', []),
-      fetchJson('/admin/access-rules', []),
-      fetchJson('/admin/throttling', {}),
-    ]);
-    setRuleSets(rs || []);
-    setMapRemote(mr || []);
-    setMapLocal(ml || []);
-    setAccess(ac || []);
-    setThrottle({
-      enabled: !!th?.enabled,
-      preset: th?.enabled ? 'custom' : 'off',
-      latency: th?.latency_ms || 0,
-      downKbps: th?.bandwidth_limit_kbps || 0,
-    });
-  }, []);
-
-  React.useEffect(() => { load(); }, [load]);
 
   // Pre-fill from create-from-session action
   React.useEffect(() => {
@@ -1484,7 +1281,7 @@ function RulesSurface({ createFrom, target, onThrottled }) {
         bandwidth_limit_kbps: Number(cfg.downKbps) || 0,
       });
       draftThrottle(null);
-      await load();
+      await loadThrottle();
       onThrottled();
     } catch (e) { notifyError(`Failed to save throttling: ${e.message || e}`); }
   };
@@ -1497,12 +1294,10 @@ function RulesSurface({ createFrom, target, onThrottled }) {
     // 'fixtures' and 'throttle' have no add-rule action
   };
 
-  const shownRules = tab === 'rules' ? ruleSets : tab === 'mapremote' ? mapRemote : tab === 'maplocal' ? mapLocal : access;
-
   // Export: download the current tab's rules as JSON
   const exportRules = () => {
     const filename = `oproxy-${tab}-${new Date().toISOString().slice(0, 10)}.json`;
-    const blob = new Blob([JSON.stringify(shownRules, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(store.rules, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename; a.click();
   };
 
@@ -1514,32 +1309,32 @@ function RulesSurface({ createFrom, target, onThrottled }) {
       try {
         const data = JSON.parse(await file.text());
         const arr = Array.isArray(data) ? data : [data];
-        const endpoint = tab === 'rules' ? '/admin/rule-sets' : tab === 'mapremote' ? '/admin/map-remote-rules' : tab === 'maplocal' ? '/admin/map-local-rules' : '/admin/access-rules';
+        const endpoint = ENDPOINTS[tab];
         const withoutId = rule => JSON.stringify({ ...rule, id: '' });
         // The page may show rules that someone else has deleted meanwhile.
-        const current = await fetchJson(endpoint, null);
-        if (!current) return;
-        const present = new Set(current.map(withoutId));
+        const present = new Set((await readNow(endpoint)).map(withoutId));
         const missing = arr.filter(rule => !present.has(withoutId(rule)));
         const known = arr.length - missing.length;
-        let ok = 0;
+        const failures = [];
         for (const rule of missing) {
-          try { await sendJson(endpoint, 'POST', { ...rule, id: '' }); ok++; }
-          catch (err) { notifyError(`Failed to import "${rule.name || '?'}": ${err.message || err}`); }
+          await sendJson(endpoint, 'POST', { ...rule, id: '' })
+            .catch(err => failures.push(`"${rule.name || '?'}": ${err.message}`));
         }
-        notifyOk(`Imported ${plural(ok, 'rule')}${known ? `, left out ${known} already here` : ''}`);
-        await load();
-      } catch (err) { notifyError(`Invalid JSON: ${err.message}`); }
+        const result = `Imported ${plural(missing.length - failures.length, 'rule')}${known ? `, left out ${known} already here` : ''}`;
+        if (failures.length > 0) notifyError(`${result}. Not imported: ${failures.join('; ')}`);
+        else notifyOk(result);
+        await store.reload();
+      } catch (err) { notifyError(`${file.name} cannot be imported: ${err.message}`); }
     };
     input.click();
   };
 
   const tabs = [
-    { key: 'rules', label: 'Rules', ariaLabel: 'Rule sets', count: ruleSets.length },
-    { key: 'mapremote', label: 'Map Remote', count: mapRemote.length },
-    { key: 'maplocal', label: 'Map Local', count: mapLocal.length },
+    { key: 'rules', label: 'Rules', ariaLabel: 'Rule sets', count: stores.rules.rules.length },
+    { key: 'mapremote', label: 'Map Remote', count: stores.mapremote.rules.length },
+    { key: 'maplocal', label: 'Map Local', count: stores.maplocal.rules.length },
     { key: 'fixtures', label: 'Fixtures' },
-    { key: 'access', label: 'Access', count: access.length },
+    { key: 'access', label: 'Access', count: stores.access.rules.length },
     { key: 'throttle', label: 'Throttling', count: throttle.enabled ? '●' : null },
   ];
 
@@ -1563,11 +1358,11 @@ function RulesSurface({ createFrom, target, onThrottled }) {
       sub="location-based rules evaluated in order on every proxied request"
       tabs={tabs} activeTab={tab} onTab={setTab}
       actions={actions}>
-      {tab === 'rules' && <RuleSetTab rules={ruleSets} onReload={load} editTarget={rsEdit} setEditTarget={setRsEdit} showDisabled={showDisabled} />}
-      {tab === 'mapremote' && <MapRemoteTab rules={mapRemote} onReload={load} editTarget={mrEdit} setEditTarget={setMrEdit} showDisabled={showDisabled} />}
-      {tab === 'maplocal' && <MapLocalTab rules={mapLocal} onReload={load} editTarget={mlEdit} setEditTarget={setMlEdit} showDisabled={showDisabled} />}
-      {tab === 'fixtures' && <FixturesTab onReload={load} />}
-      {tab === 'access' && <AccessTab rules={access} onReload={load} editTarget={acEdit} setEditTarget={setAcEdit} showDisabled={showDisabled} />}
+      {tab === 'rules' && <RuleSetTab store={store} editTarget={rsEdit} setEditTarget={setRsEdit} showDisabled={showDisabled} />}
+      {tab === 'mapremote' && <MapRemoteTab store={store} editTarget={mrEdit} setEditTarget={setMrEdit} showDisabled={showDisabled} />}
+      {tab === 'maplocal' && <MapLocalTab store={store} editTarget={mlEdit} setEditTarget={setMlEdit} showDisabled={showDisabled} />}
+      {tab === 'fixtures' && <FixturesTab />}
+      {tab === 'access' && <AccessTab store={store} editTarget={acEdit} setEditTarget={setAcEdit} showDisabled={showDisabled} />}
       {tab === 'throttle' && <ThrottleControls cfg={throttleDraft || throttle} saved={throttle} onChange={draftThrottle} onSave={saveThrottle} />}
     </SurfaceShell>
   );
@@ -1575,15 +1370,19 @@ function RulesSurface({ createFrom, target, onThrottled }) {
 
 // ─── Throttle ───────────────────────────────────────────────────────────
 
+const THROTTLE_PRESETS = [
+  { name: 'Wifi', latency: 2, downKbps: 30000 },
+  { name: '3G fast', latency: 80, downKbps: 1600 },
+  { name: '3G slow', latency: 200, downKbps: 400 },
+  { name: 'Edge / 2G', latency: 800, downKbps: 240 },
+];
+// The sliders go further when the API or a file has set more.
+const MAX_LATENCY = 1000;
+const MAX_KBPS = 30000;
+
 function ThrottleControls({ cfg, saved, onChange, onSave }) {
   const changed = ['enabled', 'latency', 'downKbps'].some(key => cfg[key] !== saved[key]);
-  const PRESETS = [
-    { id: 'wifi', name: 'Wifi', latency: 2, down: 30000 },
-    { id: '3g-fast', name: '3G fast', latency: 80, down: 1600 },
-    { id: '3g-slow', name: '3G slow', latency: 200, down: 400 },
-    { id: 'edge', name: 'Edge / 2G', latency: 800, down: 240 },
-  ];
-  const applyPreset = (p) => onChange({ ...cfg, enabled: true, preset: p.id, latency: p.latency, downKbps: p.down });
+  const isChosen = p => cfg.enabled && cfg.latency === p.latency && cfg.downKbps === p.downKbps;
   return (
     <div className="throttle-card">
       <div className="head">
@@ -1599,20 +1398,21 @@ function ThrottleControls({ cfg, saved, onChange, onSave }) {
           </div>
         </div>
         <div className="preset-row">
-          {PRESETS.map(p => (
-            <button key={p.id} className={'preset' + (cfg.preset === p.id ? ' on' : '')} onClick={() => applyPreset(p)}>{p.name}</button>
+          {THROTTLE_PRESETS.map(({ name, ...limits }) => (
+            <button key={name} className={'preset' + (isChosen(limits) ? ' on' : '')} aria-pressed={isChosen(limits)}
+              onClick={() => onChange({ enabled: true, ...limits })}>{name}</button>
           ))}
         </div>
       </div>
       <div className="body">
         <div className="throttle-row">
           <div className="label">latency</div>
-          <input type="range" aria-label="Throttle latency milliseconds" min={0} max={1000} value={cfg.latency} onChange={e => onChange({ ...cfg, latency: +e.target.value, preset: 'custom' })} />
+          <input type="range" aria-label="Throttle latency milliseconds" min={0} max={Math.max(MAX_LATENCY, saved.latency)} value={cfg.latency} onChange={e => onChange({ ...cfg, latency: +e.target.value })} />
           <div className="val">{cfg.latency} ms</div>
         </div>
         <div className="throttle-row">
           <div className="label">download</div>
-          <input type="range" aria-label="Throttle download kilobits per second" min={0} max={30000} value={cfg.downKbps} onChange={e => onChange({ ...cfg, downKbps: +e.target.value, preset: 'custom' })} />
+          <input type="range" aria-label="Throttle download kilobits per second" min={0} max={Math.max(MAX_KBPS, saved.downKbps)} value={cfg.downKbps} onChange={e => onChange({ ...cfg, downKbps: +e.target.value })} />
           <div className="val">{cfg.downKbps ? cfg.downKbps + ' kbps' : '∞'}</div>
         </div>
       </div>
@@ -1625,8 +1425,6 @@ function ThrottleControls({ cfg, saved, onChange, onSave }) {
 }
 
 // ─── Breakpoints surface ───────────────────────────────────────────────
-const BP_INITIAL = [];
-
 // ── Breakpoint modal ────────────────────────────────────────────────────
 
 const EMPTY_BP_LOC = {
@@ -1642,16 +1440,20 @@ const EMPTY_BP_LOC = {
   mode: 'glob',
 };
 
+const BREAKPOINT_TIERS = [
+  { value: 'body', label: 'Body', hint: 'Waits for the whole body, then lets you change it and the headers.' },
+  { value: 'head', label: 'Head', hint: 'Lets you change the headers. The body is not waited for, so this also works for streams.' },
+  { value: 'frame', label: 'Frame', hint: 'Holds each WebSocket message or gRPC message by itself.' },
+  { value: 'tunnel', label: 'Tunnel', hint: 'Holds a CONNECT or SOCKS5 tunnel before it opens.' },
+];
+
 function BreakpointModal({ rule, onClose, onSave }) {
   const isNew = !rule?.id;
   const [loc, setLoc] = React.useState(rule?.location || EMPTY_BP_LOC);
   const [bpType, setBpType] = React.useState(rule?.bp_type || 'Request');
   const [tier, setTier] = React.useState(rule?.tier || 'body');
   const lbl = { fontSize: 12, color: 'var(--text-faint)', whiteSpace: 'nowrap' };
-  const save = async () => {
-    try { await onSave({ location: loc, bp_type: bpType, tier }); }
-    catch (e) { notifyError(e.message || e); }
-  };
+  const save = () => onSave({ location: loc, bp_type: bpType, tier });
   return (
     <Modal title={isNew ? 'Add breakpoint' : 'Edit breakpoint'} onClose={onClose} onSave={save}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
@@ -1660,143 +1462,172 @@ function BreakpointModal({ rule, onClose, onSave }) {
           <option value="Request">Requests</option>
           <option value="Response">Responses</option>
         </select>
-        <span style={{ ...lbl, marginLeft: 6 }}>tier</span>
-        <select className="cmp-input" style={{ width: 'auto' }} value={tier} onChange={e => {
+        <span style={{ ...lbl, marginLeft: 6 }}>to edit</span>
+        <select className="cmp-input" style={{ width: 'auto' }} aria-label="What a breakpoint holds" value={tier} onChange={e => {
           const nextTier = e.target.value;
           setTier(nextTier);
           if (nextTier === 'frame') setLoc(prev => applyTrafficKind(prev, 'websocket'));
           if (nextTier === 'tunnel') setLoc(prev => applyTrafficKind(prev, 'tunnel'));
         }}>
-          <option value="body">Body</option>
-          <option value="head">Head</option>
-          <option value="frame">Frame</option>
-          <option value="tunnel">Tunnel</option>
+          {BREAKPOINT_TIERS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
         </select>
         <span style={{ ...lbl, marginLeft: 6 }}>matching</span>
       </div>
+      <p className="dialog-note" style={{ margin: '0 0 10px' }}>{BREAKPOINT_TIERS.find(({ value }) => value === tier)?.hint}</p>
       <LocationEditor loc={loc} onChange={setLoc} />
     </Modal>
   );
 }
 
+/** Messages as they were changed here but not sent on yet, by id. They outlive a visit to another page. */
+let keptEdits = {};
+
+const PENDING_URL = '/admin/breakpoints/pending';
+
+/** The held message as text, for people to change. */
+const editable = ({ status, headers, body, body_encoding: encoding }) => ({
+  status, headers: headersToText(headers), body: body || '', binary: !!encoding, edited: false,
+});
+
+function HeldMessage({ held, edit, onEdit, onResolve }) {
+  const [open, setOpen] = React.useState(!!edit);
+  const isRequest = !!held.context.Request;
+  const message = held.context.Request || held.context.Response;
+  const shown = edit || editable(message);
+  const change = part => onEdit({ ...shown, ...part, edited: true });
+  const address = message.uri || message.request_uri || '';
+  const kind = isRequest ? message.method : 'RESP';
+  return (
+    <>
+      <div className="qrow" style={{ cursor: 'pointer' }} onClick={() => setOpen(!open)}>
+        <span className="cell-method" data-m={kind} style={{ fontSize: 11 }}>{kind}</span>
+        <span className="tag-badge bp">BP</span>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="url">
+            {/* Proxied requests carry the full URL, others only the path. */}
+            {!/^\w+:\/\//.test(address) && <span className="host">{message.host || ''}</span>}
+            <span className="path">{window.redactText(address)}</span>
+          </div>
+          <div className="when">{isRequest ? 'Request' : `Response ${message.status}`}{shown.edited && ' · changed, not sent yet'}</div>
+        </div>
+        <div className="acts" onClick={e => e.stopPropagation()}>
+          <button className="btn sm ghost" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Close' : 'View and edit'}</button>
+          <button className="btn sm" onClick={() => onResolve('drop')}>Abort</button>
+          <button className="btn sm primary" onClick={() => onResolve(shown.edited ? 'modify' : 'continue')}><Icon name="resume" size={10} /> {shown.edited ? 'Resume with changes' : 'Resume'}</button>
+        </div>
+      </div>
+      {open && (
+        <div className="held-editor">
+          {!isRequest && (
+            <label className="status-field">Status
+              <input className="cmp-input" type="number" min="100" max="999" value={shown.status} onChange={e => change({ status: e.target.value })} />
+            </label>
+          )}
+          <div className="held-fields">
+            <label>
+              <span>{isRequest ? 'Request Body' : 'Response Body'}{shown.binary && ' (binary, read-only)'}</span>
+              <textarea className="cmp-input" rows={14}
+                readOnly={shown.binary}
+                title={shown.binary ? 'Binary body, shown as base64. It is passed on unchanged.' : undefined}
+                value={shown.body}
+                onChange={e => change({ body: e.target.value })}
+                placeholder="(empty body)" />
+            </label>
+            <label>
+              <span>Headers (Name: Value, one per line)</span>
+              <textarea className="cmp-input" rows={14}
+                value={shown.headers}
+                onChange={e => change({ headers: e.target.value })}
+                placeholder="Content-Type: application/json" />
+            </label>
+          </div>
+          <div style={{ display: 'flex', gap: 8, marginTop: 10, justifyContent: 'flex-end' }}>
+            <button className="btn sm" onClick={() => onResolve('drop')}>Abort</button>
+            <button className="btn sm" onClick={() => onResolve('continue')}>Resume unchanged</button>
+            <button className="btn sm primary" onClick={() => onResolve('modify')}>Modify &amp; Resume</button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** What is sent on for a held message. Throws if the changes cannot be read. */
+function resolution(held, action, edit) {
+  if (action !== 'modify' || !edit) return { action: action === 'modify' ? 'continue' : action };
+  const [[kind, message]] = Object.entries(held.context);
+  const status = Number(edit.status);
+  if (kind === 'Response' && !(Number.isInteger(status) && status >= 100 && status <= 999)) {
+    throw new Error('The status has to be a number from 100 to 999');
+  }
+  return {
+    action,
+    context: { [kind]: { ...message, ...(kind === 'Response' && { status }), headers: headersFromText(edit.headers), body: edit.body } },
+  };
+}
+
+function breakpointRow(rule) {
+  const loc = rule.location || {};
+  return {
+    id: rule.id,
+    name: [loc.host, loc.path, loc.query].filter(Boolean).join(' · ') || 'any',
+    match: summarizeLocation(loc),
+    action: rule.bp_type,
+    meta: `${rule.tier || 'body'} · ${loc.mode || 'glob'}`,
+    on: !!rule.enabled,
+    rule,
+  };
+}
+
 function BreakpointsSurface({ createFrom }) {
-  const [bps, setBps] = React.useState(BP_INITIAL);
-  const [pending, setPending] = React.useState([]);
+  const store = useRules('/admin/breakpoints');
+  const bps = store.rules.map(breakpointRow);
+  const active = bps.filter(row => row.on);
+  const [paused, setPaused] = React.useState([]);
   const [diagnostics, setDiagnostics] = React.useState([]);
   const [bpEdit, setBpEdit] = React.useState(undefined); // undefined=closed, null=new, obj=editing
-  const [expandedId, setExpandedId] = React.useState(null);
-  const [editContexts, setEditContexts] = React.useState({}); // id -> {body, headers}
+  const [edits, setEdits] = React.useState(keptEdits);
+  React.useEffect(() => { keptEdits = edits; }, [edits]);
   const [diagOpen, setDiagOpen] = React.useState(false);
 
-  const parseBps = React.useCallback((rules) => (rules || []).map(r => {
-    const loc = r.location || {};
-    const name = [loc.host, loc.path, loc.query].filter(Boolean).join(' · ') || 'any';
-    return { name, match: summarizeLocation(loc), action: r.bp_type, meta: `${r.tier || 'body'} · ${loc.mode || 'glob'}`, on: !!r.enabled, raw: r };
-  }), []);
-
   const loadPending = React.useMemo(() => inOrder(() => Promise.all([
-    fetchJson('/admin/breakpoints/pending', []),
-    fetchJson('/admin/breakpoints/diagnostics', []),
+    fetchJson(PENDING_URL, null),
+    fetchJson('/admin/breakpoints/diagnostics', null),
   ]), ([held, diag]) => {
-    setPending(held || []);
-    setDiagnostics((diag || []).slice(-5).reverse());
+    if (held) {
+      setPaused(held);
+      setEdits(all => Object.fromEntries(Object.entries(all).filter(([id]) => held.some(one => one.id === id))));
+    }
+    if (diag) setDiagnostics(diag.slice(-5).reverse());
   }), []);
-
-  const load = React.useCallback(async () => {
-    const [rules] = await Promise.all([fetchJson('/admin/breakpoints', []), loadPending()]);
-    setBps(parseBps(rules));
-  }, [parseBps, loadPending]);
 
   // Pre-fill from create-from-session action
   React.useEffect(() => { if (createFrom) setBpEdit(createFrom); }, [createFrom]);
 
   React.useEffect(() => {
-    load();
+    loadPending();
     return onSessionChanges(loadPending);
-  }, [load, loadPending]);
+  }, [loadPending]);
 
-  const paused = pending;
+  const saveBp = async (rule) => { if (await store.save(bpEdit, rule)) setBpEdit(undefined); };
 
-  // Expand a pending row and initialise its edit state from context
-  const expandPending = (id) => {
-    setExpandedId(prev => {
-      if (prev === id) return null;
-      const item = pending.find(p => p.id === id);
-      if (item && !editContexts[id]) {
-        const ctx = item.context?.Request || item.context?.Response;
-        if (ctx) {
-          const headersStr = headerEntries(ctx.headers).map(([k, v]) => `${k}: ${v}`).join('\n');
-          setEditContexts(prev2 => ({ ...prev2, [id]: { body: ctx.body || '', binary: !!ctx.body_encoding, headers: headersStr } }));
-        }
-      }
-      return id;
-    });
-  };
-
-  const saveBp = async (data) => {
-    if (bpEdit?.id) {
-      await sendJson(`/admin/breakpoints/${encodeURIComponent(bpEdit.id)}`, 'PUT', { ...bpEdit, ...data }).catch(e => notifyError(e.message || e));
-    } else {
-      await sendJson('/admin/breakpoints', 'POST', { id: '', ...data, enabled: true }).catch(e => notifyError(e.message || e));
-    }
-    setBpEdit(undefined);
-    await load();
-  };
-  const deleteBreakpoint = async (_i, row) => {
-    if (!await confirmAction('Delete this breakpoint?', 'Delete', 'danger')) return;
-    await sendJson(`/admin/breakpoints/${encodeURIComponent(row.raw.id)}`, 'DELETE').catch(e => notifyError(e.message || e));
-    await load();
-  };
-  const toggleBreakpoint = async (_i, enabled) => {
-    const row = bps[_i];
-    if (!row?.raw?.id) return;
-    await sendJson(`/admin/breakpoints/${encodeURIComponent(row.raw.id)}`, 'PUT', { ...row.raw, enabled }).catch(e => notifyError(e.message || e));
-    await load();
+  const sendOn = (held, action) => sendJson(`${PENDING_URL}/${encodeURIComponent(held.id)}/resolve`, 'POST', resolution(held, action, edits[held.id]));
+  /** Changes stay on screen if they cannot be sent. */
+  const resolve = async (held, action) => {
+    try { await sendOn(held, action); } catch (error) { notifyError(error); }
+    await loadPending();
   };
   const disableAll = async () => {
-    await Promise.all(
-      bps.filter(row => row.on).map(row =>
-        sendJson(`/admin/breakpoints/${encodeURIComponent(row.raw.id)}`, 'PUT', { ...row.raw, enabled: false })
-          .catch(e => notifyError(e.message || e))
-      )
-    );
-    const heldNow = await fetchJson('/admin/breakpoints/pending', pending);
-    await Promise.all(
-      (heldNow || []).map(held =>
-        sendJson(`/admin/breakpoints/pending/${encodeURIComponent(held.id)}/resolve`, 'POST', { action: 'continue' })
-          .catch(e => notifyError(e.message || e))
-      )
-    );
-    await load();
-  };
-
-  const resolvePending = async (id, action) => {
-    let body = { action };
-    if (action === 'modify') {
-      const item = pending.find(p => p.id === id);
-      const ec = editContexts[id];
-      if (item && ec) {
-        const isRequest = !!item.context?.Request;
-        const origCtx = item.context?.Request || item.context?.Response || {};
-        const headers = (ec.headers || '').split('\n')
-          .map(line => [line, line.indexOf(':')])
-          .filter(([, colon]) => colon > 0)
-          .map(([line, colon]) => [line.slice(0, colon).trim(), line.slice(colon + 1).trim()]);
-        const modCtx = { ...origCtx, body: ec.body, headers: headersFromEntries(headers) };
-        body = { action: 'modify', context: isRequest ? { Request: modCtx } : { Response: modCtx } };
-      } else {
-        body = { action: 'continue' };
-      }
-    }
-    await sendJson(`/admin/breakpoints/pending/${encodeURIComponent(id)}/resolve`, 'POST', body).catch(e => notifyError(e.message || e));
-    setEditContexts(prev => { const n = { ...prev }; delete n[id]; return n; });
-    setExpandedId(null);
+    const held = await fetchJson(PENDING_URL, paused);
+    if (held.length > 0 && !await confirmAction(`Disable all breakpoints? This also sends on ${plural(held.length, 'held message')} unchanged.`, 'Disable all')) return;
+    await Promise.all(active.map(({ id }) => store.change(id, { enabled: false })));
+    await Promise.all((await fetchJson(PENDING_URL, held)).map(one => sendOn(one, 'continue').catch(notifyError)));
     await loadPending();
   };
 
   const actions = (
     <>
-      <button className="btn ghost" onClick={disableAll}>Disable all</button>
+      <button className="btn ghost" disabled={active.length === 0} onClick={disableAll}>Disable all</button>
       <button className="btn primary" onClick={() => setBpEdit(null)}><span style={{ fontSize: 14, lineHeight: 0 }}>＋</span> Add breakpoint</button>
     </>
   );
@@ -1804,76 +1635,20 @@ function BreakpointsSurface({ createFrom }) {
   return (
     <SurfaceShell
       title="Breakpoints"
-      sub={`${paused.length} request${paused.length === 1 ? '' : 's'} currently held · ${bps.filter(b => b.on).length} of ${bps.length} rules active`}
+      sub={`${plural(paused.length, 'message')} held · ${active.length} of ${plural(bps.length, 'rule')} active`}
       actions={actions}>
       <div style={{ padding: '16px 16px 8px' }}>
         <div style={{ fontSize: 10.5, color: 'var(--text-faint)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 8 }}>
-          Live queue · paused requests
+          Held now
         </div>
       </div>
       <div className="queue">
-        {paused.length === 0 && <div className="empty-q">No requests are paused. Triggering rules will hold them here.</div>}
-        {paused.map(s => {
-          const isReq = !!s.context?.Request;
-          const ctx = s.context?.Request || s.context?.Response || s;
-          const isExpanded = expandedId === s.id;
-          const ec = editContexts[s.id] || { body: '', headers: '' };
-          return (
-            <React.Fragment key={s.id}>
-              <div className="qrow" style={{ cursor: 'pointer' }} onClick={() => expandPending(s.id)}>
-                <span className="cell-method" data-m={ctx.method || (isReq ? 'GET' : 'RESP')} style={{ fontSize: 11 }}>
-                  {ctx.method || (isReq ? 'GET' : 'RESP')}
-                </span>
-                <span className="tag-badge bp">BP</span>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div className="url">
-                    {/* Proxied requests carry the full URL, others only the path. */}
-                    {!/^\w+:\/\//.test(ctx.uri || ctx.request_uri) && <span className="host">{ctx.host || ''}</span>}
-                    <span className="path">{window.redactText(ctx.uri || ctx.request_uri || '')}</span>
-                  </div>
-                  <div className="when">
-                    {isReq ? 'request' : `response ${ctx.status || ''}`} · held · {s.bp_type || ''} {isExpanded ? '▾' : '▸'}
-                  </div>
-                </div>
-                <div className="acts" onClick={e => e.stopPropagation()}>
-                  <button className="btn sm" onClick={() => resolvePending(s.id, 'drop')}>Abort</button>
-                  <button className="btn sm primary" onClick={() => resolvePending(s.id, ec.edited ? 'modify' : 'continue')}><Icon name="resume" size={10} /> {ec.edited ? 'Resume with changes' : 'Resume'}</button>
-                </div>
-              </div>
-              {isExpanded && (
-                <div style={{ background: 'var(--surface-2)', padding: '10px 16px 14px', borderBottom: '1px solid var(--border)' }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                    <div>
-                      <div style={{ fontSize: 11, color: 'var(--text-faint)', marginBottom: 4 }}>
-                        {isReq ? 'Request Body' : 'Response Body'}{ec.binary && ' (binary, read-only)'}
-                      </div>
-                      <textarea className="cmp-input" rows={5}
-                        style={{ width: '100%', resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, boxSizing: 'border-box' }}
-                        readOnly={ec.binary}
-                        title={ec.binary ? 'Binary body, shown as base64. It is passed on unchanged.' : undefined}
-                        value={ec.body}
-                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, body: e.target.value, edited: true } }))}
-                        placeholder="(empty body)" />
-                    </div>
-                    <div>
-                      <div style={{ fontSize: 11, color: 'var(--text-faint)', marginBottom: 4 }}>Headers <span style={{ opacity: 0.6 }}>(Name: Value, one per line)</span></div>
-                      <textarea className="cmp-input" rows={5}
-                        style={{ width: '100%', resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12, boxSizing: 'border-box' }}
-                        value={ec.headers}
-                        onChange={e => setEditContexts(prev => ({ ...prev, [s.id]: { ...ec, headers: e.target.value, edited: true } }))}
-                        placeholder="Content-Type: application/json" />
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, marginTop: 10, justifyContent: 'flex-end' }}>
-                    <button className="btn sm" onClick={() => resolvePending(s.id, 'drop')}>Abort</button>
-                    <button className="btn sm" onClick={() => resolvePending(s.id, 'continue')}>Resume unchanged</button>
-                    <button className="btn sm primary" onClick={() => resolvePending(s.id, 'modify')}>Modify &amp; Resume</button>
-                  </div>
-                </div>
-              )}
-            </React.Fragment>
-          );
-        })}
+        {paused.length === 0 && <div className="empty-q">Nothing is held. Requests and replies that match a rule below wait here.</div>}
+        {paused.map(held => (
+          <HeldMessage key={held.id} held={held} edit={edits[held.id]}
+            onEdit={edit => setEdits(all => ({ ...all, [held.id]: edit }))}
+            onResolve={action => resolve(held, action)} />
+        ))}
       </div>
       {/* Diagnostics — collapsible, shown above rules */}
       {diagnostics.length > 0 && (
@@ -1909,9 +1684,9 @@ function BreakpointsSurface({ createFrom }) {
       </div>
       <RuleTable
         rows={bps}
-        onToggle={toggleBreakpoint}
-        onEdit={(i, row) => setBpEdit(row.raw)}
-        onDelete={deleteBreakpoint}
+        onToggle={({ id }, enabled) => store.change(id, { enabled })}
+        onEdit={row => setBpEdit(row.rule)}
+        onDelete={({ id }) => store.remove(id, 'Delete this breakpoint?')}
       />
       {bpEdit !== undefined && (
         <BreakpointModal

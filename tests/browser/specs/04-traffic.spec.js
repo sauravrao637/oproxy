@@ -32,7 +32,7 @@ test.describe('Traffic view', () => {
     await page.goto('/');
     await expect(page.locator('tbody tr')).toHaveCount(1, { timeout: 10000 });
 
-    const search = page.getByPlaceholder('Filter requests by method, host, path, status, or tag');
+    const search = page.getByPlaceholder(/Filter requests/);
     await page.keyboard.press('Control+f');
     await expect(search).toBeFocused();
 

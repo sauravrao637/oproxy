@@ -330,6 +330,9 @@ async fn browsers_sign_in_with_the_token() {
         let reply = browser.get(format!("{}/{public}", app.base)).send().await;
         assert_eq!(reply.unwrap().status(), 200, "{public}");
     }
+    let page = browser.get(format!("{}/login", app.base)).send().await;
+    let page = page.unwrap().text().await.unwrap();
+    assert!(page.contains(r#"<img src="/icons/icon.svg""#), "{page}");
     // Scripts could do nothing with a page.
     assert_eq!(ask("*/*", "").await.unwrap().status(), 401);
 
@@ -349,6 +352,25 @@ async fn browsers_sign_in_with_the_token() {
     let cookie = reply.headers()["set-cookie"].to_str().unwrap();
     let cookie = cookie.split(';').next().unwrap();
     assert_eq!(ask("*/*", cookie).await.unwrap().status(), 200);
+    // Going back must not look like being signed out.
+    let back = browser.get(format!("{}/login?next=/a", app.base));
+    let reply = back.header("cookie", cookie).send().await.unwrap();
+    assert_eq!(location(&reply), "/a");
+    // Links to the sign-in page must not lead anywhere else, however browsers read them.
+    for (next, page) in [
+        ("//b.test", "/"),
+        ("/%5Cb.test", "/"),
+        ("/%09/b.test", "/"),
+        ("/.//b.test", "/"),
+        ("https://b.test", "/"),
+        ("/login%3Ferror=1", "/"),
+        ("/a%0D%0Ax:1", "/ax:1"),
+        ("/%3Fa=1%23rules", "/?a=1#rules"),
+    ] {
+        let link = browser.get(format!("{}/login?next={next}", app.base));
+        let reply = link.header("cookie", cookie).send().await.unwrap();
+        assert_eq!(location(&reply), page, "{next}");
+    }
 
     drop(app);
     let _ = std::fs::remove_dir_all(directory);

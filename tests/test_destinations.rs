@@ -125,11 +125,12 @@ async fn proxy_variables_do_not_decide_where_traffic_goes() {
     let (webhook, called) = origin().await;
     let hook = json!({"url": format!("http://{webhook}/"), "events": ["request_captured"], "enabled": true});
     let hooks = format!("{}/admin/webhooks", app.base);
-    let reply = app.client.post(hooks).json(&hook).send().await.unwrap();
-    assert!(
-        reply.status().is_success(),
-        "{}",
-        reply.text().await.unwrap()
+    let reply = app.client.post(&hooks).json(&hook).send().await.unwrap();
+    let created: serde_json::Value = reply.error_for_status().unwrap().json().await.unwrap();
+    let all = app.client.get(&hooks).send().await.unwrap();
+    assert_eq!(
+        all.json::<serde_json::Value>().await.unwrap()[0]["id"],
+        created["id"]
     );
 
     let (server, taken) = origin().await;
