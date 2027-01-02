@@ -287,6 +287,12 @@ function phasesOf(metrics) {
   return { held: Math.max(0, total - firstByte - body), dns, tcp, tls, wait: Math.max(0, firstByte - setup), body };
 }
 
+/** Otherwise the client got an error of oproxy, and its status already tells. */
+function brokeOff(flow = [], status) {
+  const passedOn = flow.some(event => event.type === 'response_received' && event.status === status);
+  return (passedOn && flow.find(event => event.type === 'failed')?.message) || null;
+}
+
 function adaptExchange(exchange, idx) {
   const req = exchange.request || {};
   const res = exchange.response || null;
@@ -354,6 +360,8 @@ function adaptExchange(exchange, idx) {
     paused,
     pending,
     unfinished: paused || pending || arriving,
+    // Why the reply ended too early, although it began well.
+    brokeOff: brokeOff(exchange.flow, status),
     note: exchange.note || '',
     // Captured WebSocket frames (empty for non-WS exchanges).
     wsFrames,
@@ -610,6 +618,9 @@ function normalizeWorkspaceSort(sort) {
   return SORT_VALUES[key] ? { key, dir: sort.dir === 'asc' ? 'asc' : 'desc' } : DEFAULT_SORT;
 }
 
+/** The page that the address names, if any. */
+const pageInAddress = () => [window.location.hash.slice(1)].find(page => WORKSPACE_SURFACES.has(page));
+
 function workspaceViewSnapshot({ activeRail, search, regexMode, methodFilter, statusFilter, wireFilter, appFilter, hostFocus, hostFilter, sort, viewMode, selectedId }) {
   return {
     active_surface: WORKSPACE_SURFACES.has(activeRail) ? activeRail : 'sessions',
@@ -673,6 +684,9 @@ function changedParts(prev, next) {
   return Object.fromEntries(parts);
 }
 
+/** The details get 560 px, unless the list would be left with too little. */
+const defaultSplit = () => ({ detailW: Math.min(560, Math.round((window.innerWidth - 176) * 0.44)), detailH: 360 });
+
 const NO_SESSIONS = { total: 0, overview: { status_buckets: {}, hosts: {}, bytes: 0 }, queryError: null };
 
 function App() {
@@ -701,6 +715,17 @@ function App() {
   const [proxyDown, setProxyDown] = React.useState(false);
   const [sort, setSort] = React.useState(DEFAULT_SORT);
   const [activeRail, setActiveRail] = React.useState('sessions');
+  const [workspaceHydrated, setWorkspaceHydrated] = React.useState(false);
+  // Pages are in the browser's history, so Back returns to the one before.
+  React.useEffect(() => {
+    if (!workspaceHydrated || pageInAddress() === activeRail) return;
+    window.history[pageInAddress() ? 'pushState' : 'replaceState'](null, '', `#${activeRail}`);
+  }, [workspaceHydrated, activeRail]);
+  React.useEffect(() => {
+    const follow = () => { if (pageInAddress()) setActiveRail(pageInAddress()); };
+    window.addEventListener('popstate', follow);
+    return () => window.removeEventListener('popstate', follow);
+  }, []);
   // The tab of the Rules page to open. A new object asks for it again.
   const [rulesTab, setRulesTab] = React.useState(null);
   React.useEffect(() => { if (activeRail !== 'rules') setRulesTab(null); }, [activeRail]);
@@ -725,9 +750,8 @@ function App() {
   const [sessionMeta, setSessionMeta] = React.useState(NO_SESSIONS);
   const [renderLimit, setRenderLimit] = React.useState(SESSION_RENDER_PAGE_SIZE);
   const [detailById, setDetailById] = React.useState({});
-  const [workspaceHydrated, setWorkspaceHydrated] = React.useState(false);
   const mainRef = React.useRef(null);
-  const [splitSize, setSplitSize] = React.useState({ detailW: 560, detailH: 360 });
+  const [splitSize, setSplitSize] = React.useState(defaultSplit);
   const listTimeRef = React.useRef(null);     // the server's time of the last session list
   const listQueueRef = React.useRef({ last: Promise.resolve(), waiting: {} });
   const sessionsRef = React.useRef([]);        // always-current sessions array (no stale closure)
@@ -744,6 +768,7 @@ function App() {
   const applyWorkspaceState = React.useCallback((workspace) => {
     const snapshot = workspaceSnapshotFromState(workspace);
     const { methods, status_buckets } = snapshot.sessions_view;
+    const firstLoad = !workspaceSnapshotRef.current;
     workspaceSnapshotRef.current = {
       ...snapshot,
       sessions_view: {
@@ -752,7 +777,7 @@ function App() {
         status_buckets: status_buckets.length === 0 ? STATUS_BUCKETS : status_buckets,
       },
     };
-    setActiveRail(snapshot.active_surface);
+    setActiveRail((firstLoad && pageInAddress()) || snapshot.active_surface);
     const rulesTabHint = workspace?.feature_views?.rules?.tab;
     if (rulesTabHint) setRulesTab({ tab: rulesTabHint });
     setSearch(snapshot.sessions_view.query);
@@ -837,8 +862,7 @@ function App() {
       const rows = new Map(sessionsRef.current.map(s => [s.id, s]));
       hidden.forEach(id => rows.delete(id));
       for (const ex of updated) rows.set(ex.id, adaptExchange(ex, (rows.get(ex.id)?.idx || rows.size + 1) - 1));
-      // The oldest sessions make room for new ones once oproxy holds enough, and
-      // all are gone after a restart.
+      // Nothing says which sessions are gone after a restart.
       if (rows.size > total) return void loadSessions();
       const changed = [...hidden, ...updated.map(ex => ex.id)];
       if (changed.length === 0) return;
@@ -1159,9 +1183,12 @@ function App() {
         setTweak('theme', t.theme === 'dark' ? 'light' : 'dark');
         return;
       }
-      if (mod && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) {
+      if (mod && ['k', 'f'].includes(e.key.toLowerCase())) {
+        const filter = document.querySelector('.tb-search input');
+        // In the details and on other pages, the browser's own search is the one that helps.
+        if (!filter || (e.key.toLowerCase() === 'f' && e.target.closest?.('.detail-body'))) return;
         e.preventDefault();
-        document.querySelector('.tb-search input')?.focus();
+        filter.focus();
         return;
       }
       if (mod && e.key.toLowerCase() === 'b') {
@@ -1310,6 +1337,9 @@ function App() {
     for (const source of sources) await replay(source).catch(error => failures.push(error.message));
     if (failures.length > 0) {
       notifyError(`${failures.length === 1 ? 'Replay failed' : `${failures.length} replays failed`}: ${[...new Set(failures)].join(' ')}`);
+    }
+    if (failures.length === 0) {
+      notifyOk(sources.length === 1 ? 'Replayed. The new session is in the list.' : `Replayed ${sources.length} requests. The new sessions are in the list.`);
     }
     await loadSessions();
   };
@@ -1479,7 +1509,9 @@ function App() {
         regexMode={regexMode} setRegexMode={setRegexMode}
         theme={t.theme} setTheme={(v) => setTweak('theme', v)}
         onClear={async () => {
-          if (!await confirmAction('Clear all captured sessions?', 'Clear', 'danger')) return;
+          const running = sessions.filter(s => s.unfinished).length;
+          const question = `Clear all captured sessions?${running ? ` ${plural(running, 'request')} still running will go on, but no longer show here.` : ''}`;
+          if (!await confirmAction(question, 'Clear', 'danger')) return;
           try { await sendJson('/admin/sessions', 'DELETE'); }
           catch (e) { notifyError(e); return; }
           setSessions([]);
@@ -1495,24 +1527,27 @@ function App() {
         onSaved={() => setShowSaved(true)}
       />
 
-      <div className="body">
+      <div className="notices">
         {tinyViewport && (
-          <div className="warn-strip" style={{ margin: 8, gridColumn: '1 / -1', alignSelf: 'start' }}>
+          <div className="warn-strip">
             Window height is very small. Enlarge the app window and press <code>Ctrl+0</code> to reset zoom.
           </div>
         )}
         {proxyDown && (
-          <div className="proxy-down-banner" style={{ gridColumn: '1 / -1', alignSelf: 'start' }}>
+          <div className="proxy-down-banner">
             <span className="dot" />
             Proxy unreachable — reconnecting…
           </div>
         )}
+      </div>
+
+      <div className="body">
         <LeftRail active={activeRail} held={runtime.breakpointHeld} onChange={setActiveRail} />
 
         <div
           ref={mainRef}
           className="main"
-          data-split={split}
+          data-split={activeRail === 'sessions' && !selected ? undefined : split}
           style={{
             '--detail-w': `${splitSize.detailW}px`,
             '--detail-h': `${splitSize.detailH}px`,
@@ -1548,7 +1583,7 @@ function App() {
                     >
                       Compare
                     </button>
-                    <button className="btn sm ghost" onClick={() => setBulkSel(new Set())}>Clear</button>
+                    <button className="btn sm ghost" onClick={() => setBulkSel(new Set())}>Deselect</button>
                   </div>
                 )}
                 {viewMode === 'sequence' ? (
@@ -1588,21 +1623,23 @@ function App() {
                   </div>
                 )}
               </div>
-              <div
-                className="divider"
-                role="separator"
-                aria-orientation={split === 'vertical' ? 'vertical' : 'horizontal'}
-                title="Drag to resize request details"
-                onPointerDown={startSplitResize}
-                onDoubleClick={() => setSplitSize({ detailW: 560, detailH: 360 })}
-              />
-              <DetailPanel
-                session={selected}
-                onClose={() => setSelectedId(null)}
-                onCopyAs={copySessionAs}
-                onReplay={replaySession}
-                onOpenInCompose={openSessionInCompose}
-              />
+              {selected && <>
+                <div
+                  className="divider"
+                  role="separator"
+                  aria-orientation={split === 'vertical' ? 'vertical' : 'horizontal'}
+                  title="Drag to resize request details"
+                  onPointerDown={startSplitResize}
+                  onDoubleClick={() => setSplitSize(defaultSplit())}
+                />
+                <DetailPanel
+                  session={selected}
+                  onClose={() => setSelectedId(null)}
+                  onCopyAs={copySessionAs}
+                  onReplay={replaySession}
+                  onOpenInCompose={openSessionInCompose}
+                />
+              </>}
             </>
           )}
           {activeRail === 'dashboard' && <ProtocolDashboard />}
@@ -1778,7 +1815,7 @@ function TopBar({ liveRefresh, setLiveRefresh, search, setSearch, searchError, r
           <span className="ico-left"><Icon name="search" size={14} stroke={1.6} /></span>
           <input
             aria-label={regexMode ? 'Regex filter requests' : 'Filter requests'}
-            placeholder={regexMode ? 'Regex filter' : 'Filter requests by method, host, path, status, or tag'}
+            placeholder={regexMode ? 'Regex filter' : 'Filter requests by address, status, headers, or body'}
             value={search}
             aria-invalid={!!searchError}
             title={searchError || 'Words that must all appear. Try host:api, method:post, status:4xx or tag:mock'}

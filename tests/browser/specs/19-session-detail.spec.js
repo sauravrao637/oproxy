@@ -60,6 +60,6 @@ test.describe('Session detail panel', () => {
     await expect(page.getByTitle('Close panel')).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByTitle('Close panel')).toHaveCount(0);
-    await expect(page.locator('.detail-panel')).toContainText('Select a session');
+    await expect(page.locator('.detail-panel')).toHaveCount(0);
   });
 });

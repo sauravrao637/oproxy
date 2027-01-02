@@ -244,12 +244,50 @@ test.describe('Session details', () => {
     ]);
   });
 
+  test('a JSON body has colours, a good file name, and can be searched by the browser', async ({ page }) => {
+    await show(page, sampleSession({ responseHeaders: { 'content-type': 'application/problem+json' }, responseBody: '{"token":"x","ok":true}' }));
+    await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
+    await expect(page.locator('.code .key', { hasText: '"ok"' })).toBeVisible();
+    const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: /^Download Response Body/ }).click()]);
+    expect(download.suggestedFilename()).toBe('response-body-redacted.json');
+
+    // Nothing takes Ctrl+F from the browser while the focus is in the details.
+    await page.evaluate(() => window.addEventListener('keydown', e => { window.taken = e.defaultPrevented; }));
+    await page.locator('.code-body').click();
+    await page.keyboard.press('Control+f');
+    expect(await page.evaluate(() => window.taken)).toBe(false);
+    await page.locator('.list-panel tbody tr').click();
+    await page.keyboard.press('Control+f');
+    await expect(page.getByLabel('Filter requests')).toBeFocused();
+  });
+
+  test('a body of megabytes opens without freezing the page, and the browser finds text in it', async ({ page }) => {
+    const users = Array.from({ length: 45_000 }, (_, id) => ({ id, name: `user ${id}`, ok: true, note: 'x'.repeat(50) }));
+    await show(page, sampleSession({ responseHeaders: { 'content-type': 'application/json' }, responseBody: JSON.stringify(users) }));
+    const before = Date.now();
+    await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
+    await expect(page.locator('.code-body')).toContainText('"user 0"');
+    await page.evaluate(() => new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(drawn))));
+    expect(Date.now() - before).toBeLessThan(3000);
+    expect(await page.evaluate(() => window.find('"user 44000"'))).toBe(true);
+  });
+
+  test('details tell the time in one zone, and that compression was undone', async ({ page }) => {
+    const metrics = { latency_ms: 1, request_size_bytes: 1, response_size_bytes: 31, status_code: 200, ttfb_ms: 1, body_ms: 0, content_encoding: 'gzip', encoded_size_bytes: 51 };
+    await show(page, sampleSession({ timestamp: '2026-03-04T05:06:07.089Z', metrics }));
+    const shown = await page.evaluate(() => new Date('2026-03-04T05:06:07.089Z').toTimeString().slice(0, 8));
+    await expect(page.locator('.detail-sub')).toContainText(`${shown}.089`);
+    await expect(page.locator('.kv .v', { hasText: '.089' })).toContainText(shown);
+    await page.locator('.detail-tabs button', { hasText: 'Headers' }).click();
+    await expect(page.locator('.detail-panel')).toContainText('content-encoding: gzip');
+  });
+
   test('bodies that made room for others are said to be gone', async ({ page }) => {
     const session = sampleSession({ responseBody: ' ' });
     session.response.body = '';
     session.tags = ['bodies-dropped'];
     await show(page, session);
-    await expect(row(page, '/path')).toContainText('NO BODY');
+    await expect(row(page, '/path')).toContainText('No body');
     await tab(page, 'Response');
     await expect(panel(page)).toContainText('made room for newer ones');
   });

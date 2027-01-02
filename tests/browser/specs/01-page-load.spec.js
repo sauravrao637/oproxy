@@ -21,7 +21,7 @@ test.describe('Page load', () => {
     await expect(page.getByTitle(/Live refresh/)).toBeVisible();
     await expect(page.getByTitle('Clear all sessions')).toBeVisible();
     await expect(page.getByTitle('Export as HAR')).toBeVisible();
-    await expect(page.getByPlaceholder('Filter requests by method, host, path, status, or tag')).toBeVisible();
+    await expect(page.getByPlaceholder(/Filter requests/)).toBeVisible();
     await expect(page.getByTitle('Keyboard shortcuts · ?')).toBeVisible();
   });
 

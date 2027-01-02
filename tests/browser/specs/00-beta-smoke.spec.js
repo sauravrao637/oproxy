@@ -96,7 +96,7 @@ test.describe('beta UI smoke', () => {
     await page.route(SESSIONS_API, async route => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: sessionList([]) });
     });
-    await page.getByPlaceholder('Filter requests by method, host, path, status, or tag').fill('does-not-match');
+    await page.getByPlaceholder(/Filter requests/).fill('does-not-match');
     await expect(page.getByText('No sessions match the search and filters.')).toBeVisible();
 
     await page.unroute(SESSIONS_API);

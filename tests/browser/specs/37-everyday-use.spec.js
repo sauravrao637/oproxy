@@ -55,6 +55,31 @@ test.describe('Everyday use', () => {
     expect(Math.abs(middle(message) - middle(list))).toBeLessThan(10);
   });
 
+  test('Back and the address lead to the page before', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Rules', exact: true }).click();
+    await page.getByRole('button', { name: 'DNS Override', exact: true }).click();
+    await expect(page).toHaveURL(/#dns$/);
+    const title = name => page.getByRole('heading', { name, exact: true });
+    await page.goBack();
+    await expect(title('Rules')).toBeVisible();
+    await page.goForward();
+    await expect(title('DNS Override')).toBeVisible();
+    await page.goto('/?again#webhooks');
+    await expect(title('Webhooks')).toBeVisible();
+  });
+
+  test('the notice about a lost connection leaves the page in place', async ({ page }) => {
+    await page.route('**/api/sessions/stream', route => route.abort());
+    await page.goto('/');
+    const notice = page.locator('.proxy-down-banner');
+    await expect(notice).toBeVisible({ timeout: 10000 });
+    const [banner, rail, status] = await Promise.all([notice, page.locator('.rail'), page.locator('.statusbar')].map(box));
+    expect(rail.y - (banner.y + banner.height)).toBeLessThan(10);
+    expect(status.y - (rail.y + rail.height)).toBeCloseTo(0, 0);
+    expect(status.y + status.height).toBeCloseTo(page.viewportSize().height, 0);
+  });
+
   test('a session says when rules could not change its body', async ({ page, request }) => {
     const session = { ...sampleSession({ id: 'skipped', uri: 'http://h.example.com/skipped' }), tags: ['response-cut', 'body-rules-skipped'] };
     await request.post('/admin/sessions/import', { data: { sessions: [session], merge: false } });
@@ -62,9 +87,9 @@ test.describe('Everyday use', () => {
     await page.locator('tbody tr', { hasText: '/skipped' }).click();
     await page.locator('.detail-tabs button', { hasText: 'Response' }).click();
     await expect(page.locator('.detail-panel')).toContainText('could not change this body');
-    await expect(page.locator('.detail-panel')).toContainText('only the beginning is shown');
+    await expect(page.locator('.detail-panel')).toContainText('Only the beginning is shown');
     await page.locator('.detail-tabs button', { hasText: 'Request' }).click();
-    await expect(page.locator('.detail-panel')).not.toContainText('only the beginning is shown');
+    await expect(page.locator('.detail-panel')).not.toContainText('Only the beginning is shown');
   });
 
   test('a very long line is painted', async ({ page, request }) => {

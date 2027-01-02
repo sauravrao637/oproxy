@@ -31,6 +31,7 @@ const protoShort = (p) => {
   if (p === 'HTTP/2') return 'H2';
   if (p === 'HTTP/3') return 'H3';
   if (p === 'SOCKS5') return 'SOCKS';
+  if (p === 'WebSocket') return 'WS';
   return p.replace(/^HTTP\//, '');
 };
 // Stable bucket used for the badge colour/data attribute.
@@ -59,13 +60,14 @@ const contentLabel = (type) => {
   return names[type] || type.toUpperCase();
 };
 /** What the status colours go by. */
-const statusTone = (s) => (s.paused ? 'bp' : s.grpcFailure ? '5' : statusBucket(s.status));
-const grpcTitle = (s) => s.grpcFailure && `gRPC ${window.redactText(s.grpcFailure)}`;
-const statusLabel = (s) => (s.paused ? '⏸' : s.pending ? '···' : s.status || '—');
+const statusTone = (s) => (s.paused ? 'bp' : s.grpcFailure || s.brokeOff ? '5' : statusBucket(s.status));
+const statusTitle = (s) => window.redactText(s.brokeOff || (s.grpcFailure && `gRPC ${s.grpcFailure}`) || '');
+const statusLabel = (s) => (s.paused ? '⏸' : s.pending ? '···' : `${s.status || '—'}${s.brokeOff ? ' ✕' : ''}`);
 
 window.fmtBytes = fmtBytes;
 window.fmtMs = fmtMs;
 window.fmtTime = fmtTime;
+window.fmtDateTime = ts => `${new Date(ts).toLocaleDateString(undefined, { dateStyle: 'medium' })}, ${fmtTime(ts)}`;
 window.statusBucket = statusBucket;
 window.statusTone = statusTone;
 window.protoShort = protoShort;
@@ -96,23 +98,24 @@ function pct(n, total) { return ((n / total) * 100) + '%'; }
 // defaultWidth → px (null = flex: takes remaining space)
 // align      → text-align for header and cells
 // tooltip    → extra hint shown in th title attribute
+// leaves     → the order in which columns make room when the list is narrow
 const COLUMN_DEFS = [
   { key: 'method',    label: 'METHOD',    sortKey: 'method',  defaultWidth: 78,  align: 'left'   },
   { key: 'status',    label: 'STATUS',    sortKey: 'status',  defaultWidth: 62,  align: 'left'   },
-  { key: 'host',      label: 'HOST',      sortKey: 'host',    defaultWidth: 180, align: 'left'   },
+  { key: 'host',      label: 'HOST',      sortKey: 'host',    defaultWidth: 150, align: 'left'   },
   { key: 'path',      label: 'PATH',      sortKey: 'path',    defaultWidth: null, align: 'left'  }, // flex — gets remaining space
-  { key: 'app',       label: 'APP',       sortKey: 'app',     defaultWidth: 72,  align: 'center', tooltip: 'Application family' },
-  { key: 'proto',     label: 'WIRE',      sortKey: 'protocol', defaultWidth: 68, align: 'center', tooltip: 'Downstream wire protocol' },
-  { key: 'type',      label: 'CONTENT',   sortKey: 'type',    defaultWidth: 72,  align: 'left', tooltip: 'Payload/content shape' },
-  { key: 'source',    label: 'SOURCE',    sortKey: 'source',  defaultWidth: 76,  align: 'left', tooltip: 'Capture source' },
-  { key: 'tls',       label: 'TLS',       sortKey: 'tls',     defaultWidth: 48,  align: 'center', tooltip: 'Transport security' },
-  { key: 'size',      label: 'SIZE',      sortKey: 'size',    defaultWidth: 68,  align: 'right', tooltip: 'Size of the reply, or of the request if there is none' },
+  { key: 'app',       label: 'APP',       sortKey: 'app',     defaultWidth: 72,  align: 'center', tooltip: 'Application family', leaves: 6 },
+  { key: 'proto',     label: 'WIRE',      sortKey: 'protocol', defaultWidth: 68, align: 'center', tooltip: 'Downstream wire protocol', leaves: 7 },
+  { key: 'type',      label: 'CONTENT',   sortKey: 'type',    defaultWidth: 72,  align: 'left', tooltip: 'Payload/content shape', leaves: 3 },
+  { key: 'source',    label: 'SOURCE',    sortKey: 'source',  defaultWidth: 76,  align: 'left', tooltip: 'Capture source', leaves: 1 },
+  { key: 'tls',       label: 'TLS',       sortKey: 'tls',     defaultWidth: 48,  align: 'center', tooltip: 'Transport security', leaves: 2 },
+  { key: 'size',      label: 'SIZE',      sortKey: 'size',    defaultWidth: 84,  align: 'right', tooltip: 'Size of the reply, or of the request if there is none' },
   { key: 'time',      label: 'TIME',      sortKey: 'total',   defaultWidth: 72,  align: 'right'  },
-  { key: 'waterfall', label: 'WATERFALL', sortKey: null,      defaultWidth: 170, align: 'left'   },
-  { key: 'when',      label: 'WHEN',      sortKey: 'ts',      defaultWidth: 90,  align: 'right'  },
+  { key: 'waterfall', label: 'WATERFALL', sortKey: null,      defaultWidth: 170, align: 'left', leaves: 4 },
+  { key: 'when',      label: 'WHEN',      sortKey: 'ts',      defaultWidth: 100,  align: 'right', leaves: 5 },
 ];
 
-const COL_STORAGE_KEY = 'oproxy_col_widths_v2';
+const COL_STORAGE_KEY = 'oproxy_col_widths_v3';
 const COL_MIN_WIDTH = 36;
 
 /** The newest sessions come first unless a column says otherwise. */
@@ -150,7 +153,49 @@ function sortSessions(sessions, { key, dir }) {
   const sign = dir === 'desc' ? -1 : 1;
   return [...sessions].sort((a, b) => sign * (compare(value(a), value(b)) || a.ts - b.ts));
 }
-const PATH_MIN_WIDTH = 160;
+const PATH_MIN_WIDTH = 130;
+const PATH_GOOD_WIDTH = 260;
+const CHECK_WIDTH = 28;
+
+/** What the badges next to a path say, in the order they are shown. */
+const BADGES = [
+  { tag: 'replay', label: 'Replay' },
+  { tag: 'mock', label: 'Mock' },
+  { tag: 'rewrite', label: 'Rewrite' },
+  { tag: 'map-remote', label: 'Map Remote', title: 'A Map Remote rule sent this to another server' },
+  { tag: 'map-local', label: 'Map Local', title: 'Answered with a local file' },
+  { tag: 'dns-override', label: 'DNS', title: 'A DNS override chose the address' },
+  { tag: 'lua', label: 'Lua', title: 'A Lua script changed this' },
+  { tag: 'edited', label: 'Edited', title: 'Changed by hand at a breakpoint' },
+  { tag: 'access-blocked', label: 'Blocked', title: 'An access rule refused this' },
+  { tag: 'bp', label: 'BP', title: 'Held at a breakpoint' },
+  { tag: 'mitm', label: 'MITM', title: 'oproxy decrypted this connection' },
+  { tag: 'socks5', label: 'SOCKS', title: 'Came through the SOCKS5 port' },
+  { tag: 'ws', label: 'WS' },
+  { tag: 'sse', label: 'SSE' },
+  { tag: 'request-cut', label: 'Cut', title: 'Passed on as it came, but at most the beginning of a body is kept' },
+  { tag: 'response-cut', label: 'Cut', title: 'Passed on as it came, but at most the beginning of a body is kept' },
+  { tag: 'bodies-dropped', label: 'No body', title: 'Its bodies made room for those of newer sessions' },
+];
+
+function Badges({ tags }) {
+  const shown = BADGES.filter(({ tag }) => tags.includes(tag));
+  const distinct = shown.filter(({ label }, i) => shown.findIndex(badge => badge.label === label) === i);
+  return distinct.map(({ tag, label, title }) => <span key={tag} className={`tag-badge ${tag}`} title={title}>{label}</span>);
+}
+
+const widthOfAll = (columns, widths, pathWidth) =>
+  columns.reduce((sum, { key }) => sum + (widths[key] ?? pathWidth), CHECK_WIDTH);
+
+/** The columns that fit into `width` beside a good part of the path. */
+function columnsFor(width, widths) {
+  let columns = COLUMN_DEFS;
+  for (const leaving of COLUMN_DEFS.filter(column => column.leaves).sort((a, b) => a.leaves - b.leaves)) {
+    if (widthOfAll(columns, widths, PATH_GOOD_WIDTH) <= width) break;
+    columns = columns.filter(column => column !== leaving);
+  }
+  return columns;
+}
 
 function loadColWidths() {
   try {
@@ -190,6 +235,38 @@ function buildSessionMenu(session, actions = {}) {
     ],
   };
 }
+const tlsOf = s => (['https', 'wss'].includes(s.scheme) ? (s.method === 'CONNECT' ? 'tunnel' : 'ok') : 'plain');
+const TLS_ICONS = { ok: '🔒', tunnel: '⇿', plain: '○' };
+
+function ProtocolCell({ s, bucket, name, short }) {
+  if (s.paused || s.pending) return <td><span className="dim">—</span></td>;
+  return <td><span className="proto-badge" data-proto={bucket} title={name}>{short}</span></td>;
+}
+
+/** The cells of a row, by column. */
+const CELLS = {
+  method: s => <td><span className="cell-method" data-m={s.displayMethod}>{s.displayMethod}</span></td>,
+  status: s => <td><span className="cell-status" data-c={statusTone(s)} title={statusTitle(s)}>{statusLabel(s)}</span></td>,
+  host: s => <td className="cell-host" title={s.host}>{s.host}</td>,
+  path: s => (
+    <td className="cell-path" title={s.shownPath + s.shownQuery}>
+      <div className="path-line">
+        <span className="path-text">{s.shownPath}{s.shownQuery && <span className="dim">{s.shownQuery}</span>}</span>
+        <Badges tags={s.tags} />
+      </div>
+    </td>
+  ),
+  app: s => <ProtocolCell s={s} bucket={appBucket(s.appProtocol)} name={s.appProtocol} short={appShort(s.appProtocol)} />,
+  proto: s => <ProtocolCell s={s} bucket={protoBucket(s.wireProtocol)} name={s.wireProtocol} short={protoShort(s.wireProtocol)} />,
+  type: s => <td className="cell-type" title={contentLabel(s.type)}>{contentLabel(s.type)}</td>,
+  source: s => <td className="cell-type" title={s.sourceLabel}>{s.sourceLabel}</td>,
+  tls: s => <td><span className={`tls-cell ${tlsOf(s)}`}>{TLS_ICONS[tlsOf(s)]}</span></td>,
+  size: s => <td className="cell-num">{fmtBytes(shownSize(s))}</td>,
+  time: s => <td className="cell-num">{s.unfinished ? '—' : fmtMs(s.total)}</td>,
+  waterfall: (s, maxTotal) => <td>{!s.unfinished && <MiniWaterfall timing={s.timing} max={maxTotal} />}</td>,
+  when: s => <td className="cell-num" style={{ fontSize: '10.5px' }}>{fmtTime(s.ts)}</td>,
+};
+
 function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, onBulkToggle, onBulkToggleAll, emptyState, sessionActions }) {
   const maxTotal = Math.max(...sessions.map(s => s.total), 1);
   const hasBulk = !!onBulkToggle;
@@ -204,8 +281,24 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
     return result;
   });
 
-  // Scroll sideways rather than squeeze the path, which has no width of its own.
-  const minWidth = COLUMN_DEFS.reduce((sum, c) => sum + (colWidths[c.key] ?? PATH_MIN_WIDTH), hasBulk ? 28 : 0);
+  const wrapRef = React.useRef(null);
+  const [room, setRoom] = React.useState(Infinity);
+  React.useLayoutEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setRoom(entry.contentRect.width));
+    observer.observe(wrapRef.current);
+    return () => observer.disconnect();
+  }, []);
+  const columns = columnsFor(room, colWidths);
+  // If even these do not fit, scroll sideways rather than squeeze the path.
+  const minWidth = widthOfAll(columns, colWidths, PATH_MIN_WIDTH);
+
+  // The arrow keys move the selection from wherever the focus is, so a focused row hands it on.
+  React.useEffect(() => {
+    const row = wrapRef.current.querySelector('tr.selected');
+    if (!row) return;
+    if (document.activeElement?.matches('.t tbody tr')) row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [selectedId]);
 
   const resizeRef = React.useRef(null); // { key, startX, startWidth }
 
@@ -284,18 +377,18 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
   };
 
   return (
-    <div className="table-wrap" role="grid" onClick={() => contextMenu && setContextMenu(null)}>
+    <div ref={wrapRef} className="table-wrap" role="grid" onClick={() => contextMenu && setContextMenu(null)}>
       <table className="t" style={{ minWidth }}>
         <colgroup>
-          {hasBulk && <col style={{ width: '28px' }} />}
-          {COLUMN_DEFS.map(c => (
+          {hasBulk && <col style={{ width: CHECK_WIDTH }} />}
+          {columns.map(c => (
             <col key={c.key} style={colWidths[c.key] != null ? { width: colWidths[c.key] + 'px' } : {}} />
           ))}
         </colgroup>
         <thead>
           <tr>
             {hasBulk && (
-              <th className="cell-check" style={{ position: 'relative', overflow: 'visible', width: '28px' }}>
+              <th className="cell-check" style={{ position: 'relative', overflow: 'visible', width: CHECK_WIDTH }}>
                 <input type="checkbox"
                        aria-label="Select all visible sessions"
                        checked={allChecked}
@@ -303,15 +396,11 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                        onClick={(e) => e.stopPropagation()} />
               </th>
             )}
-            {COLUMN_DEFS.map(c => colHead(c))}
+            {columns.map(c => colHead(c))}
           </tr>
         </thead>
         <tbody>
           {sessions.map(s => {
-            const bucket = statusBucket(s.status);
-            const tls = (s.scheme === 'https' || s.scheme === 'wss')
-              ? (s.method === 'CONNECT' ? 'tunnel' : 'ok')
-              : 'plain';
             return (
               <tr key={s.id}
                   className={[
@@ -334,45 +423,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
                            onChange={() => onBulkToggle(s.id)} />
                   </td>
                 )}
-                <td><span className="cell-method" data-m={s.displayMethod || s.method}>{s.displayMethod || s.method}</span></td>
-                <td>
-                  <span className="cell-status" data-c={statusTone(s)} title={grpcTitle(s)}>
-                    {statusLabel(s)}
-                  </span>
-                </td>
-                <td className="cell-host" title={s.host}>{s.host}</td>
-                <td className="cell-path" title={s.shownPath + s.shownQuery}>
-                  {s.shownPath}{s.shownQuery && <span className="dim">{s.shownQuery}</span>}
-                  {s.tags.includes('replay')   && <span className="tag-badge replay">REPLAY</span>}
-                  {s.tags.includes('mock')     && <span className="tag-badge mock">MOCK</span>}
-                  {s.tags.includes('rewrite')  && <span className="tag-badge rewrite">REWRITE</span>}
-                  {s.tags.includes('bp')       && <span className="tag-badge bp">BP</span>}
-                  {s.tags.includes('mitm')     && <span className="tag-badge mitm">MITM</span>}
-                  {s.tags.includes('socks5')   && <span className="tag-badge" title="Came through the SOCKS5 port">SOCKS</span>}
-                  {s.tags.includes('ws')       && <span className="tag-badge ws">WS</span>}
-                  {s.tags.includes('sse')      && <span className="tag-badge sse">SSE</span>}
-                  {(s.tags.includes('request-cut') || s.tags.includes('response-cut'))
-                    && <span className="tag-badge cut" title="Passed on as it came, but at most the beginning of a body is kept">CUT</span>}
-                  {s.tags.includes('bodies-dropped')
-                    && <span className="tag-badge cut" title="Its bodies made room for those of newer sessions">NO BODY</span>}
-                </td>
-                <td>
-                  {(s.paused || s.pending) ? <span className="dim">—</span>
-                    : <span className="proto-badge" data-proto={appBucket(s.appProtocol)} title={s.appProtocol}>{appShort(s.appProtocol)}</span>}
-                </td>
-                <td>
-                  {(s.paused || s.pending) ? <span className="dim">—</span>
-                    : <span className="proto-badge" data-proto={protoBucket(s.wireProtocol)} title={s.wireProtocol}>{protoShort(s.wireProtocol)}</span>}
-                </td>
-                <td className="cell-type" title={contentLabel(s.type)}>{contentLabel(s.type)}</td>
-                <td className="cell-type" title={s.sourceLabel}>{s.sourceLabel}</td>
-                <td><span className={'tls-cell ' + tls}>{tls === 'ok' ? '🔒' : tls === 'tunnel' ? '⇿' : '○'}</span></td>
-                <td className="cell-num">{fmtBytes(shownSize(s))}</td>
-                <td className="cell-num">{s.unfinished ? '—' : fmtMs(s.total)}</td>
-                <td>
-                  {!s.unfinished && <MiniWaterfall timing={s.timing} max={maxTotal} />}
-                </td>
-                <td className="cell-num" style={{ fontSize: '10.5px' }}>{fmtTime(s.ts)}</td>
+                {columns.map(({ key }) => <React.Fragment key={key}>{CELLS[key](s, maxTotal)}</React.Fragment>)}
               </tr>
             );
           })}
@@ -387,8 +438,7 @@ function SessionsTable({ sessions, selectedId, onSelect, sort, onSort, bulkSel, 
 function EmptyList({ state }) {
   return (
     <div className="empty">
-      {state?.title}
-      <br />
+      <span>{state?.title}</span>
       <span className="mute">{state?.hint}</span>
       {state?.onReset && <button className="btn sm" onClick={state.onReset}>Clear filters</button>}
     </div>
@@ -490,7 +540,7 @@ function StructureView({ sessions, selectedId, onSelect, emptyState, sessionActi
                                 }}>
                         <span className="cell-method" data-m={s.displayMethod}>{s.displayMethod}</span>
                         <span className="path">{s.shownPath}{s.shownQuery && <span className="dim">{s.shownQuery}</span>}</span>
-                        <span className="status cell-status" data-c={statusTone(s)} title={grpcTitle(s)}>{statusLabel(s)}</span>
+                        <span className="status cell-status" data-c={statusTone(s)} title={statusTitle(s)}>{statusLabel(s)}</span>
                       </TreeNode>
                     ))}
                   </React.Fragment>
