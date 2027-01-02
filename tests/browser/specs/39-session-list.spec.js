@@ -184,6 +184,9 @@ test.describe('Session list', () => {
     await rows(page).click();
     await expect(page.locator('.detail-panel')).toBeVisible();
     await expect.poll(fits).toBe(true);
+    // A longer list has a scroll bar at its side, which tests do not show.
+    const spare = () => page.locator('.table-wrap').evaluate(el => el.clientWidth - parseFloat(el.querySelector('table').style.minWidth));
+    await expect.poll(spare).toBeGreaterThanOrEqual(12);
     const box = page.locator('tbody .cell-check');
     expect(await box.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   });
@@ -244,6 +247,25 @@ test.describe('Session list', () => {
     await expect(total(page)).toHaveText(`${most} / ${most}`);
     expect(whole).toBe(0);
     await request.delete('/admin/sessions');
+  });
+
+  test('the details close when their session makes room for newer ones', async ({ page, request }) => {
+    await load(request, [{ id: 'a', uri: 'http://a.test/a' }, { id: 'b', uri: 'http://a.test/b' }]);
+    await page.goto('/');
+    await rows(page).filter({ hasText: '/a' }).last().click();
+    await expect(page.locator('.detail-panel')).toContainText('/a');
+    let asked = 0;
+    await page.route('**/api/sessions/a', route => { asked += 1; return route.fulfill({ status: 404 }); });
+    await page.route(/api\/sessions\?.*since=/, async route => {
+      const response = await route.fetch();
+      const list = await response.json();
+      await route.fulfill({ response, json: { ...list, not_matching: ['a'], total: list.total - 1 } });
+    });
+    await request.post('/admin/forward', { data: { method: 'GET', url: 'http://127.0.0.1:9/', headers: {} } });
+    await expect(page.locator('.detail-panel')).toHaveCount(0);
+    await expect(page.locator('.ui-toast')).toContainText('no longer exists');
+    await page.waitForTimeout(3500);
+    expect(asked).toBeLessThanOrEqual(2);
   });
 
   test('clearing says what is still running', async ({ page, request, baseURL }) => {

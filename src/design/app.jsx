@@ -933,6 +933,12 @@ function App() {
     (async () => {
       try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(selectedId)}`);
+        if (res.status === 404 && !cancelled) {
+          // After a restart, nothing was open yet.
+          if (detailById[selectedId] || sessionsRef.current.some(s => s.id === selectedId)) notifyOk('The session that was open no longer exists.');
+          setSelectedId(null);
+          return;
+        }
         if (!res.ok) throw new Error(await res.text());
         const data = await res.json();
         const summary = sessionsRef.current.find(s => s.id === selectedId);

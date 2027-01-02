@@ -153,7 +153,7 @@ function sortSessions(sessions, { key, dir }) {
   const sign = dir === 'desc' ? -1 : 1;
   return [...sessions].sort((a, b) => sign * (compare(value(a), value(b)) || a.ts - b.ts));
 }
-const PATH_MIN_WIDTH = 130;
+const PATH_MIN_WIDTH = 120;
 const PATH_GOOD_WIDTH = 260;
 const CHECK_WIDTH = 28;
 
