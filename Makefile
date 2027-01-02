@@ -70,8 +70,9 @@ mutants: ## Break the code changed since BASE, and list what no test notices (ne
 	git diff $(BASE)... > target/changes.diff
 	cargo mutants --in-diff target/changes.diff -o target
 
-lint: ## Run Clippy (warnings as errors)
+lint: ## Run Clippy (warnings as errors) and compile the fuzz targets
 	cargo clippy --all-targets --all-features -- -D warnings
+	cargo check --manifest-path fuzz/Cargo.toml
 
 check: fmt lint test audit ## fmt + lint + test + audit (full pre-release check)
 
