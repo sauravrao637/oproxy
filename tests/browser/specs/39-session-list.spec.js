@@ -197,7 +197,7 @@ test.describe('Session list', () => {
     await expect(rows(page).nth(1)).toBeFocused();
   });
 
-  test('a reply that broke off is no success', async ({ page, baseURL }) => {
+  test('a reply that broke off is no success', async ({ page, request, baseURL }) => {
     const server = net.createServer(socket => {
       socket.on('error', () => {});
       socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial'));
@@ -206,8 +206,9 @@ test.describe('Session list', () => {
     try {
       const host = `127.0.0.1:${server.address().port}`;
       const { hostname, port } = new URL(baseURL);
-      await new Promise(resolve => http.get({ hostname, port, path: `http://${host}/broken`, headers: { host } },
+      const ask = path => new Promise(resolve => http.get({ hostname, port, path: `http://${host}${path}`, headers: { host } },
         reply => reply.resume().on('error', resolve).on('close', resolve)));
+      await ask('/broken');
       await page.goto('/');
       const status = rows(page).locator('.cell-status');
       await expect(status).toHaveText('200 ✕');
@@ -215,6 +216,11 @@ test.describe('Session list', () => {
       await expect(status).toHaveAttribute('title', /broke off/);
       await rows(page).click();
       await expect(page.locator('.detail-panel .kv')).toContainText(/Failure.*broke off/);
+
+      const actions = [{ type: 'set_status', code: 203 }];
+      await request.post('/admin/rule-sets', { data: { id: '', name: 'status', enabled: true, location: { path: '/renamed', mode: 'glob', methods: [] }, actions } });
+      await ask('/renamed');
+      await expect(rows(page).filter({ hasText: '/renamed' }).locator('.cell-status')).toHaveText('203 ✕');
     } finally {
       await new Promise(resolve => server.close(resolve));
     }

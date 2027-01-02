@@ -287,11 +287,9 @@ function phasesOf(metrics) {
   return { held: Math.max(0, total - firstByte - body), dns, tcp, tls, wait: Math.max(0, firstByte - setup), body };
 }
 
-/** Otherwise the client got an error of oproxy, and its status already tells. */
-function brokeOff(flow = [], status) {
-  const passedOn = flow.some(event => event.type === 'response_received' && event.status === status);
-  return (passedOn && flow.find(event => event.type === 'failed')?.message) || null;
-}
+/** Why a reply ended early after the client had its status. Other failures have a status that tells. */
+const brokeOff = (flow = []) =>
+  flow.find(event => event.type === 'failed' && event.message.startsWith('The upstream response broke off'))?.message;
 
 function adaptExchange(exchange, idx) {
   const req = exchange.request || {};
@@ -360,8 +358,7 @@ function adaptExchange(exchange, idx) {
     paused,
     pending,
     unfinished: paused || pending || arriving,
-    // Why the reply ended too early, although it began well.
-    brokeOff: brokeOff(exchange.flow, status),
+    brokeOff: brokeOff(exchange.flow),
     note: exchange.note || '',
     // Captured WebSocket frames (empty for non-WS exchanges).
     wsFrames,
