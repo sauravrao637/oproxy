@@ -1226,4 +1226,71 @@ mod tests {
             "streamed body must be byte-identical"
         );
     }
+
+    /// Notes what a session has of the request just before a failure ends it.
+    struct LastLook {
+        sessions: Arc<SessionManager>,
+        request_body: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::middleware::Middleware for LastLook {
+        fn name(&self) -> &str {
+            "last-look-test"
+        }
+
+        fn body_hint(
+            &self,
+            _: &crate::middleware::RequestContext,
+        ) -> crate::core::forward::BodyHint {
+            crate::core::forward::BodyHint::PASSING
+        }
+
+        async fn on_response(
+            &self,
+            response: &mut crate::middleware::ResponseContext,
+        ) -> crate::middleware::MiddlewareAction {
+            self.sessions.flush().await;
+            let id = response.session_id.as_ref().unwrap();
+            let session = self.sessions.get_session(id).unwrap();
+            let body = String::from_utf8_lossy(&session.request.body).into_owned();
+            *self.request_body.lock().unwrap() = Some(body);
+            crate::middleware::MiddlewareAction::Continue
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_has_what_arrived_of_its_request_from_the_start() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sessions = Arc::new(SessionManager::new(10));
+        let last_look = Arc::new(LastLook {
+            sessions: sessions.clone(),
+            request_body: Default::default(),
+        });
+        let mut chain = MiddlewareChain::new();
+        chain.add_middleware(Arc::new(InspectionMiddleware::new(sessions)));
+        chain.add_middleware(last_look.clone());
+        let engine = Arc::new(ProxyEngine::new(ProxyEngineConfig {
+            middleware_chain: Arc::new(RwLock::new(chain)),
+            bind_host: "127.0.0.1".to_string(),
+            ..Default::default()
+        }));
+        let upload = futures_util::stream::iter([
+            Ok(bytes::Bytes::from_static(b"half")),
+            Err(std::io::Error::other("the client left")),
+        ]);
+        let address = server.local_addr().unwrap().to_string();
+        let request = Request::post(format!("http://{address}/"))
+            .header("host", address)
+            .body(Body::from_stream(upload))
+            .unwrap();
+
+        let reply = engine.handle_request(request).await;
+
+        assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            last_look.request_body.lock().unwrap().as_deref(),
+            Some("half")
+        );
+    }
 }

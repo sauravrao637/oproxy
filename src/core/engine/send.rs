@@ -109,7 +109,10 @@ impl ProxyEngine {
         let ttfb_ms = sent_at.elapsed().as_millis() as u64;
         let reply = match reply {
             Ok(reply) => reply,
-            Err(error) => return Err(self.fail(exchange, explain(&error, next), ttfb_ms).await),
+            Err(error) => {
+                dismiss(observers);
+                return Err(self.fail(exchange, explain(&error, next), ttfb_ms).await);
+            }
         };
         let mut headers = HeaderMap::from(reply.headers());
         let chunked = header_value(&headers, "transfer-encoding")
@@ -120,6 +123,7 @@ impl ProxyEngine {
         {
             let cause =
                 format!("the reply has the transfer coding {coding}, which is not supported");
+            dismiss(observers);
             return Err(self.fail(exchange, cause, ttfb_ms).await);
         }
         strip_hop_by_hop_response_headers(&mut headers);
@@ -198,6 +202,15 @@ impl ProxyEngine {
         } else {
             Ended::Answered(Box::new(self.respond(response)))
         }
+    }
+}
+
+/// Makes the observers record what passed of a request, which has to happen before its
+/// session ends. One that still holds a message does so later: the client does not wait
+/// for it.
+fn dismiss(observers: &SharedObservers) {
+    if let Ok(mut observers) = observers.try_lock() {
+        observers.clear();
     }
 }
 
