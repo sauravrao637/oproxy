@@ -95,9 +95,9 @@ pub(super) async fn get_login(
 ) -> axum::response::Response {
     let next = sanitize_next(params.get("next").map_or("/", String::as_str));
     if is_signed_in(&headers, &state.config) {
-        return axum::response::Redirect::to(next).into_response();
+        return axum::response::Redirect::to(&next).into_response();
     }
-    let next = html_escape(next);
+    let next = html_escape(&next);
     let error_block = if params.contains_key("error") {
         r#"<div class="error" role="alert">This is not the admin token. Please try again.</div>"#
     } else {
@@ -131,7 +131,7 @@ pub(super) async fn post_login(
         (
             StatusCode::SEE_OTHER,
             [
-                (header::LOCATION, destination.to_string()),
+                (header::LOCATION, destination),
                 (header::SET_COOKIE, cookie),
             ],
         )
@@ -139,7 +139,7 @@ pub(super) async fn post_login(
     } else {
         // Wrong token — bounce back to the login page with an error indicator.
         let next_raw = form.next.as_deref().unwrap_or("/");
-        let next_encoded = encode_next_param(sanitize_next(next_raw));
+        let next_encoded = encode_next_param(&sanitize_next(next_raw));
         (
             StatusCode::SEE_OTHER,
             [(
@@ -151,15 +151,16 @@ pub(super) async fn post_login(
     }
 }
 
-/// Only allow paths that start with `/` but not `//` (open-redirect guard).
-/// Block any `/login` variant (exact, with query, or with fragment) to prevent
-/// a post-login redirect back to the login error page.
-fn sanitize_next(next: &str) -> &str {
-    if next.starts_with('/') && !next.starts_with("//") && !next.starts_with("/login") {
-        next
-    } else {
-        "/"
-    }
+/// The page to open after signing in: any page of oproxy but the sign-in page. `next` is
+/// read as browsers do, for which `/\b.test` is another site.
+fn sanitize_next(next: &str) -> String {
+    const HERE: &str = "http://oproxy.invalid";
+    let page = reqwest::Url::parse(HERE).and_then(|here| here.join(next));
+    page.ok()
+        .and_then(|page| page.as_str().strip_prefix(HERE).map(str::to_string))
+        .filter(|path| path.starts_with('/'))
+        .filter(|path| !path.starts_with("//") && !path.starts_with("/login"))
+        .unwrap_or_else(|| "/".to_string())
 }
 
 /// Minimal HTML escaping for safely injecting values into HTML attribute values.

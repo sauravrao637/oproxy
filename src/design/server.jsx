@@ -38,7 +38,7 @@ function inOrder(load, show) {
 
 /** Signs in, then comes back to this page. */
 function redirectToLogin() {
-  const next = encodeURIComponent(window.location.pathname + window.location.search);
+  const next = encodeURIComponent(window.location.pathname + window.location.search + window.location.hash);
   window.location.href = `/login?next=${next}`;
 }
 

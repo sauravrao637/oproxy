@@ -56,6 +56,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oproxy's own address, when it listened on `0.0.0.0` or `::`. Such tunnels are refused.
 - On Unix, only the user that runs oproxy can read the files that it writes to the storage directory.
   Files from older versions keep their permissions until oproxy writes them again.
+- Links to the sign-in page could lead to another site after signing in, such as `/login?next=/\b.test`.
 - Secrets of webhooks are hidden while you edit one.
 - The Assistant's model could see credentials such as `x-api-key` headers and passwords in JSON
   bodies. Whatever the redacted view hides is now hidden from it too.

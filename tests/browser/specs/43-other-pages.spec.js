@@ -308,6 +308,13 @@ test('an address that oproxy does not have is not found', async ({ request }) =>
   expect(await reply.text()).toContain('serves nothing at /rules');
 });
 
+test('signing in comes back to the page that was open', async ({ page }) => {
+  await page.route('**/admin/workspace', route => route.fulfill({ status: 401 }));
+  await page.route('**/login?*', route => route.fulfill({ body: 'sign in' }));
+  await page.goto('/#rules');
+  await page.waitForURL(url => url.searchParams.get('next') === '/#rules');
+});
+
 test('the theme is remembered', async ({ page }) => {
   await page.goto('/');
   await page.getByLabel('Toggle theme').click();
